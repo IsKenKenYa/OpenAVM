@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import android.util.Log
 import android.system.virtualmachine.VirtualMachine
 import android.system.virtualmachine.VirtualMachineCallback
 import android.system.virtualmachine.VirtualMachineConfig
@@ -57,13 +58,15 @@ object AvfEnvironmentProbe {
             .let { it == "1" || it.equals("true", ignoreCase = true) }
 
         if (hasAvfFeature) {
-            runCatching {
+            try {
                 val vmm = context.getSystemService(VirtualMachineManager::class.java)
                 if (vmm != null) {
                     val caps = vmm.capabilities
                     supportsNonProtected = (caps and VirtualMachineManager.CAPABILITY_NON_PROTECTED_VM) != 0
                     supportsProtected = (caps and VirtualMachineManager.CAPABILITY_PROTECTED_VM) != 0
                 }
+            } catch (err: Throwable) {
+                Log.w("OpenAVM", "读取 VirtualMachineManager 能力失败，回退系统属性判断", err)
             }
         }
 
@@ -193,11 +196,25 @@ class AvfVmController(
             if (generation.get() != myGen) {
                 error("启动请求在创建前已被取消")
             }
-            runCatching { activeVm?.stop() }
-            runCatching { vmm.delete(vmName) }
+            activeVm?.let { prev ->
+                try {
+                    prev.stop()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "停止旧 AVF 实例返回异常", err)
+                }
+            }
+            try {
+                vmm.delete(vmName)
+            } catch (err: Throwable) {
+                Log.d("OpenAVM", "删除旧 AVF 配置（若不存在可忽略）: ${err.message}")
+            }
             val created = vmm.create(vmName, config)
             if (generation.get() != myGen) {
-                runCatching { created.stop() }
+                try {
+                    created.stop()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "中止已取消的新建 AVF 实例失败", err)
+                }
                 error("启动请求在创建后已被取消")
             }
             activeVm = created
@@ -250,7 +267,11 @@ class AvfVmController(
 
         synchronized(stateLock) {
             if (generation.get() != myGen) {
-                runCatching { vm.clearCallback() }
+                try {
+                    vm.clearCallback()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "清理已取消 VM 回调失败", err)
+                }
                 activeVm = null
                 error("启动请求在运行前已被取消")
             }
@@ -266,10 +287,20 @@ class AvfVmController(
         val pfd = vm.connectVsock(controlPort)
         synchronized(stateLock) {
             if (generation.get() != expectedGen) {
-                runCatching { pfd.close() }
+                try {
+                    pfd.close()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "关闭已取消的 Vsock 句柄失败", err)
+                }
                 error("实例已停止，取消控制通道挂接")
             }
-            controlChannelPfd?.let { runCatching { it.close() } }
+            controlChannelPfd?.let { old ->
+                try {
+                    old.close()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "关闭旧控制通道句柄失败", err)
+                }
+            }
             controlChannelPfd = pfd
         }
         // 发送 OAVM Control 心跳握手帧（ChannelId=1, FrameFlags::HEARTBEAT=4）验证通道可写
@@ -302,15 +333,29 @@ class AvfVmController(
         synchronized(stateLock) {
             closeControlChannelLocked()
             activeVm?.let { vm ->
-                runCatching { vm.clearCallback() }
-                runCatching { vm.stop() }
+                try {
+                    vm.clearCallback()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "停止时清理回调失败", err)
+                }
+                try {
+                    vm.stop()
+                } catch (err: Throwable) {
+                    Log.w("OpenAVM", "停止 AVF 实例返回异常", err)
+                }
             }
             activeVm = null
         }
     }
 
     private fun closeControlChannelLocked() {
-        controlChannelPfd?.let { runCatching { it.close() } }
+        controlChannelPfd?.let { old ->
+            try {
+                old.close()
+            } catch (err: Throwable) {
+                Log.w("OpenAVM", "关闭控制通道句柄失败", err)
+            }
+        }
         controlChannelPfd = null
     }
 }

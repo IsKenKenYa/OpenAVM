@@ -102,7 +102,8 @@ object RomSafImporter {
                             stagedFile.absolutePath,
                             expandedFile.absolutePath,
                         )
-                        NativeEnvelopeParser.parseExpandedSparseSize(expandEnvelope).getOrThrow()
+                        val expandedBytes = NativeEnvelopeParser.parseExpandedSparseSize(expandEnvelope).getOrThrow()
+                        check(expandedBytes > 0L) { "Sparse 镜像展开后体积为零" }
                         candidateFile = expandedFile
                         report = NativeEnvelopeParser.parseImageInspect(
                             OpenAvmNativeBridge.nativeInspectImagePathJson(candidateFile.absolutePath),

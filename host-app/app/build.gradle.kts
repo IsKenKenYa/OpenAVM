@@ -5,12 +5,16 @@ plugins {
 
 android {
     namespace = "org.openavm"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "org.openavm"
         minSdk = 34
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0-alpha"
 
@@ -36,7 +40,7 @@ android {
 
     packaging {
         jniLibs {
-            // 16 KiB 页设备强制要求未压缩页面边界对齐加载
+            // 16 KiB 页设备要求未压缩按页边界直接映射加载
             useLegacyPackaging = false
         }
     }
@@ -45,15 +49,16 @@ android {
 dependencies {
     compileOnly(project(":avf-stubs"))
 
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.core:core-ktx:1.20.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
+    implementation("androidx.activity:activity-compose:1.13.1")
 
-    implementation(platform("androidx.compose:compose-bom:2025.02.00"))
+    // Compose BOM 2026.12.00 + Material 3 Expressive 1.5.0 (MD3E)
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
     testImplementation(project(":avf-stubs"))
     testImplementation("junit:junit:4.13.2")

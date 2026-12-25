@@ -19,9 +19,14 @@ fun resolveAndroidJar(): File {
         ?: System.getenv("ANDROID_HOME")
         ?: System.getenv("ANDROID_SDK_ROOT")
         ?: error("未配置 sdk.dir 或 ANDROID_HOME，无法定位 android.jar")
-    val jar = File(sdkDir, "platforms/android-36/android.jar")
-    check(jar.exists()) { "缺少 android-36 SDK 平台包: ${jar.absolutePath}" }
-    return jar
+    val candidates = listOf(
+        File(sdkDir, "platforms/android-37.2/android.jar"),
+        File(sdkDir, "platforms/android-37.0/android.jar"),
+        File(sdkDir, "platforms/android-37/android.jar"),
+        File(sdkDir, "platforms/android-36/android.jar"),
+    )
+    return candidates.firstOrNull { it.exists() }
+        ?: error("缺少 android-37/36 SDK 平台包，请检查 $sdkDir/platforms")
 }
 
 dependencies {

@@ -13,7 +13,7 @@
 | `crates/openavm-core/` | 统一 `VmBackend` 生命周期状态机、SoC/Android 15–17 Quirk 解析引擎、AVF 启动规格构造、`/proc/meminfo` 斜率内存治理与 `lmkd` 协议、GPU `GuestVulkanOnly`/Broccolini/VRR 策略 | Rust |
 | `crates/openavm-storage/` | 内存安全 EROFS / Android Sparse / `super.img` 校验解析器、每实例 CoW 与原子快照存储管理器 | Rust |
 | `crates/openavm-jni/` | 面向 Android `aarch64-linux-android`（16 KiB 页边界链接）的 JNI 适配层 | Rust |
-| `host-app/` | Android 宿主应用（Kotlin + Jetpack Compose、`compileOnly` AVF 桩库、`:vm_supervisor` 前台监控、离屏 `SurfaceControl.reparent()` 热重绑、SAF 镜像导入） | Kotlin |
+| `host-app/` | Android 宿主应用（Kotlin 2.5 + Jetpack Compose + Material 3 Expressive 1.5.0、AGP 9.5.3 / Gradle 9.6.0 / `compileSdk 37`、`compileOnly` AVF 桩库、`:vm_supervisor` 前台监控、离屏 `SurfaceControl.reparent()` 热重绑、SAF 镜像导入） | Kotlin |
 | `guest-vendor/` | 可复现最小 7-HAL 虚拟 Vendor EROFS 镜像定义（VINTF、`fstab.virt`、`init.virt.rc`、GKI 6.6/6.12 内核片段、`mkfs.erofs` 构建脚本） | XML / Shell |
 | `docs/architecture/` | 架构 RFC 与协议规范 | Markdown |
 
