@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 后端 A：免 Root AVF 权限，引导用户经一次性 adb shell pm grant 或 Shizuku 授予（跨重启持久生效） -->
+    <uses-permission android:name="android.permission.MANAGE_VIRTUAL_MACHINE" />
+    <uses-permission android:name="android.permission.USE_CUSTOM_VIRTUAL_MACHINE" />
+
+    <!-- 前台隔离监控进程与网络（Guest 经 vsock 用户态协议出口访问网络） -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- AVF 为非强制特性：不具备非受保护 AVF 的设备将路由至免 Root 用户态后端 B -->
+    <uses-feature
+        android:name="android.software.virtualization_framework"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:label="OpenAVM"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <!-- 唯一外部启动入口：严禁声明无权限导出 VIEW 导入组件，镜像全部通过系统 SAF 选取 -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.CATEGORY_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 虚拟机显示页面：支持旋转、折叠与分屏热重绑 SurfaceControl，不重启 VM -->
+        <activity
+            android:name=".ui.VmDisplayActivity"
+            android:exported="false"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation" />
+
+        <!-- 独立监控与运行时进程：将 VM 生命周期与 Activity 重建彻底解耦 -->
+        <service
+            android:name=".service.VmSupervisorService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":vm_supervisor">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="android_virtual_machine_runtime_supervisor" />
+        </service>
+    </application>
+</manifest>
