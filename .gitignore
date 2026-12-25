@@ -1,0 +1,29 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Android / Gradle
+/host-app/.gradle/
+/host-app/build/
+/host-app/app/build/
+/host-app/avf-stubs/build/
+/host-app/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.iml
+.idea/
+
+# Native outputs built into jniLibs (generated from Rust workspace)
+/host-app/app/src/main/jniLibs/**/*.so
+
+# Guest vendor build outputs
+/guest-vendor/out/
+
+# Local scratch & OS files
+.scratch/
+.DS_Store
+*.log
+.env*
