@@ -3,12 +3,12 @@
 **/*.rs.bk
 Cargo.lock
 
-# Android / Gradle
-/host-app/.gradle/
-/host-app/build/
-/host-app/app/build/
-/host-app/avf-stubs/build/
-/host-app/local.properties
+# Android / Gradle / Kotlin / NDK
+**/.gradle/
+**/.kotlin/
+**/.cxx/
+**/build/
+local.properties
 *.apk
 *.aab
 *.ap_
@@ -16,14 +16,49 @@ Cargo.lock
 *.iml
 .idea/
 
-# Native outputs built into jniLibs (generated from Rust workspace)
-/host-app/app/src/main/jniLibs/**/*.so
+# Native binaries (built from Rust / NDK / Soong)
+*.so
+/host-app/app/src/main/jniLibs/
 
-# Guest vendor build outputs
+# Guest vendor build outputs & VM / ROM / disk / kernel images
 /guest-vendor/out/
+*.img
+*.erofs
+*.qcow2
+*.raw
+*.sparse
+*.apex
+*.capex
+*.vrom
+*.bin
+*.zip
+*.7z
+*.tar
+*.tar.*
+*.xz
+*.zst
+*.lz4
 
-# Local scratch & OS files
+# Secrets, signing keystores & env files
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+keystore.properties
+
+# Local scratch, indexes, traces & OS metadata
 .scratch/
-.DS_Store
+.codegraph/
+.agent/rules/
+AGENTS.local.md
+CLAUDE.local.md
+*.local.md
 *.log
-.env*
+*.trace
+*.hprof
+*.profraw
+*.profdata
+.DS_Store
