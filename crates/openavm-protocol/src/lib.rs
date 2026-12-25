@@ -6,7 +6,7 @@ pub mod ring_spsc;
 pub mod vsock_frame;
 
 pub use input::{InputEvent, InputEventEncoder, InputProtocolError, MAX_TOUCH_SLOTS};
-pub use ring_spsc::{PiResamplerController, RingError, SpscRing};
+pub use ring_spsc::{PiResamplerController, RingError, SpscConsumer, SpscProducer, SpscRing};
 pub use vsock_frame::{
     ChannelId, FrameCodecError, FrameFlags, VsockFrame, VsockFrameHeader, MAX_FRAME_PAYLOAD_BYTES,
     VSOCK_FRAME_MAGIC,

@@ -10,7 +10,8 @@ pub const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0000_0001;
 pub const EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER: u32 = 0x0000_0002;
 pub const EROFS_FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x0000_0004;
 pub const EROFS_FEATURE_INCOMPAT_ZTAILPACKING: u32 = 0x0000_0010;
-pub const EROFS_FEATURE_INCOMPAT_FRAGMENTS: u32 = 0x0000_0040;
+pub const EROFS_FEATURE_INCOMPAT_FRAGMENTS: u32 = 0x0000_0020;
+pub const EROFS_FEATURE_INCOMPAT_XATTR_PREFIXES: u32 = 0x0000_0040;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ErofsError {
@@ -72,7 +73,8 @@ pub fn parse_erofs_superblock(image_prefix: &[u8]) -> Result<ErofsSuperblockInfo
     let block_size = 1u32 << blkszbits;
     let root_nid = read_u16_le(sb, 14);
     let blocks = read_u32_le(sb, 36);
-    let feature_incompat = read_u32_le(sb, 44);
+    // 依据 Linux `erofs_fs.h`: offset 44 为 xattr_blkaddr，48..64 为 uuid，64..80 为 volume_name，80..84 为 feature_incompat
+    let feature_incompat = read_u32_le(sb, 80);
 
     let vol_raw = &sb[64..80];
     let vol_end = vol_raw.iter().position(|&b| b == 0).unwrap_or(vol_raw.len());
@@ -128,9 +130,13 @@ mod tests {
         sb[12] = 14; // 1 << 14 = 16384 (16 KiB)
         sb[14..16].copy_from_slice(&36u16.to_le_bytes());
         sb[36..40].copy_from_slice(&512u32.to_le_bytes());
-        let incompat = EROFS_FEATURE_INCOMPAT_ZERO_PADDING | EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER;
-        sb[44..48].copy_from_slice(&incompat.to_le_bytes());
+        let incompat = EROFS_FEATURE_INCOMPAT_ZERO_PADDING
+            | EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER
+            | EROFS_FEATURE_INCOMPAT_FRAGMENTS;
+        // 写入 xattr_blkaddr 假地址（偏移 44）确保不会误读，并将真实 feature_incompat 写入偏移 80
+        sb[44..48].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         sb[64..77].copy_from_slice(b"openavm_vend\0");
+        sb[80..84].copy_from_slice(&incompat.to_le_bytes());
 
         let crc = crc32c::crc32c(&img[EROFS_SUPER_OFFSET..block_size]);
         let stored = if with_bad_crc { crc ^ 0xDEAD } else { crc };
@@ -148,6 +154,7 @@ mod tests {
         assert_eq!(info.total_bytes, 512 * 16384);
         assert!(info.has_lz4_zero_padding);
         assert!(info.has_big_pcluster);
+        assert!(info.has_fragments);
         assert!(info.checksum_verified);
         assert_eq!(info.volume_name, "openavm_vend");
     }

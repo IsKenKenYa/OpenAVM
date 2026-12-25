@@ -7,7 +7,7 @@ pub mod instance_store;
 
 pub use android_img::{
     AndroidImageFormat, DetectedImageReport, LpPartitionSummary, SparseHeaderInfo,
-    inspect_image_bytes, inspect_image_file,
+    expand_sparse_file, inspect_image_bytes, inspect_image_file,
 };
 pub use erofs::{ErofsError, ErofsSuperblockInfo, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET};
 pub use instance_store::{InstanceManifest, InstanceStore, StorageError};

@@ -10,6 +10,7 @@ pub mod quirks;
 pub use avf::{AvfConfigError, AvfDiskSpec, AvfLaunchSpec, AvfLaunchSpecBuilder, VsockPortMap};
 pub use gpu_policy::{
     BroccoliniSupervisor, GpuPipelineConfig, GpuVendor, MobileGpuQuirks, VrrFramePacer,
+    WorkerRecoveryOutcome, WorkerRecoveryStatus,
 };
 pub use lifecycle::{
     LifecycleError, ProcessCriticality, SnapshotPhase, SnapshotCoordinator, SupervisorPolicy,

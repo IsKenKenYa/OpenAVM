@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use thiserror::Error;
 
 /// `rutabaga_gfx` 中单开 Vulkan 路径的唯一合法 Capset 常量
 pub const CAPSET_GFXSTREAM_VULKAN: &str = "gfxstream-vulkan";
@@ -123,15 +122,22 @@ pub struct WorkerSlot {
     pub device_lost_count: u32,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum GpuSupervisorError {
-    #[error("Guest 进程 {0} 连续触发 VK_ERROR_DEVICE_LOST 达到上限，已隔离熔断")]
-    WorkerCircuitBroken(u32),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerRecoveryStatus {
+    Respawned { generation: u32 },
+    CircuitBroken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRecoveryOutcome {
+    pub guest_pid: u32,
+    pub orphaned_fences: Vec<u64>,
+    pub status: WorkerRecoveryStatus,
 }
 
 /// 按 Guest 进程派生的 Broccolini 渲染工作进程状态监控器：
-/// 当单个应用触发 `VK_ERROR_DEVICE_LOST` 或 Worker 异常退出时，自动退还该进程全部悬空 Fence
-/// 并递增代际重启独立 Worker，确保其他应用与 `:gpu_compositor` 零影响。
+/// 当单个应用触发 `VK_ERROR_DEVICE_LOST` 或 Worker 异常退出时，无论是否触发熔断上限，
+/// 均始终返回该进程全部悬空 Fence 列表供合成器立即退还唤醒，杜绝合成器永久等待。
 #[derive(Debug, Default)]
 pub struct BroccoliniSupervisor {
     workers: HashMap<u32, WorkerSlot>,
@@ -162,25 +168,28 @@ impl BroccoliniSupervisor {
         }
     }
 
-    /// 处理单个 Worker 的 `VK_ERROR_DEVICE_LOST` 或崩溃退出：
-    /// 返回需要立即唤醒退还的悬空 Fence 列表与新 Worker 代际号。
-    pub fn recover_device_lost(
-        &mut self,
-        guest_pid: u32,
-    ) -> Result<(Vec<u64>, u32), GpuSupervisorError> {
+    pub fn recover_device_lost(&mut self, guest_pid: u32) -> WorkerRecoveryOutcome {
         let slot = self.workers.entry(guest_pid).or_insert_with(|| WorkerSlot {
             guest_pid,
             worker_generation: 1,
             pending_fences: Vec::new(),
             device_lost_count: 0,
         });
-        let orphaned = std::mem::take(&mut slot.pending_fences);
+        let orphaned_fences = std::mem::take(&mut slot.pending_fences);
         slot.device_lost_count = slot.device_lost_count.saturating_add(1);
-        if slot.device_lost_count > self.max_device_lost_recoveries {
-            return Err(GpuSupervisorError::WorkerCircuitBroken(guest_pid));
+        let status = if slot.device_lost_count > self.max_device_lost_recoveries {
+            WorkerRecoveryStatus::CircuitBroken
+        } else {
+            slot.worker_generation = slot.worker_generation.saturating_add(1);
+            WorkerRecoveryStatus::Respawned {
+                generation: slot.worker_generation,
+            }
+        };
+        WorkerRecoveryOutcome {
+            guest_pid,
+            orphaned_fences,
+            status,
         }
-        slot.worker_generation = slot.worker_generation.saturating_add(1);
-        Ok((orphaned, slot.worker_generation))
     }
 
     pub fn active_worker_count(&self) -> usize {
@@ -252,26 +261,28 @@ mod tests {
     }
 
     #[test]
-    fn broccolini_isolates_device_lost_and_retires_only_affected_pid_fences() {
+    fn broccolini_isolates_device_lost_and_always_returns_fences_even_on_circuit_break() {
         let mut sup = BroccoliniSupervisor::new(2);
         sup.register_fence(101, 1);
         sup.register_fence(101, 2);
         sup.register_fence(202, 10);
 
-        let (orphans, generation) = sup.recover_device_lost(101).unwrap();
-        assert_eq!(orphans, vec![1, 2]);
-        assert_eq!(generation, 2);
+        let r1 = sup.recover_device_lost(101);
+        assert_eq!(r1.orphaned_fences, vec![1, 2]);
+        assert_eq!(r1.status, WorkerRecoveryStatus::Respawned { generation: 2 });
 
         // 其他进程 202 不受影响，继续正常回收
         sup.complete_fence(202, 10);
         assert_eq!(sup.active_worker_count(), 2);
 
-        // 超过恢复上限后熔断该单进程 Worker
-        sup.recover_device_lost(101).unwrap();
-        assert_eq!(
-            sup.recover_device_lost(101),
-            Err(GpuSupervisorError::WorkerCircuitBroken(101))
-        );
+        // 第 2 次恢复成功，第 3 次触发熔断但仍必须交回全部悬空 Fence 供合成器释放
+        let r2 = sup.recover_device_lost(101);
+        assert_eq!(r2.status, WorkerRecoveryStatus::Respawned { generation: 3 });
+
+        sup.register_fence(101, 99);
+        let terminal = sup.recover_device_lost(101);
+        assert_eq!(terminal.status, WorkerRecoveryStatus::CircuitBroken);
+        assert_eq!(terminal.orphaned_fences, vec![99]);
     }
 
     #[test]

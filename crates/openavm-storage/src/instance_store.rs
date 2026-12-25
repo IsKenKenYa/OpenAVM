@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,6 +20,10 @@ pub enum StorageError {
     InstanceNotFound(String),
     #[error("只读基础镜像 SHA-256 校验失败: 期望 {expected}，实际 {actual}")]
     BaseImageChecksumMismatch { expected: String, actual: String },
+    #[error("快照目标已存在: {0}")]
+    SnapshotAlreadyExists(String),
+    #[error("快照提交互斥锁中毒")]
+    LockPoisoned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +45,14 @@ pub struct InstanceManifest {
 #[derive(Debug, Clone)]
 pub struct InstanceStore {
     root_dir: PathBuf,
+    commit_lock: Arc<Mutex<()>>,
 }
 
 impl InstanceStore {
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
+            commit_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -168,18 +175,38 @@ impl InstanceStore {
         Ok(staging)
     }
 
+    /// 串行化提交快照：先预写入含新快照记录的 `manifest.json.tmp`，再重命名暂存目录并原子切换清单；
+    /// 若最终清单切换失败则自动将快照目录退回 `.staging`，确保可重试或被 `abort_snapshot` 清理。
     pub fn commit_snapshot(&self, instance_id: &str, snap_id: &str) -> Result<PathBuf, StorageError> {
         Self::validate_id(instance_id)?;
         Self::validate_id(snap_id)?;
+        let _guard = self.commit_lock.lock().map_err(|_| StorageError::LockPoisoned)?;
+
+        let dir = self.instance_dir(instance_id);
         let mut manifest = self.load_manifest(instance_id)?;
-        let snaps_dir = self.instance_dir(instance_id).join("snapshots");
+        let snaps_dir = dir.join("snapshots");
         let staging = snaps_dir.join(format!("{snap_id}.staging"));
         let final_dir = snaps_dir.join(snap_id);
-        fs::rename(&staging, &final_dir)?;
+        if final_dir.exists() {
+            return Err(StorageError::SnapshotAlreadyExists(snap_id.to_string()));
+        }
+
         if !manifest.committed_snapshots.iter().any(|s| s == snap_id) {
             manifest.committed_snapshots.push(snap_id.to_string());
         }
-        self.write_manifest_atomic(&self.instance_dir(instance_id), &manifest)?;
+        let tmp_manifest = dir.join("manifest.json.tmp");
+        let target_manifest = dir.join("manifest.json");
+        fs::write(&tmp_manifest, serde_json::to_vec_pretty(&manifest)?)?;
+
+        if let Err(err) = fs::rename(&staging, &final_dir) {
+            let _ = fs::remove_file(&tmp_manifest);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp_manifest, &target_manifest) {
+            let _ = fs::rename(&final_dir, &staging);
+            let _ = fs::remove_file(&tmp_manifest);
+            return Err(err.into());
+        }
         Ok(final_dir)
     }
 

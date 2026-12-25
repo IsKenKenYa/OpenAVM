@@ -1,11 +1,18 @@
-use crate::erofs::{EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET, ErofsSuperblockInfo, parse_erofs_superblock};
+use crate::erofs::{
+    EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET, ErofsError, ErofsSuperblockInfo,
+    parse_erofs_superblock,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use thiserror::Error;
 
 pub const ANDROID_SPARSE_MAGIC: u32 = 0xED26_FF3A;
+const CHUNK_TYPE_RAW: u16 = 0xCAC1;
+const CHUNK_TYPE_FILL: u16 = 0xCAC2;
+const CHUNK_TYPE_DONT_CARE: u16 = 0xCAC3;
+const CHUNK_TYPE_CRC32: u16 = 0xCAC4;
 pub const EXT4_SUPER_OFFSET: usize = 1024;
 pub const EXT4_MAGIC_OFFSET: usize = EXT4_SUPER_OFFSET + 56;
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -20,6 +27,8 @@ pub const LP_SECTOR_SIZE: u64 = 512;
 pub enum ImageInspectError {
     #[error("打开或读取镜像文件失败: {0}")]
     Io(#[from] std::io::Error),
+    #[error("EROFS 超级块校验失败: {0}")]
+    Erofs(#[from] ErofsError),
     #[error("Android Sparse 镜像头损坏或字段溢出: {0}")]
     CorruptSparseHeader(&'static str),
     #[error("Dynamic Partition super.img 元数据损坏: {0}")]
@@ -176,11 +185,12 @@ pub fn inspect_image_bytes(
         });
     }
     if read_u32_le(prefix, EROFS_SUPER_OFFSET) == Some(EROFS_SUPER_MAGIC_V1) {
-        let erofs = parse_erofs_superblock(prefix).ok();
+        // 严格向上传播 EROFS CRC32C 与超级块错误，禁止静默吞错放行损坏镜像
+        let erofs = parse_erofs_superblock(prefix)?;
         return Ok(DetectedImageReport {
             format: AndroidImageFormat::Erofs,
             file_size_bytes,
-            erofs,
+            erofs: Some(erofs),
             sparse: None,
             super_partitions: Vec::new(),
         });
@@ -222,6 +232,117 @@ pub fn inspect_image_file(path: &Path) -> Result<DetectedImageReport, ImageInspe
     let mut prefix = vec![0u8; read_len];
     file.read_exact(&mut prefix)?;
     inspect_image_bytes(&prefix, file_size_bytes)
+}
+
+/// 流式展开 Android Sparse 镜像为原生块设备镜像（支持 RAW / FILL / DONT_CARE 空洞跳过 / CRC32 校验块），
+/// 使导入的稀疏 AOSP GSI 可直接作为 AVF virtio-blk 磁盘挂载。
+pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, ImageInspectError> {
+    let mut src = File::open(src_path)?;
+    let mut hdr_buf = [0u8; 28];
+    src.read_exact(&mut hdr_buf)?;
+    if read_u32_le(&hdr_buf, 0) != Some(ANDROID_SPARSE_MAGIC) {
+        return Err(ImageInspectError::CorruptSparseHeader("非 Android Sparse 魔数"));
+    }
+    let info = parse_sparse_header(&hdr_buf)?;
+    let file_hdr_sz = read_u16_le(&hdr_buf, 8)
+        .ok_or(ImageInspectError::CorruptSparseHeader("file_hdr_sz"))? as usize;
+    let chunk_hdr_sz = read_u16_le(&hdr_buf, 10)
+        .ok_or(ImageInspectError::CorruptSparseHeader("chunk_hdr_sz"))? as usize;
+
+    if file_hdr_sz > 28 {
+        src.seek(SeekFrom::Current((file_hdr_sz - 28) as i64))?;
+    }
+
+    let mut dst = File::create(dst_path)?;
+    let mut written_blocks = 0u64;
+    let mut copy_buf = vec![0u8; 64 * 1024];
+
+    for _ in 0..info.total_chunks {
+        let mut chdr = [0u8; 12];
+        src.read_exact(&mut chdr)?;
+        if chunk_hdr_sz > 12 {
+            src.seek(SeekFrom::Current((chunk_hdr_sz - 12) as i64))?;
+        }
+        let chunk_type = read_u16_le(&chdr, 0)
+            .ok_or(ImageInspectError::CorruptSparseHeader("chunk_type"))?;
+        let chunk_blocks = u64::from(
+            read_u32_le(&chdr, 4).ok_or(ImageInspectError::CorruptSparseHeader("chunk_sz"))?,
+        );
+        let total_sz = u64::from(
+            read_u32_le(&chdr, 8).ok_or(ImageInspectError::CorruptSparseHeader("total_sz"))?,
+        );
+        let data_bytes = total_sz
+            .checked_sub(chunk_hdr_sz as u64)
+            .ok_or(ImageInspectError::CorruptSparseHeader("chunk total_sz 小于头长"))?;
+        let out_bytes = chunk_blocks
+            .checked_mul(u64::from(info.block_size))
+            .ok_or(ImageInspectError::CorruptSparseHeader("chunk 输出长度溢出"))?;
+
+        match chunk_type {
+            CHUNK_TYPE_RAW => {
+                if data_bytes != out_bytes {
+                    return Err(ImageInspectError::CorruptSparseHeader("RAW chunk 长度不匹配"));
+                }
+                let mut remaining = data_bytes;
+                while remaining > 0 {
+                    let take = (remaining as usize).min(copy_buf.len());
+                    src.read_exact(&mut copy_buf[..take])?;
+                    dst.write_all(&copy_buf[..take])?;
+                    remaining -= take as u64;
+                }
+                written_blocks = written_blocks
+                    .checked_add(chunk_blocks)
+                    .ok_or(ImageInspectError::CorruptSparseHeader("总块数溢出"))?;
+            }
+            CHUNK_TYPE_FILL => {
+                if data_bytes != 4 {
+                    return Err(ImageInspectError::CorruptSparseHeader("FILL chunk 必须含 4 字节填充值"));
+                }
+                let mut fill_word = [0u8; 4];
+                src.read_exact(&mut fill_word)?;
+                for slot in copy_buf.as_chunks_mut::<4>().0 {
+                    *slot = fill_word;
+                }
+                let mut remaining = out_bytes;
+                while remaining > 0 {
+                    let take = (remaining as usize).min(copy_buf.len());
+                    dst.write_all(&copy_buf[..take])?;
+                    remaining -= take as u64;
+                }
+                written_blocks = written_blocks
+                    .checked_add(chunk_blocks)
+                    .ok_or(ImageInspectError::CorruptSparseHeader("总块数溢出"))?;
+            }
+            CHUNK_TYPE_DONT_CARE => {
+                if data_bytes != 0 {
+                    return Err(ImageInspectError::CorruptSparseHeader("DONT_CARE chunk 不得携带数据"));
+                }
+                let skip = i64::try_from(out_bytes)
+                    .map_err(|_| ImageInspectError::CorruptSparseHeader("DONT_CARE 偏移超限"))?;
+                dst.seek(SeekFrom::Current(skip))?;
+                written_blocks = written_blocks
+                    .checked_add(chunk_blocks)
+                    .ok_or(ImageInspectError::CorruptSparseHeader("总块数溢出"))?;
+            }
+            CHUNK_TYPE_CRC32 => {
+                if data_bytes != 4 {
+                    return Err(ImageInspectError::CorruptSparseHeader("CRC32 chunk 必须为 4 字节"));
+                }
+                let mut crc_bytes = [0u8; 4];
+                src.read_exact(&mut crc_bytes)?;
+            }
+            _ => {
+                return Err(ImageInspectError::CorruptSparseHeader("未知 Sparse chunk 类型"));
+            }
+        }
+    }
+
+    if written_blocks != u64::from(info.total_blocks) {
+        return Err(ImageInspectError::CorruptSparseHeader("展开总块数与头声明不符"));
+    }
+    dst.set_len(info.expanded_size_bytes)?;
+    dst.sync_all()?;
+    Ok(info.expanded_size_bytes)
 }
 
 #[cfg(test)]
@@ -279,6 +400,76 @@ mod tests {
         assert_eq!(rep.super_partitions.len(), 2);
         assert_eq!(rep.super_partitions[0].name, "system_a");
         assert_eq!(rep.super_partitions[1].name, "vendor_a");
+    }
+
+    #[test]
+    fn propagates_erofs_checksum_error_instead_of_swallowing() {
+        let mut img = vec![0u8; 4096];
+        img[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4]
+            .copy_from_slice(&EROFS_SUPER_MAGIC_V1.to_le_bytes());
+        img[EROFS_SUPER_OFFSET + 4..EROFS_SUPER_OFFSET + 8]
+            .copy_from_slice(&0xBAD0_C0DEu32.to_le_bytes());
+        img[EROFS_SUPER_OFFSET + 8..EROFS_SUPER_OFFSET + 12].copy_from_slice(&1u32.to_le_bytes()); // SB_CHKSUM
+        img[EROFS_SUPER_OFFSET + 12] = 12; // 4096 bytes
+        assert!(matches!(
+            inspect_image_bytes(&img, 4096),
+            Err(ImageInspectError::Erofs(_))
+        ));
+    }
+
+    #[test]
+    fn expands_android_sparse_image_to_raw_ext4_correctly() {
+        let mut raw_blk0 = vec![0u8; 4096];
+        raw_blk0[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2]
+            .copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
+
+        // 构造包含 1 个 RAW 块 + 1 个 FILL 块 + 1 个 DONT_CARE 块的 Sparse 镜像（展开 12 KiB）
+        let mut sparse = Vec::new();
+        sparse.extend_from_slice(&ANDROID_SPARSE_MAGIC.to_le_bytes());
+        sparse.extend_from_slice(&1u16.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&28u16.to_le_bytes());
+        sparse.extend_from_slice(&12u16.to_le_bytes());
+        sparse.extend_from_slice(&4096u32.to_le_bytes());
+        sparse.extend_from_slice(&3u32.to_le_bytes()); // total_blocks
+        sparse.extend_from_slice(&3u32.to_le_bytes()); // total_chunks
+        sparse.extend_from_slice(&0u32.to_le_bytes()); // checksum
+
+        // Chunk 1: RAW (1 block)
+        sparse.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&(12u32 + 4096u32).to_le_bytes());
+        sparse.extend_from_slice(&raw_blk0);
+
+        // Chunk 2: FILL (1 block of 0xAABBCCDD)
+        sparse.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&(12u32 + 4u32).to_le_bytes());
+        sparse.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+
+        // Chunk 3: DONT_CARE (1 block)
+        sparse.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&12u32.to_le_bytes());
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch/test_sparse_expand");
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("in.sparse");
+        let dst = base.join("out.raw");
+        std::fs::write(&src, &sparse).unwrap();
+
+        let expanded = expand_sparse_file(&src, &dst).unwrap();
+        assert_eq!(expanded, 3 * 4096);
+        let rep = inspect_image_file(&dst).unwrap();
+        assert_eq!(rep.format, AndroidImageFormat::Ext4);
+        let raw_out = std::fs::read(&dst).unwrap();
+        assert_eq!(&raw_out[4096..4100], &0xAABB_CCDDu32.to_le_bytes());
+        assert_eq!(&raw_out[8192..8196], &[0, 0, 0, 0]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

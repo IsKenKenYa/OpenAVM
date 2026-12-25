@@ -102,14 +102,22 @@ impl InputEventEncoder {
         Ok((free, true))
     }
 
-    /// 编码完整多点触控帧（仅更新本次提交的活动触点，并自动释放已离开的旧槽位）。
+    /// 编码完整多点触控帧：在修改任何槽位状态前先校验全部坐标与去重触点总数，
+    /// 保证拒绝异常帧后内部槽位与 Guest 侧保持完全一致。
     pub fn encode_touch_frame(
         &mut self,
         contacts: &[TouchContact],
     ) -> Result<Vec<InputEvent>, InputProtocolError> {
+        let mut distinct_ids: Vec<u32> = Vec::with_capacity(contacts.len());
         for c in contacts {
             if c.x < 0 || c.y < 0 {
                 return Err(InputProtocolError::NegativeCoordinate { x: c.x, y: c.y });
+            }
+            if !distinct_ids.contains(&c.pointer_id) {
+                if distinct_ids.len() >= MAX_TOUCH_SLOTS {
+                    return Err(InputProtocolError::TouchSlotExhausted(c.pointer_id));
+                }
+                distinct_ids.push(c.pointer_id);
             }
         }
         let had_any = self.active_slots.iter().any(Option::is_some);
@@ -231,9 +239,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_slot_overflow_and_negative_coords() {
+    fn rejects_slot_overflow_without_corrupting_prior_touch_state() {
         let mut enc = InputEventEncoder::new();
-        let too_many: Vec<TouchContact> = (0..=MAX_TOUCH_SLOTS as u32)
+        // 先建立一个有效触点
+        let initial = enc
+            .encode_touch_frame(&[TouchContact {
+                pointer_id: 7,
+                x: 50,
+                y: 60,
+            }])
+            .unwrap();
+        assert!(initial.contains(&InputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 1)));
+
+        // 提交超限帧被拒绝后，原有触点 7 的槽位不得被清空或破坏
+        let too_many: Vec<TouchContact> = (100..=100 + MAX_TOUCH_SLOTS as u32)
             .map(|id| TouchContact {
                 pointer_id: id,
                 x: 10,
@@ -243,9 +262,15 @@ mod tests {
         assert_eq!(
             enc.encode_touch_frame(&too_many),
             Err(InputProtocolError::TouchSlotExhausted(
-                MAX_TOUCH_SLOTS as u32
+                100 + MAX_TOUCH_SLOTS as u32
             ))
         );
+
+        // 紧随其后的合法释放帧仍能正确发出触点 7 的 RELEASE (-1) 与 BTN_TOUCH=0
+        let release = enc.encode_touch_frame(&[]).unwrap();
+        assert!(release.contains(&InputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, -1)));
+        assert!(release.contains(&InputEvent::new(EV_KEY, BTN_TOUCH, 0)));
+
         assert_eq!(
             enc.encode_touch_frame(&[TouchContact {
                 pointer_id: 1,

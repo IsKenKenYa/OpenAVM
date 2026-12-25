@@ -116,20 +116,28 @@ impl VsockFrame {
         })
     }
 
+    /// 编码阶段始终从当前 `self.payload` 实时推导长度与 CRC32C，防止负载被修改后线格式元数据失配。
     pub fn encode(&self) -> Result<Vec<u8>, FrameCodecError> {
         if self.payload.len() > MAX_FRAME_PAYLOAD_BYTES {
             return Err(FrameCodecError::PayloadTooLarge {
                 size: self.payload.len(),
             });
         }
+        let payload_len = u32::try_from(self.payload.len()).map_err(|_| {
+            FrameCodecError::PayloadTooLarge {
+                size: self.payload.len(),
+            }
+        })?;
+        let payload_crc32c = crc32c::crc32c(&self.payload);
+
         let mut out = Vec::with_capacity(VSOCK_HEADER_BYTES + self.payload.len());
         out.extend_from_slice(&VSOCK_FRAME_MAGIC.to_le_bytes());
         out.push(VSOCK_PROTOCOL_VERSION);
         out.push(self.header.channel as u8);
         out.extend_from_slice(&self.header.flags.0.to_le_bytes());
         out.extend_from_slice(&self.header.seq.to_le_bytes());
-        out.extend_from_slice(&self.header.payload_len.to_le_bytes());
-        out.extend_from_slice(&self.header.payload_crc32c.to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&payload_crc32c.to_le_bytes());
         out.extend_from_slice(&self.payload);
         Ok(out)
     }
@@ -252,6 +260,17 @@ mod tests {
             VsockFrame::decode(&bad_len),
             Err(FrameCodecError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn encode_recomputes_length_and_crc_after_payload_mutation() {
+        let mut frame = VsockFrame::new(ChannelId::Control, FrameFlags::NONE, 9, vec![1, 2]).unwrap();
+        frame.payload.extend_from_slice(&[3, 4, 5]);
+        let bytes = frame.encode().unwrap();
+        let (decoded, consumed) = VsockFrame::decode(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded.payload, vec![1, 2, 3, 4, 5]);
+        assert_eq!(decoded.header.payload_len, 5);
     }
 
     #[test]

@@ -1,15 +1,16 @@
 //! 面向 Android 宿主（Kotlin / Jetpack Compose）的薄 JNI 桥接层。
-//! 所有内部核心逻辑均位于 `openavm-core` / `openavm-storage` / `openavm-protocol`，
-//! 本层仅负责无 Panic 的结构化 JSON 编解码与 JNI 字符串转换。
+//! 所有核心业务均位于 `openavm-core` / `openavm-storage` / `openavm-protocol`，
+//! 本层仅负责无 Panic 的结构化 JSON / 字节帧编解码与 JNI 类型转换。
 
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jbyteArray, jint, jlong, jstring};
 use openavm_core::{
-    AvfLaunchSpecBuilder, DeviceCapabilities, GpuPipelineConfig, MemInfoSnapshot,
-    MemPressureMonitor, QuirkDecision, resolve_backend_and_quirks,
+    AvfLaunchSpecBuilder, DeviceCapabilities, GpuPipelineConfig, GuestKernelProfile, LmkCommand,
+    MemInfoSnapshot, MemPressureMonitor, QuirkDecision, resolve_backend_and_quirks,
 };
-use openavm_storage::inspect_image_file;
+use openavm_protocol::{ChannelId, FrameFlags, VsockFrame};
+use openavm_storage::{expand_sparse_file, inspect_image_file};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -45,10 +46,18 @@ fn write_jstring(env: &mut JNIEnv, value: &str) -> jstring {
     }
 }
 
+fn write_jbyte_array(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
+    match env.byte_array_from_slice(bytes) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[derive(Deserialize)]
 struct AvfBuildRequest {
     vm_name: String,
     kernel_path: String,
+    kernel_profile: Option<GuestKernelProfile>,
     initrd_path: String,
     system_gsi_path: String,
     vendor_erofs_path: String,
@@ -60,7 +69,11 @@ struct AvfBuildRequest {
     target_refresh_hz: u32,
 }
 
-/// 纯 Rust 业务入口（可直接被宿主单元测试调用，无需 JVM 环境）。
+#[derive(Serialize)]
+struct ExpandedSparseResponse {
+    expanded_size_bytes: u64,
+}
+
 pub fn resolve_quirks_json(capabilities_json: &str) -> String {
     let res = serde_json::from_str::<DeviceCapabilities>(capabilities_json)
         .map_err(|e| format!("解析设备能力 JSON 失败: {e}"))
@@ -86,6 +99,9 @@ pub fn build_avf_spec_json(request_json: &str, quirks_json: &str) -> String {
                 req.display_dpi,
                 req.target_refresh_hz,
             );
+        if let Some(profile) = req.kernel_profile {
+            builder = builder.kernel_profile(profile);
+        }
         if let Some(mib) = req.memory_mib {
             builder = builder.memory_mib(mib);
         }
@@ -96,6 +112,15 @@ pub fn build_avf_spec_json(request_json: &str, quirks_json: &str) -> String {
 
 pub fn inspect_image_path_json(path: &str) -> String {
     let res = inspect_image_file(Path::new(path)).map_err(|e| e.to_string());
+    to_json_envelope(res)
+}
+
+pub fn expand_sparse_image_json(src_path: &str, dst_path: &str) -> String {
+    let res = expand_sparse_file(Path::new(src_path), Path::new(dst_path))
+        .map(|expanded_size_bytes| ExpandedSparseResponse {
+            expanded_size_bytes,
+        })
+        .map_err(|e| e.to_string());
     to_json_envelope(res)
 }
 
@@ -120,6 +145,29 @@ pub fn evaluate_memory_slope_json(
         Ok(mon.observe(curr))
     })();
     to_json_envelope(res)
+}
+
+pub fn encode_vsock_frame_bytes(
+    channel_raw: u8,
+    flags_raw: u16,
+    seq: u32,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let channel = ChannelId::from_u8(channel_raw).map_err(|e| e.to_string())?;
+    let frame = VsockFrame::new(channel, FrameFlags(flags_raw), seq, payload)
+        .map_err(|e| e.to_string())?;
+    frame.encode().map_err(|e| e.to_string())
+}
+
+pub fn encode_lmk_trim_frame_bytes(seq: u32, min_oom_adj: i32) -> Result<Vec<u8>, String> {
+    // 将 AOSP `LMK_PROCPRIO` 指令封装至 `ChannelId::Control` Vsock 帧发送给 Guest 守护进程
+    let cmd = LmkCommand::ProcPrio {
+        pid: 0,
+        uid: 0,
+        oom_adj: min_oom_adj,
+    }
+    .encode_be();
+    encode_vsock_frame_bytes(ChannelId::Control as u8, 0, seq, cmd)
 }
 
 #[unsafe(no_mangle)]
@@ -174,6 +222,20 @@ pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeI
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeExpandSparseImageJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    src_path: JString,
+    dst_path: JString,
+) -> jstring {
+    let out = match (read_jstring(&mut env, src_path), read_jstring(&mut env, dst_path)) {
+        (Ok(s), Ok(d)) => expand_sparse_image_json(&s, &d),
+        (Err(e), _) | (_, Err(e)) => to_json_envelope::<()>(Err(e)),
+    };
+    write_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeResolveGpuPolicyJson(
     mut env: JNIEnv,
     _class: JClass,
@@ -191,9 +253,9 @@ pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeE
     mut env: JNIEnv,
     _class: JClass,
     prev_meminfo: JString,
-    prev_ts_ms: i64,
+    prev_ts_ms: jlong,
     curr_meminfo: JString,
-    curr_ts_ms: i64,
+    curr_ts_ms: jlong,
 ) -> jstring {
     let out = match (
         read_jstring(&mut env, prev_meminfo),
@@ -210,13 +272,50 @@ pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeE
     write_jstring(&mut env, &out)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeEncodeVsockFrame(
+    mut env: JNIEnv,
+    _class: JClass,
+    channel_id: jint,
+    flags: jint,
+    seq: jint,
+    payload: JByteArray,
+) -> jbyteArray {
+    let Ok(raw_payload) = env.convert_byte_array(&payload) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(ch) = u8::try_from(channel_id) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(fl) = u16::try_from(flags) else {
+        return std::ptr::null_mut();
+    };
+    match encode_vsock_frame_bytes(ch, fl, seq as u32, raw_payload) {
+        Ok(bytes) => write_jbyte_array(&mut env, &bytes),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeEncodeLmkTrimFrame(
+    mut env: JNIEnv,
+    _class: JClass,
+    seq: jint,
+    min_oom_adj: jint,
+) -> jbyteArray {
+    match encode_lmk_trim_frame_bytes(seq as u32, min_oom_adj) {
+        Ok(bytes) => write_jbyte_array(&mut env, &bytes),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn jni_json_roundtrip_handles_valid_and_invalid_inputs_without_panicking() {
+    fn jni_json_roundtrip_and_control_frames_work_without_panicking() {
         let bad = resolve_quirks_json("{not-json");
         assert!(bad.contains(r#""ok":"false""#));
 
@@ -224,5 +323,11 @@ mod tests {
         assert!(gpu.contains(r#""ok":"true""#));
         assert!(gpu.contains(r#""gfxstream-vulkan""#));
         assert!(gpu.contains(r#""afbc""#));
+
+        let trim = encode_lmk_trim_frame_bytes(5, 500).unwrap();
+        let (decoded, consumed) = VsockFrame::decode(&trim).unwrap();
+        assert_eq!(consumed, trim.len());
+        assert_eq!(decoded.header.channel, ChannelId::Control);
+        assert_eq!(decoded.payload.len(), 16);
     }
 }

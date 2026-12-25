@@ -1,4 +1,4 @@
-use crate::quirks::{AvfCpuTopology, BackendChoice, QuirkDecision};
+use crate::quirks::{AvfCpuTopology, BackendChoice, GuestKernelProfile, QuirkDecision};
 use openavm_protocol::ChannelId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -69,6 +69,11 @@ pub enum AvfConfigError {
     },
     #[error("只读系统或 Vendor 分区禁止以可写模式挂载: {0}")]
     ReadOnlyPartitionMarkedWritable(String),
+    #[error("内核镜像档位不匹配当前 SoC 安全要求: 必需 {required:?}，实际提供 {provided:?}")]
+    KernelProfileMismatch {
+        required: GuestKernelProfile,
+        provided: GuestKernelProfile,
+    },
 }
 
 /// 交付给 Android 宿主 `VirtualMachineManager` / `VirtualMachineCustomImageConfig` 的确定性启动规格。
@@ -97,6 +102,7 @@ pub struct AvfLaunchSpec {
 pub struct AvfLaunchSpecBuilder {
     vm_name: String,
     kernel_path: String,
+    kernel_profile: Option<GuestKernelProfile>,
     initrd_path: String,
     system_gsi_path: String,
     vendor_erofs_path: String,
@@ -114,6 +120,7 @@ impl AvfLaunchSpecBuilder {
         Self {
             vm_name: vm_name.into(),
             kernel_path: String::new(),
+            kernel_profile: None,
             initrd_path: String::new(),
             system_gsi_path: String::new(),
             vendor_erofs_path: String::new(),
@@ -129,6 +136,11 @@ impl AvfLaunchSpecBuilder {
 
     pub fn kernel(mut self, path: impl Into<String>) -> Self {
         self.kernel_path = path.into();
+        self
+    }
+
+    pub fn kernel_profile(mut self, profile: GuestKernelProfile) -> Self {
+        self.kernel_profile = Some(profile);
         self
     }
 
@@ -186,6 +198,21 @@ impl AvfLaunchSpecBuilder {
         }
         if self.userdata_path.trim().is_empty() {
             return Err(AvfConfigError::MissingImage("userdata_path"));
+        }
+        // 联发科 GenieZone 等要求安全 LTS 6.6/6.12 档位时，强校验提供的内核档位防止触发 EL2 看门狗复位
+        if quirk.kernel_profile == GuestKernelProfile::Lts6_6Or6_12Safe {
+            match self.kernel_profile {
+                Some(GuestKernelProfile::Lts6_6Or6_12Safe) => {}
+                Some(other) => {
+                    return Err(AvfConfigError::KernelProfileMismatch {
+                        required: GuestKernelProfile::Lts6_6Or6_12Safe,
+                        provided: other,
+                    });
+                }
+                None => {
+                    return Err(AvfConfigError::MissingImage("verified_lts_kernel_profile"));
+                }
+            }
         }
 
         let memory_mib = self.memory_mib.unwrap_or(quirk.recommended_guest_ram_mib);
@@ -332,6 +359,25 @@ mod tests {
         assert_eq!(
             AvfLaunchSpecBuilder::new("vm1").build(&quirk_ok),
             Err(AvfConfigError::MissingImage("kernel_path"))
+        );
+
+        // 联发科 GenieZone 强制要求已校验的 LTS 6.6/6.12 内核档位
+        let mut mtk_quirk = ready_quirk();
+        mtk_quirk.kernel_profile = GuestKernelProfile::Lts6_6Or6_12Safe;
+        let mismatch = AvfLaunchSpecBuilder::new("vm-mtk")
+            .kernel("/data/kernel-7.3")
+            .kernel_profile(GuestKernelProfile::Gki6_12Standard)
+            .initrd("/data/initrd")
+            .system_gsi("/data/gsi.img")
+            .vendor_erofs("/data/vendor.erofs")
+            .userdata("/data/userdata.img")
+            .build(&mtk_quirk);
+        assert_eq!(
+            mismatch,
+            Err(AvfConfigError::KernelProfileMismatch {
+                required: GuestKernelProfile::Lts6_6Or6_12Safe,
+                provided: GuestKernelProfile::Gki6_12Standard,
+            })
         );
     }
 }
