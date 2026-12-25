@@ -11,20 +11,36 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,7 +50,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import java.io.File
@@ -51,6 +70,7 @@ import org.openavm.nativebridge.QuirkDecisionModel
 import org.openavm.service.VmSupervisorService
 import org.openavm.storage.ImageSlot
 import org.openavm.storage.RomSafImporter
+import org.openavm.ui.theme.OpenAvmTheme
 
 private const val DEFAULT_USERDATA_SIZE_BYTES = 2L * 1024L * 1024L * 1024L
 
@@ -59,27 +79,29 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme {
+            OpenAvmTheme {
                 OpenAvmHomeScreen()
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun OpenAvmHomeScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    var coreVersion by remember { mutableStateOf("未加载") }
+    var coreVersion by remember { mutableStateOf("") }
     var quirkDecision by remember { mutableStateOf<QuirkDecisionModel?>(null) }
-    var statusMessage by remember { mutableStateOf("正在探测宿主能力...") }
-    var launching by remember { mutableStateOf(false) }
-    // 使用 rememberSaveable 持久化选中的槽位名称，防止打开系统 SAF 期间 Activity 重建导致槽位错乱
+    var statusMessage by remember { mutableStateOf("正在探测宿主虚拟化能力") }
+    var isBusy by remember { mutableStateOf(true) }
     var pendingSlotName by rememberSaveable { mutableStateOf(ImageSlot.SYSTEM_GSI.name) }
     val importedPaths = remember { mutableStateMapOf<ImageSlot, String>() }
 
     fun refreshCapabilities() {
+        isBusy = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -91,10 +113,15 @@ private fun OpenAvmHomeScreen() {
                     ver to model
                 }
             }
+            isBusy = false
             result.onSuccess { (ver, model) ->
                 coreVersion = ver
                 quirkDecision = model
-                statusMessage = "已就绪：后端=${model.backend}，拓扑=${model.cpuTopology}"
+                statusMessage = when (model.backend) {
+                    "avf_hardware" -> "AVF 硬件虚拟化已就绪"
+                    "avf_awaiting_one_time_grant" -> "等待一次性 ADB 授权"
+                    else -> "设备未开放非受保护 AVF"
+                }
             }.onFailure { err ->
                 statusMessage = "探测失败：${err.message ?: "请检查原生库加载状态"}"
             }
@@ -122,69 +149,154 @@ private fun OpenAvmHomeScreen() {
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         val targetSlot = runCatching { ImageSlot.valueOf(pendingSlotName) }.getOrDefault(ImageSlot.SYSTEM_GSI)
-        statusMessage = "正在经 SAF 导入并校验 ${targetSlot.label}..."
+        isBusy = true
+        statusMessage = "正在导入并校验 ${targetSlot.label}"
         scope.launch {
             RomSafImporter.importFromUri(context, targetSlot, uri)
                 .onSuccess { imported ->
                     importedPaths[targetSlot] = imported.localPath
-                    statusMessage = "已导入 ${targetSlot.label}：格式=${imported.report.format}，" +
-                        "大小=${imported.report.fileSizeBytes / (1024 * 1024)} MiB"
+                    statusMessage = "已导入 ${targetSlot.label}（${imported.report.format}，" +
+                        "${imported.report.fileSizeBytes / (1024 * 1024)} MiB）"
                 }
                 .onFailure { err ->
                     statusMessage = "导入失败：${err.message ?: "请重新选取有效镜像"}"
                 }
+            isBusy = false
         }
     }
 
-    Scaffold { padding ->
-        Column(
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.surface,
+        topBar = {
+            LargeTopAppBar(
+                title = {
+                    Text(
+                        text = "OpenAVM",
+                        style = MaterialTheme.typography.headlineLarge,
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ),
+                scrollBehavior = scrollBehavior,
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .consumeWindowInsets(innerPadding),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = innerPadding.calculateTopPadding() + 8.dp,
+                bottom = innerPadding.calculateBottomPadding() + 24.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(
-                text = "OpenAVM",
-                style = MaterialTheme.typography.headlineMedium,
-            )
-            Text(
-                text = "核心版本 $coreVersion · $statusMessage",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            item(key = "status_banner") {
+                val bannerColor = when (quirkDecision?.backend) {
+                    "avf_hardware" -> MaterialTheme.colorScheme.primaryContainer
+                    "avf_awaiting_one_time_grant" -> MaterialTheme.colorScheme.tertiaryContainer
+                    null -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    else -> MaterialTheme.colorScheme.secondaryContainer
+                }
+                val contentColor = when (quirkDecision?.backend) {
+                    "avf_hardware" -> MaterialTheme.colorScheme.onPrimaryContainer
+                    "avf_awaiting_one_time_grant" -> MaterialTheme.colorScheme.onTertiaryContainer
+                    null -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onSecondaryContainer
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = bannerColor,
+                    contentColor = contentColor,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = statusMessage,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            if (coreVersion.isNotBlank()) {
+                                Text(
+                                    text = "引擎 $coreVersion",
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+                        if (isBusy) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(40.dp))
+                        }
+                    }
+                }
+            }
 
             quirkDecision?.let { decision ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                item(key = "device_policy") {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.extraLarge,
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
                     ) {
-                        Text("硬件虚拟化与平台策略", style = MaterialTheme.typography.titleMedium)
-                        Text("执行后端：${decision.backend}")
-                        Text("SoC / Hypervisor：${decision.socFamily} / ${decision.hypervisor}")
-                        Text("安全 CPU 拓扑：${decision.cpuTopology} · 内核档位：${decision.kernelProfile}")
-                        Text("建议 Guest 内存：${decision.recommendedGuestRamMib} MiB")
-                        decision.diagnostics.forEach { line ->
-                            Text("• $line", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { refreshCapabilities() }) {
-                                Text("重新探测")
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "硬件虚拟化策略",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            PolicyRow(label = "执行后端", value = decision.backend)
+                            PolicyRow(label = "SoC 与 Hypervisor", value = "${decision.socFamily} / ${decision.hypervisor}")
+                            PolicyRow(label = "CPU 拓扑", value = decision.cpuTopology)
+                            PolicyRow(label = "内核档位", value = decision.kernelProfile)
+                            PolicyRow(label = "内存预算", value = "${decision.recommendedGuestRamMib} MiB")
+
+                            if (decision.diagnostics.isNotEmpty()) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                decision.diagnostics.forEach { note ->
+                                    Text(
+                                        text = note,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
-                            if (decision.backend == "avf_awaiting_one_time_grant") {
-                                Button(
-                                    onClick = {
-                                        val cmd = AvfGrantCommands.buildOneTimeAdbGrantCommand(
-                                            context.packageName,
-                                        )
-                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(ClipData.newPlainText("OpenAVM ADB Grant", cmd))
-                                        statusMessage = "已复制一次性 ADB 授权命令，执行后点击“重新探测”"
-                                    },
+
+                            Spacer(Modifier.height(4.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = { refreshCapabilities() },
+                                    shapes = ButtonDefaults.shapes(),
                                 ) {
-                                    Text("复制一次性授权命令")
+                                    Text("重新探测")
+                                }
+                                if (decision.backend == "avf_awaiting_one_time_grant") {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val cmd = AvfGrantCommands.buildOneTimeAdbGrantCommand(
+                                                context.packageName,
+                                            )
+                                            val cm = context.getSystemService(ClipboardManager::class.java)
+                                            cm?.setPrimaryClip(ClipData.newPlainText("OpenAVM ADB Grant", cmd))
+                                            statusMessage = "已复制一次性 ADB 授权命令，执行后点击“重新探测”"
+                                        },
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Text("复制授权命令")
+                                    }
                                 }
                             }
                         }
@@ -192,116 +304,163 @@ private fun OpenAvmHomeScreen() {
                 }
             }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+            item(key = "images_header") {
+                Text(
+                    text = "系统镜像",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+
+            items(ImageSlot.entries, key = { it.name }) { slot ->
+                val isReady = importedPaths[slot] != null
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
                 ) {
-                    Text("系统镜像导入（SAF）", style = MaterialTheme.typography.titleMedium)
-                    ImageSlot.entries.forEach { slot ->
-                        val imported = importedPaths[slot]
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(slot.label, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    text = if (imported != null) "已就绪" else "未导入",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            OutlinedButton(
+                    ListItem(
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                        supportingContent = {
+                            Text(
+                                text = if (isReady) "已校验就绪" else "未导入",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isReady) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                        trailingContent = {
+                            FilledTonalButton(
                                 onClick = {
                                     pendingSlotName = slot.name
                                     safPicker.launch(arrayOf("*/*"))
                                 },
+                                shapes = ButtonDefaults.shapes(),
                             ) {
-                                Text("选取文件")
+                                Text(if (isReady) "替换" else "选取")
                             }
-                        }
+                        },
+                    ) {
+                        Text(
+                            text = slot.label,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
                     }
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Button(
-                    modifier = Modifier.weight(1f),
-                    enabled = !launching && quirkDecision?.backend == "avf_hardware",
-                    onClick = {
-                        val decision = quirkDecision ?: return@Button
-                        launching = true
-                        statusMessage = "正在后台准备 userdata 与启动规格..."
-                        scope.launch {
-                            val prepared = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val userdata = File(context.filesDir, "instances/default/userdata.img")
-                                    userdata.parentFile?.mkdirs()
-                                    // 首次启动前分配 2 GiB 稀疏可写块设备镜像，后续启动保留现有数据
-                                    if (!userdata.exists() || userdata.length() == 0L) {
-                                        RandomAccessFile(userdata, "rw").use { raf ->
-                                            raf.setLength(DEFAULT_USERDATA_SIZE_BYTES)
+            item(key = "launch_actions") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Button(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = ButtonDefaults.MediumContainerHeight),
+                        enabled = !isBusy && quirkDecision?.backend == "avf_hardware",
+                        shapes = ButtonDefaults.shapes(),
+                        onClick = {
+                            val decision = quirkDecision ?: return@Button
+                            isBusy = true
+                            statusMessage = "正在准备可写数据盘与启动规格"
+                            scope.launch {
+                                val prepared = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val userdata = File(context.filesDir, "instances/default/userdata.img")
+                                        userdata.parentFile?.mkdirs()
+                                        if (!userdata.exists() || userdata.length() == 0L) {
+                                            RandomAccessFile(userdata, "rw").use { raf ->
+                                                raf.setLength(DEFAULT_USERDATA_SIZE_BYTES)
+                                            }
                                         }
-                                    }
 
-                                    val reqJson = JSONObject().apply {
-                                        put("vm_name", "openavm_default")
-                                        put("kernel_path", importedPaths[ImageSlot.KERNEL].orEmpty())
-                                        put("kernel_profile", decision.kernelProfile)
-                                        put("initrd_path", importedPaths[ImageSlot.INITRD].orEmpty())
-                                        put("system_gsi_path", importedPaths[ImageSlot.SYSTEM_GSI].orEmpty())
-                                        put("vendor_erofs_path", importedPaths[ImageSlot.VENDOR_EROFS].orEmpty())
-                                        put("userdata_path", userdata.absolutePath)
-                                        put("memory_mib", decision.recommendedGuestRamMib)
-                                        put("display_width", 1080)
-                                        put("display_height", 2400)
-                                        put("display_dpi", 420)
-                                        put("target_refresh_hz", 120)
-                                    }.toString()
+                                        val reqJson = JSONObject().apply {
+                                            put("vm_name", "openavm_default")
+                                            put("kernel_path", importedPaths[ImageSlot.KERNEL].orEmpty())
+                                            put("kernel_profile", decision.kernelProfile)
+                                            put("initrd_path", importedPaths[ImageSlot.INITRD].orEmpty())
+                                            put("system_gsi_path", importedPaths[ImageSlot.SYSTEM_GSI].orEmpty())
+                                            put("vendor_erofs_path", importedPaths[ImageSlot.VENDOR_EROFS].orEmpty())
+                                            put("userdata_path", userdata.absolutePath)
+                                            put("memory_mib", decision.recommendedGuestRamMib)
+                                            put("display_width", 1080)
+                                            put("display_height", 2400)
+                                            put("display_dpi", 420)
+                                            put("target_refresh_hz", 120)
+                                        }.toString()
 
-                                    val specEnvelope = OpenAvmNativeBridge.nativeBuildAvfLaunchSpecJson(
-                                        reqJson,
-                                        decision.rawDataJson,
-                                    )
-                                    val parsed = JSONObject(specEnvelope)
-                                    if (parsed.optString("ok") != "true") {
-                                        error(parsed.optString("error", "请先导入全部必需镜像"))
+                                        val specEnvelope = OpenAvmNativeBridge.nativeBuildAvfLaunchSpecJson(
+                                            reqJson,
+                                            decision.rawDataJson,
+                                        )
+                                        val parsed = JSONObject(specEnvelope)
+                                        if (parsed.optString("ok") != "true") {
+                                            error(parsed.optString("error", "请先导入全部必需镜像"))
+                                        }
+                                        parsed.getJSONObject("data").toString()
                                     }
-                                    parsed.getJSONObject("data").toString()
+                                }
+                                isBusy = false
+                                prepared.onSuccess { specJson ->
+                                    val sessionId = System.nanoTime()
+                                    val svcIntent = Intent(context, VmSupervisorService::class.java).apply {
+                                        action = VmSupervisorService.ACTION_START_AVF
+                                        putExtra(VmSupervisorService.EXTRA_LAUNCH_SPEC_JSON, specJson)
+                                    }
+                                    context.startForegroundService(svcIntent)
+                                    val displayIntent = Intent(context, VmDisplayActivity::class.java).apply {
+                                        putExtra(VmDisplayActivity.EXTRA_SESSION_ID, sessionId)
+                                    }
+                                    context.startActivity(displayIntent)
+                                }.onFailure { err ->
+                                    statusMessage = "无法启动：${err.message ?: "请检查镜像完整性"}"
                                 }
                             }
-                            launching = false
-                            prepared.onSuccess { specJson ->
-                                val sessionId = System.nanoTime()
-                                val svcIntent = Intent(context, VmSupervisorService::class.java).apply {
-                                    action = VmSupervisorService.ACTION_START_AVF
-                                    putExtra(VmSupervisorService.EXTRA_LAUNCH_SPEC_JSON, specJson)
-                                }
-                                context.startForegroundService(svcIntent)
-                                val displayIntent = Intent(context, VmDisplayActivity::class.java).apply {
-                                    putExtra(VmDisplayActivity.EXTRA_SESSION_ID, sessionId)
-                                }
-                                context.startActivity(displayIntent)
-                            }.onFailure { err ->
-                                statusMessage = "无法启动：${err.message ?: "镜像或存储准备失败"}"
-                            }
-                        }
-                    },
-                ) {
-                    Text(if (launching) "准备中..." else "启动 AVF 实例")
-                }
+                        },
+                    ) {
+                        Text(
+                            text = if (isBusy) "准备中" else "启动 AVF 实例",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
 
-                OutlinedButton(
-                    onClick = {
-                        context.startActivity(Intent(context, VmDisplayActivity::class.java))
-                    },
-                ) {
-                    Text("打开显示窗口")
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = ButtonDefaults.MediumContainerHeight),
+                        shapes = ButtonDefaults.shapes(),
+                        onClick = {
+                            context.startActivity(Intent(context, VmDisplayActivity::class.java))
+                        },
+                    ) {
+                        Text("显示窗口")
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PolicyRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }

@@ -6,16 +6,20 @@ import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -26,9 +30,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import org.openavm.display.SurfaceHostController
 import org.openavm.display.VmDisplaySessionRegistry
 import org.openavm.service.VmSupervisorService
+import org.openavm.ui.theme.OpenAvmTheme
 
 /**
- * 虚拟机显示容器：
+ * 遵循 Material 3 Expressive 规范的虚拟机显示容器：
  * 绑定至 `VmDisplaySessionRegistry` 维护的共享离屏 `SurfaceControl`，
  * 旋转、分屏、折叠屏形态变化与画中画切换仅做同一图层热重绑，并将分辨率变更转发至 `:vm_supervisor`。
  */
@@ -38,6 +43,7 @@ class VmDisplayActivity : ComponentActivity() {
 
     private lateinit var surfaceHost: SurfaceHostController
 
+    @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -51,7 +57,7 @@ class VmDisplayActivity : ComponentActivity() {
                 lastFrameDeltaNs = (deadlineNs - frameNs).coerceAtLeast(0L)
             },
             onLiveResize = { w, h ->
-                lastResizeLabel = "${w}x${h} (热重绑=${surfaceHost.state.rebindCount})"
+                lastResizeLabel = "${w}x${h} · 热重绑 ${surfaceHost.state.rebindCount}"
                 val resizeIntent = Intent(this, VmSupervisorService::class.java).apply {
                     action = VmSupervisorService.ACTION_RESIZE_DISPLAY
                     putExtra(VmSupervisorService.EXTRA_DISPLAY_WIDTH, w)
@@ -62,37 +68,48 @@ class VmDisplayActivity : ComponentActivity() {
         )
 
         setContent {
-            MaterialTheme {
-                Scaffold { padding ->
+            OpenAvmTheme {
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = "$lastResizeLabel · VSync ${lastFrameDeltaNs / 1_000_000}ms",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                            },
+                            actions = {
+                                FilledTonalButton(
+                                    modifier = Modifier.padding(end = 8.dp),
+                                    shapes = ButtonDefaults.shapes(),
+                                    onClick = {
+                                        val stopIntent = Intent(
+                                            this@VmDisplayActivity,
+                                            VmSupervisorService::class.java,
+                                        ).apply {
+                                            action = VmSupervisorService.ACTION_STOP_AVF
+                                        }
+                                        startService(stopIntent)
+                                        VmDisplaySessionRegistry.releaseActiveSession()
+                                        finish()
+                                    },
+                                ) {
+                                    Text("停止实例")
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            ),
+                        )
+                    },
+                ) { innerPadding ->
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(padding),
+                            .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "显示：$lastResizeLabel · VSync=${lastFrameDeltaNs / 1_000_000}ms",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    val stopIntent = Intent(this@VmDisplayActivity, VmSupervisorService::class.java).apply {
-                                        action = VmSupervisorService.ACTION_STOP_AVF
-                                    }
-                                    startService(stopIntent)
-                                    VmDisplaySessionRegistry.releaseActiveSession()
-                                    finish()
-                                },
-                            ) {
-                                Text("停止实例")
-                            }
-                        }
-
                         AndroidView(
                             modifier = Modifier
                                 .fillMaxWidth()
