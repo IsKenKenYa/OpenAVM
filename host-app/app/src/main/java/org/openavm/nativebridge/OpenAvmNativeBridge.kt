@@ -4,7 +4,6 @@ import org.json.JSONObject
 
 /**
  * 与 Rust `crates/openavm-jni`（libopenavm_jni.so，16 KiB 页边界）对接的原生桥接入口。
- * 所有业务逻辑均在 Rust 核心内执行，Kotlin 层仅负责结构化数据映射。
  */
 object OpenAvmNativeBridge {
     @Volatile
@@ -22,6 +21,7 @@ object OpenAvmNativeBridge {
     external fun nativeResolveQuirksJson(capabilitiesJson: String): String
     external fun nativeBuildAvfLaunchSpecJson(requestJson: String, quirksJson: String): String
     external fun nativeInspectImagePathJson(imagePath: String): String
+    external fun nativeExpandSparseImageJson(srcPath: String, dstPath: String): String
     external fun nativeResolveGpuPolicyJson(gpuVendor: String): String
     external fun nativeEvaluateMemorySlopeJson(
         prevMeminfo: String,
@@ -29,6 +29,8 @@ object OpenAvmNativeBridge {
         currMeminfo: String,
         currTsMs: Long,
     ): String
+    external fun nativeEncodeVsockFrame(channelId: Int, flags: Int, seq: Int, payload: ByteArray): ByteArray?
+    external fun nativeEncodeLmkTrimFrame(seq: Int, minOomAdj: Int): ByteArray?
 }
 
 data class QuirkDecisionModel(
@@ -51,9 +53,12 @@ data class ImageInspectModel(
     val partitionNames: List<String>,
 )
 
-/**
- * 纯 Kotlin 信封解包器（可在 JVM 单元测试中直接校验，不依赖 Android 框架或 Mock）。
- */
+data class MemoryPressureModel(
+    val level: String,
+    val decayMibPerSec: Double,
+    val targetMinOomAdj: Int?,
+)
+
 object NativeEnvelopeParser {
     fun parseQuirkDecision(envelopeJson: String): Result<QuirkDecisionModel> = runCatching {
         val root = JSONObject(envelopeJson)
@@ -104,5 +109,27 @@ object NativeEnvelopeParser {
             is16kReady = erofs?.optBoolean("is_16k_aligned_ready"),
             partitionNames = names,
         )
+    }
+
+    fun parseMemoryDecision(envelopeJson: String): Result<MemoryPressureModel> = runCatching {
+        val root = JSONObject(envelopeJson)
+        if (root.optString("ok") != "true") {
+            error(root.optString("error", "内存斜率评估失败"))
+        }
+        val data = root.getJSONObject("data")
+        val adj = if (data.isNull("target_min_oom_adj")) null else data.getInt("target_min_oom_adj")
+        MemoryPressureModel(
+            level = data.getString("level"),
+            decayMibPerSec = data.getDouble("decay_mib_per_sec"),
+            targetMinOomAdj = adj,
+        )
+    }
+
+    fun parseExpandedSparseSize(envelopeJson: String): Result<Long> = runCatching {
+        val root = JSONObject(envelopeJson)
+        if (root.optString("ok") != "true") {
+            error(root.optString("error", "Sparse 镜像展开失败"))
+        }
+        root.getJSONObject("data").getLong("expanded_size_bytes")
     }
 }

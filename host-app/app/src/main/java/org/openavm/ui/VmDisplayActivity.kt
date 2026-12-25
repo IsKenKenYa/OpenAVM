@@ -24,31 +24,42 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.openavm.display.SurfaceHostController
+import org.openavm.display.VmDisplaySessionRegistry
 import org.openavm.service.VmSupervisorService
 
 /**
  * 虚拟机显示容器：
- * 借助 `SurfaceHostController` 的离屏 `SurfaceControl.reparent()` 机制，
- * 旋转、分屏、折叠屏形态变化与画中画切换仅做图层热重绑，不重启运行中的 VM。
+ * 绑定至 `VmDisplaySessionRegistry` 维护的共享离屏 `SurfaceControl`，
+ * 旋转、分屏、折叠屏形态变化与画中画切换仅做同一图层热重绑，并将分辨率变更转发至 `:vm_supervisor`。
  */
 class VmDisplayActivity : ComponentActivity() {
     private var lastFrameDeltaNs by mutableLongStateOf(0L)
-    private var lastResizeLabel by mutableStateOf("等待挂载显示层")
+    private var lastResizeLabel by mutableStateOf("等待 Guest 帧输出")
 
     private lateinit var surfaceHost: SurfaceHostController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val sessionId = intent.getLongExtra(
+            EXTRA_SESSION_ID,
+            VmDisplaySessionRegistry.currentSessionId(),
+        )
         surfaceHost = SurfaceHostController(
+            sessionId = sessionId,
             onVsyncFrame = { frameNs, deadlineNs ->
                 lastFrameDeltaNs = (deadlineNs - frameNs).coerceAtLeast(0L)
             },
             onLiveResize = { w, h ->
-                lastResizeLabel = "${w}x${h} (热重绑次数=${surfaceHost.state.rebindCount})"
+                lastResizeLabel = "${w}x${h} (热重绑=${surfaceHost.state.rebindCount})"
+                val resizeIntent = Intent(this, VmSupervisorService::class.java).apply {
+                    action = VmSupervisorService.ACTION_RESIZE_DISPLAY
+                    putExtra(VmSupervisorService.EXTRA_DISPLAY_WIDTH, w)
+                    putExtra(VmSupervisorService.EXTRA_DISPLAY_HEIGHT, h)
+                }
+                startService(resizeIntent)
             },
         )
-        surfaceHost.ensureOffscreenLayer(System.nanoTime())
 
         setContent {
             MaterialTheme {
@@ -65,7 +76,7 @@ class VmDisplayActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "显示：$lastResizeLabel · VSync预算=${lastFrameDeltaNs / 1_000_000}ms",
+                                text = "显示：$lastResizeLabel · VSync=${lastFrameDeltaNs / 1_000_000}ms",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             OutlinedButton(
@@ -74,6 +85,7 @@ class VmDisplayActivity : ComponentActivity() {
                                         action = VmSupervisorService.ACTION_STOP_AVF
                                     }
                                     startService(stopIntent)
+                                    VmDisplaySessionRegistry.releaseActiveSession()
                                     finish()
                                 },
                             ) {
@@ -98,10 +110,11 @@ class VmDisplayActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        // 仅在用户主动退出且非配置变更时释放离屏显示层
-        if (!isChangingConfigurations) {
-            surfaceHost.releaseSession()
-        }
+        surfaceHost.detachFromActivity()
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_SESSION_ID = "openavm_session_id"
     }
 }

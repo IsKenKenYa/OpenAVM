@@ -10,11 +10,11 @@ public final class VirtualMachineCustomImageConfig {
     private VirtualMachineCustomImageConfig() {}
 
     public static final class Disk {
-        public static Disk RwDisk(String path) {
+        public static Disk RWDisk(String imagePath) {
             throw new RuntimeException("Stub!");
         }
 
-        public static Disk RODisk(String path) {
+        public static Disk RODisk(String imagePath) {
             throw new RuntimeException("Stub!");
         }
     }

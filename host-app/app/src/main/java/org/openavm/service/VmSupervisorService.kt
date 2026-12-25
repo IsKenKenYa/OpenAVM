@@ -14,18 +14,29 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 import org.openavm.avf.AvfVmController
+import org.openavm.nativebridge.NativeEnvelopeParser
 import org.openavm.nativebridge.OpenAvmNativeBridge
 
 /**
  * 运行于独立进程 `:vm_supervisor` 的前台监控服务：
- * 1. 将 VM 实例生命周期与宿主 Activity 重建、旋转与画中画彻底解耦；
- * 2. 绕开 Android 14+ 后台失效的 onTrimMemory 回调，周期采样 `/proc/meminfo` 并交由
- *    Rust `openavm-core` 计算可用内存一阶导数斜率，触发主动内存治理。
+ * - 通过 `lifecycleMutex` 严格串行化启动、单核降级重试、热切分辨率与停止操作；
+ * - 周期采样 `/proc/meminfo` 并通过 Rust 计算可用内存一阶导数斜率，仅在真实经 Vsock 控制通道
+ *   发送 LMK 裁剪帧成功后才汇报已执行主动回收。
  */
 class VmSupervisorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleMutex = Mutex()
     private lateinit var avfController: AvfVmController
+
+    @Volatile
+    private var currentLaunchSpecJson: String? = null
+
+    @Volatile
+    private var singleCpuRetried: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -42,26 +53,76 @@ class VmSupervisorService : Service() {
                 val launchSpecJson = intent.getStringExtra(EXTRA_LAUNCH_SPEC_JSON)
                 if (!launchSpecJson.isNullOrBlank()) {
                     serviceScope.launch {
-                        avfController.startFromLaunchSpecJson(
-                            launchSpecJson = launchSpecJson,
-                            onEvent = { msg -> updateNotification(msg) },
-                            onRequireSingleCpuRetry = {
-                                updateNotification("触发 Tensor 多核保护，请以单核拓扑重拉起实例")
-                            },
-                        ).onFailure { err ->
-                            updateNotification("启动失败: ${err.message ?: "未知错误"}")
+                        lifecycleMutex.withLock {
+                            singleCpuRetried = false
+                            currentLaunchSpecJson = launchSpecJson
+                            launchAvfLocked(launchSpecJson)
                         }
                     }
                 }
             }
 
+            ACTION_RESIZE_DISPLAY -> {
+                val width = intent.getIntExtra(EXTRA_DISPLAY_WIDTH, 0)
+                val height = intent.getIntExtra(EXTRA_DISPLAY_HEIGHT, 0)
+                if (width > 0 && height > 0) {
+                    serviceScope.launch {
+                        sendDisplayResizeControlFrame(width, height)
+                    }
+                }
+            }
+
             ACTION_STOP_AVF -> {
-                avfController.stop()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                serviceScope.launch {
+                    lifecycleMutex.withLock {
+                        currentLaunchSpecJson = null
+                        avfController.stop()
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
         return START_STICKY
+    }
+
+    private fun launchAvfLocked(specJson: String) {
+        avfController.startFromLaunchSpecJson(
+            launchSpecJson = specJson,
+            onEvent = { msg -> updateNotification(msg) },
+            onRequireSingleCpuRetry = {
+                serviceScope.launch {
+                    lifecycleMutex.withLock {
+                        val baseSpec = currentLaunchSpecJson ?: return@withLock
+                        if (singleCpuRetried) {
+                            updateNotification("单核重试后仍异常退出，已停止自动重试")
+                            return@withLock
+                        }
+                        singleCpuRetried = true
+                        val downgraded = JSONObject(baseSpec).apply {
+                            put("cpu_topology", "one_cpu")
+                        }.toString()
+                        currentLaunchSpecJson = downgraded
+                        updateNotification("正在以单核拓扑自动重试启动 AVF 实例...")
+                        launchAvfLocked(downgraded)
+                    }
+                }
+            },
+        ).onFailure { err ->
+            updateNotification("启动失败: ${err.message ?: "未知错误"}")
+        }
+    }
+
+    private fun sendDisplayResizeControlFrame(width: Int, height: Int) {
+        if (!avfController.isControlChannelConnected()) return
+        val payload = """{"op":"display_resize","width":$width,"height":$height}""".toByteArray()
+        val encoded = OpenAvmNativeBridge.nativeEncodeVsockFrame(
+            2, // ChannelId::Display
+            0,
+            avfController.nextFrameSeq(),
+            payload,
+        ) ?: return
+        avfController.sendControlFrame(encoded)
     }
 
     override fun onDestroy() {
@@ -80,15 +141,32 @@ class VmSupervisorService : Service() {
                 val now = System.currentTimeMillis()
                 val currText = runCatching { File("/proc/meminfo").readText() }.getOrNull()
                 if (currText != null && prevText != null) {
-                    runCatching {
-                        val decision = OpenAvmNativeBridge.nativeEvaluateMemorySlopeJson(
+                    val envelope = runCatching {
+                        OpenAvmNativeBridge.nativeEvaluateMemorySlopeJson(
                             prevText,
                             prevTs,
                             currText,
                             now,
                         )
-                        if (decision.contains("critical") || decision.contains("emergency")) {
-                            updateNotification("内存压力升高，已触发主动回收策略")
+                    }.getOrNull()
+
+                    val decision = envelope?.let { NativeEnvelopeParser.parseMemoryDecision(it).getOrNull() }
+                    val targetAdj = decision?.targetMinOomAdj
+                    if (decision != null && targetAdj != null &&
+                        (decision.level == "critical" || decision.level == "emergency")
+                    ) {
+                        if (avfController.isControlChannelConnected()) {
+                            val trimFrame = OpenAvmNativeBridge.nativeEncodeLmkTrimFrame(
+                                avfController.nextFrameSeq(),
+                                targetAdj,
+                            )
+                            if (trimFrame != null) {
+                                avfController.sendControlFrame(trimFrame).onSuccess {
+                                    updateNotification("内存压力 ${decision.level}，已下发 LMK 裁剪 (oom_adj>=$targetAdj)")
+                                }.onFailure { err ->
+                                    updateNotification("内存压力 ${decision.level}，裁剪指令发送失败：${err.message}")
+                                }
+                            }
                         }
                     }
                 }
@@ -128,6 +206,9 @@ class VmSupervisorService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START_AVF = "org.openavm.action.START_AVF"
         const val ACTION_STOP_AVF = "org.openavm.action.STOP_AVF"
+        const val ACTION_RESIZE_DISPLAY = "org.openavm.action.RESIZE_DISPLAY"
         const val EXTRA_LAUNCH_SPEC_JSON = "launch_spec_json"
+        const val EXTRA_DISPLAY_WIDTH = "display_width"
+        const val EXTRA_DISPLAY_HEIGHT = "display_height"
     }
 }

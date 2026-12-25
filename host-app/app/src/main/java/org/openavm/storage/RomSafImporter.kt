@@ -4,7 +4,11 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.openavm.nativebridge.ImageInspectModel
 import org.openavm.nativebridge.NativeEnvelopeParser
@@ -24,49 +28,104 @@ data class ImportedImageResult(
 )
 
 /**
- * 仅经系统 SAF（ACTION_OPEN_DOCUMENT）导入用户镜像，流式拷贝至应用私有目录并调用 Rust
- * `openavm-storage` 做内存安全头部与校验检验，消除无权限导出 VIEW Intent 攻击面。
+ * 纯规则校验器（可在 JVM 单元测试中直接覆盖），确保不支持或损坏格式在发布前即被拒绝。
+ */
+object RomImportValidator {
+    fun validateFinalImageForSlot(slot: ImageSlot, report: ImageInspectModel): Result<Unit> = runCatching {
+        require(report.fileSizeBytes > 0L) { "${slot.label} 为空文件" }
+        when (slot) {
+            ImageSlot.VENDOR_EROFS -> {
+                require(report.format == "erofs") {
+                    "虚拟 Vendor 槽位仅接受有效 EROFS 镜像，当前格式为 ${report.format}"
+                }
+            }
+            ImageSlot.SYSTEM_GSI -> {
+                require(report.format == "erofs" || report.format == "ext4") {
+                    "系统 GSI 展开后必须为可挂载的 erofs 或 ext4 分区镜像，当前格式为 ${report.format}"
+                }
+            }
+            ImageSlot.KERNEL, ImageSlot.INITRD -> {
+                // 内核 Image 与 cpio/lz4 initramfs 为原始引导二进制
+            }
+        }
+    }
+}
+
+/**
+ * 仅经系统 SAF（ACTION_OPEN_DOCUMENT）导入用户镜像：
+ * 1. 每槽位独立 Mutex 串行化，配合唯一临时文件名避免并发导入互相截断；
+ * 2. 先在暂存文件完成 Rust 内存安全检验与 Sparse 展开，校验全部通过后再原子替换目标文件，
+ *    失败时绝不破坏已可用的旧镜像并自动清理残留暂存文件。
  */
 object RomSafImporter {
+    private val slotLocks = ConcurrentHashMap<ImageSlot, Mutex>()
+
     suspend fun importFromUri(
         context: Context,
         slot: ImageSlot,
         sourceUri: Uri,
     ): Result<ImportedImageResult> = withContext(Dispatchers.IO) {
-        runCatching {
+        val lock = slotLocks.computeIfAbsent(slot) { Mutex() }
+        lock.withLock {
             val imagesDir = File(context.filesDir, "images").apply { mkdirs() }
-            val tempFile = File(imagesDir, "${slot.fileName}.importing")
+            val nonce = UUID.randomUUID().toString()
+            val stagedFile = File(imagesDir, "${slot.fileName}.$nonce.importing")
+            val expandedFile = File(imagesDir, "${slot.fileName}.$nonce.raw")
             val targetFile = File(imagesDir, slot.fileName)
 
-            val input = context.contentResolver.openInputStream(sourceUri)
-                ?: error("无法读取所选文件，请确认文件权限有效")
+            try {
+                runCatching {
+                    val input = context.contentResolver.openInputStream(sourceUri)
+                        ?: error("无法读取所选文件，请确认文件权限有效")
 
-            input.use { src ->
-                FileOutputStream(tempFile).use { dst ->
-                    val buffer = ByteArray(128 * 1024)
-                    while (true) {
-                        val read = src.read(buffer)
-                        if (read <= 0) break
-                        dst.write(buffer, 0, read)
+                    input.use { src ->
+                        FileOutputStream(stagedFile).use { dst ->
+                            val buffer = ByteArray(128 * 1024)
+                            while (true) {
+                                val read = src.read(buffer)
+                                if (read <= 0) break
+                                dst.write(buffer, 0, read)
+                            }
+                            dst.fd.sync()
+                        }
                     }
-                    dst.fd.sync()
+
+                    OpenAvmNativeBridge.ensureLoaded().getOrThrow()
+                    var candidateFile = stagedFile
+                    var report = NativeEnvelopeParser.parseImageInspect(
+                        OpenAvmNativeBridge.nativeInspectImagePathJson(candidateFile.absolutePath),
+                    ).getOrThrow()
+
+                    // 若导入的 GSI 为 Android Sparse 镜像，自动流式展开为原生块镜像并复检格式
+                    if (slot == ImageSlot.SYSTEM_GSI && report.format == "android_sparse") {
+                        val expandEnvelope = OpenAvmNativeBridge.nativeExpandSparseImageJson(
+                            stagedFile.absolutePath,
+                            expandedFile.absolutePath,
+                        )
+                        NativeEnvelopeParser.parseExpandedSparseSize(expandEnvelope).getOrThrow()
+                        candidateFile = expandedFile
+                        report = NativeEnvelopeParser.parseImageInspect(
+                            OpenAvmNativeBridge.nativeInspectImagePathJson(candidateFile.absolutePath),
+                        ).getOrThrow()
+                    }
+
+                    RomImportValidator.validateFinalImageForSlot(slot, report).getOrThrow()
+
+                    // POSIX rename 原子覆盖 targetFile，无需提前 delete，保证失败时旧镜像完好无损
+                    check(candidateFile.renameTo(targetFile)) {
+                        "原子发布镜像失败: ${targetFile.absolutePath}"
+                    }
+
+                    ImportedImageResult(
+                        slot = slot,
+                        localPath = targetFile.absolutePath,
+                        report = report,
+                    )
                 }
+            } finally {
+                if (stagedFile.exists()) stagedFile.delete()
+                if (expandedFile.exists()) expandedFile.delete()
             }
-
-            if (targetFile.exists()) {
-                targetFile.delete()
-            }
-            check(tempFile.renameTo(targetFile)) { "原子替换镜像文件失败: ${targetFile.absolutePath}" }
-
-            OpenAvmNativeBridge.ensureLoaded().getOrThrow()
-            val rawEnvelope = OpenAvmNativeBridge.nativeInspectImagePathJson(targetFile.absolutePath)
-            val report = NativeEnvelopeParser.parseImageInspect(rawEnvelope).getOrThrow()
-
-            ImportedImageResult(
-                slot = slot,
-                localPath = targetFile.absolutePath,
-                report = report,
-            )
         }
     }
 }

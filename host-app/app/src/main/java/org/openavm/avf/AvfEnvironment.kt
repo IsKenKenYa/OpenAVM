@@ -14,21 +14,20 @@ import android.system.virtualmachine.VirtualMachineCustomImageConfig
 import android.system.virtualmachine.VirtualMachineException
 import android.system.virtualmachine.VirtualMachineManager
 import java.io.BufferedReader
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
+import org.openavm.nativebridge.OpenAvmNativeBridge
 
 const val PERM_MANAGE_VM = "android.permission.MANAGE_VIRTUAL_MACHINE"
 const val PERM_USE_CUSTOM_VM = "android.permission.USE_CUSTOM_VIRTUAL_MACHINE"
 const val FEATURE_AVF = "android.software.virtualization_framework"
 
-/**
- * 一次性授权命令构造器：
- * - 授权写入 PackageManager 后跨重启持久化，禁止常驻 Shizuku 守护进程；
- * - Android 17+ 可选附加 hidden_api_blacklist_exemptions（主路径仍严格只用 @SystemApi 拓扑枚举）。
- */
 object AvfGrantCommands {
     fun buildOneTimeAdbGrantCommand(packageName: String): String {
         return "adb shell pm grant $packageName $PERM_MANAGE_VM && " +
@@ -41,9 +40,6 @@ object AvfGrantCommands {
     )
 }
 
-/**
- * 宿主能力探测（纯只读探测，不触发隐藏反射副作用），序列化为 JSON 交由 Rust Quirk 引擎决策。
- */
 object AvfEnvironmentProbe {
     fun collectCapabilitiesJson(context: Context): String {
         val pm = context.packageManager
@@ -102,7 +98,7 @@ object AvfEnvironmentProbe {
 }
 
 /**
- * Tensor G3/G4 等设备多核启动触发 STOP_REASON_REBOOT 时决定是否自动降级单核重试。
+ * Tensor G3/G4 等设备多核启动早期触发 STOP_REASON_REBOOT (5) 时，决定是否自动降级单核重试一次。
  */
 object AvfRebootRecoveryPolicy {
     fun shouldRetrySingleCpu(
@@ -119,21 +115,35 @@ object AvfRebootRecoveryPolicy {
 
 /**
  * 后端 A AVF 控制器：
- * - 严格只调用 @SystemApi 公开的 `VirtualMachineConfig.Builder.setCpuTopology(ONE_CPU / MATCH_HOST)`；
- * - 彻底不调用被 `vmlauncher_app` 锁定的 `IVirtualizationServiceInternal` 与 `vmnic`；
- * - 所有显示、音频、输入、网络、存储均通过 `connectVsock(port)` 主动出站建立多路复用通道。
+ * - 严格使用 AOSP 运行时真实符号 `Disk.RWDisk` / `Disk.RODisk` 与 `@SystemApi` CPU 拓扑枚举；
+ * - 通过 `stateLock` 与代际号 `generation` 串行化 `start` 与 `stop`，防止停止过程中残留后台拉起；
+ * - 在 `onPayloadReady` 阶段主动调用 `connectVsock(controlPort)` 建立控制通道并完成心跳握手，
+ *   支持直接向 Guest 发送 LMK 裁剪指令与动态分辨率重配置帧。
  */
 class AvfVmController(
     private val context: Context,
     private val callbackExecutor: Executor = Executors.newSingleThreadExecutor(),
 ) {
+    private val stateLock = Any()
+    private val generation = AtomicLong(0L)
+    private val frameSeq = AtomicInteger(1)
+
+    @Volatile
     private var activeVm: VirtualMachine? = null
+
+    @Volatile
+    private var controlChannelPfd: ParcelFileDescriptor? = null
+
+    fun isControlChannelConnected(): Boolean = controlChannelPfd != null
 
     fun startFromLaunchSpecJson(
         launchSpecJson: String,
         onEvent: (String) -> Unit,
         onRequireSingleCpuRetry: () -> Unit,
     ): Result<Unit> = runCatching {
+        val myGen = generation.incrementAndGet()
+        closeControlChannelLocked()
+
         val vmm = context.getSystemService(VirtualMachineManager::class.java)
             ?: error("当前设备未提供 VirtualMachineManager 服务")
 
@@ -141,6 +151,7 @@ class AvfVmController(
         val vmName = spec.getString("vm_name")
         val memoryBytes = spec.getLong("memory_mib") * 1024L * 1024L
         val topologyStr = spec.getString("cpu_topology")
+        val controlPort = spec.getJSONObject("vsock_ports").getLong("control_port")
         val topology = if (topologyStr == "one_cpu") {
             VirtualMachineConfig.CPU_TOPOLOGY_ONE_CPU
         } else {
@@ -158,7 +169,7 @@ class AvfVmController(
             val path = d.getString("path")
             val writable = d.getBoolean("writable")
             val disk = if (writable) {
-                VirtualMachineCustomImageConfig.Disk.RwDisk(path)
+                VirtualMachineCustomImageConfig.Disk.RWDisk(path)
             } else {
                 VirtualMachineCustomImageConfig.Disk.RODisk(path)
             }
@@ -178,32 +189,55 @@ class AvfVmController(
             .setCustomImageConfig(customBuilder.build())
             .build()
 
-        runCatching { vmm.delete(vmName) }
-        val vm = vmm.create(vmName, config)
-        activeVm = vm
+        val vm = synchronized(stateLock) {
+            if (generation.get() != myGen) {
+                error("启动请求在创建前已被取消")
+            }
+            runCatching { activeVm?.stop() }
+            runCatching { vmm.delete(vmName) }
+            val created = vmm.create(vmName, config)
+            if (generation.get() != myGen) {
+                runCatching { created.stop() }
+                error("启动请求在创建后已被取消")
+            }
+            activeVm = created
+            created
+        }
 
         var payloadStarted = false
         vm.setCallback(
             callbackExecutor,
             object : VirtualMachineCallback {
                 override fun onPayloadStarted(vm: VirtualMachine) {
+                    if (generation.get() != myGen) return
                     payloadStarted = true
                     onEvent("Guest 内核与负载已启动")
                 }
 
                 override fun onPayloadReady(vm: VirtualMachine) {
-                    onEvent("Guest 服务就绪，可建立 Vsock 通道")
+                    if (generation.get() != myGen) return
+                    val handshake = establishControlChannel(vm, controlPort, myGen)
+                    handshake.onSuccess {
+                        onEvent("控制通道 Vsock:$controlPort 握手成功，实例就绪")
+                    }.onFailure { err ->
+                        onEvent("Guest 已启动但控制通道 Vsock:$controlPort 未连接：${err.message}")
+                    }
                 }
 
                 override fun onPayloadFinished(vm: VirtualMachine, exitCode: Int) {
+                    if (generation.get() != myGen) return
+                    closeControlChannelLocked()
                     onEvent("Guest 正常退出 (code=$exitCode)")
                 }
 
                 override fun onError(vm: VirtualMachine, errorCode: Int, message: String) {
+                    if (generation.get() != myGen) return
                     onEvent("AVF 异常 (code=$errorCode): $message")
                 }
 
                 override fun onStopped(vm: VirtualMachine, reason: Int) {
+                    if (generation.get() != myGen) return
+                    closeControlChannelLocked()
                     if (AvfRebootRecoveryPolicy.shouldRetrySingleCpu(reason, payloadStarted, topologyStr)) {
                         onEvent("检测到多核早期重启 (reason=$reason)，自动切换单核重试")
                         onRequireSingleCpuRetry()
@@ -213,17 +247,70 @@ class AvfVmController(
                 }
             },
         )
-        vm.run()
+
+        synchronized(stateLock) {
+            if (generation.get() != myGen) {
+                runCatching { vm.clearCallback() }
+                activeVm = null
+                error("启动请求在运行前已被取消")
+            }
+            vm.run()
+        }
     }
 
+    private fun establishControlChannel(
+        vm: VirtualMachine,
+        controlPort: Long,
+        expectedGen: Long,
+    ): Result<Unit> = runCatching {
+        val pfd = vm.connectVsock(controlPort)
+        synchronized(stateLock) {
+            if (generation.get() != expectedGen) {
+                runCatching { pfd.close() }
+                error("实例已停止，取消控制通道挂接")
+            }
+            controlChannelPfd?.let { runCatching { it.close() } }
+            controlChannelPfd = pfd
+        }
+        // 发送 OAVM Control 心跳握手帧（ChannelId=1, FrameFlags::HEARTBEAT=4）验证通道可写
+        val seq = frameSeq.getAndIncrement()
+        val hb = OpenAvmNativeBridge.nativeEncodeVsockFrame(1, 4, seq, ByteArray(0))
+            ?: error("编码控制握手帧失败")
+        sendControlFrame(hb).getOrThrow()
+    }
+
+    fun sendControlFrame(encodedFrame: ByteArray): Result<Unit> = runCatching {
+        synchronized(stateLock) {
+            val pfd = controlChannelPfd ?: throw VirtualMachineException("控制通道尚未建立")
+            val out = FileOutputStream(pfd.fileDescriptor)
+            out.write(encodedFrame)
+            out.flush()
+        }
+    }
+
+    fun nextFrameSeq(): Int = frameSeq.getAndIncrement()
+
     fun connectVsock(port: Long): Result<ParcelFileDescriptor> = runCatching {
-        val vm = activeVm ?: throw VirtualMachineException("当前无运行中的 AVF 实例")
+        val vm = synchronized(stateLock) { activeVm }
+            ?: throw VirtualMachineException("当前无运行中的 AVF 实例")
         vm.connectVsock(port)
     }
 
     fun stop(): Result<Unit> = runCatching {
-        activeVm?.stop()
-        activeVm?.clearCallback()
-        activeVm = null
+        // 先递增代际使在途启动失效，再在锁内回收 VM 与 Vsock 句柄
+        generation.incrementAndGet()
+        synchronized(stateLock) {
+            closeControlChannelLocked()
+            activeVm?.let { vm ->
+                runCatching { vm.clearCallback() }
+                runCatching { vm.stop() }
+            }
+            activeVm = null
+        }
+    }
+
+    private fun closeControlChannelLocked() {
+        controlChannelPfd?.let { runCatching { it.close() } }
+        controlChannelPfd = null
     }
 }

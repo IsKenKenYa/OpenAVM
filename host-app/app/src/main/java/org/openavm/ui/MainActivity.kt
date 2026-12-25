@@ -32,11 +32,13 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import java.io.File
+import java.io.RandomAccessFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +51,8 @@ import org.openavm.nativebridge.QuirkDecisionModel
 import org.openavm.service.VmSupervisorService
 import org.openavm.storage.ImageSlot
 import org.openavm.storage.RomSafImporter
+
+private const val DEFAULT_USERDATA_SIZE_BYTES = 2L * 1024L * 1024L * 1024L
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,7 +74,9 @@ private fun OpenAvmHomeScreen() {
     var coreVersion by remember { mutableStateOf("未加载") }
     var quirkDecision by remember { mutableStateOf<QuirkDecisionModel?>(null) }
     var statusMessage by remember { mutableStateOf("正在探测宿主能力...") }
-    var pendingSlot by remember { mutableStateOf(ImageSlot.SYSTEM_GSI) }
+    var launching by remember { mutableStateOf(false) }
+    // 使用 rememberSaveable 持久化选中的槽位名称，防止打开系统 SAF 期间 Activity 重建导致槽位错乱
+    var pendingSlotName by rememberSaveable { mutableStateOf(ImageSlot.SYSTEM_GSI.name) }
     val importedPaths = remember { mutableStateMapOf<ImageSlot, String>() }
 
     fun refreshCapabilities() {
@@ -96,13 +102,18 @@ private fun OpenAvmHomeScreen() {
     }
 
     LaunchedEffect(Unit) {
-        val imgDir = File(context.filesDir, "images")
-        ImageSlot.entries.forEach { slot ->
-            val file = File(imgDir, slot.fileName)
-            if (file.exists() && file.length() > 0L) {
-                importedPaths[slot] = file.absolutePath
+        val existing = withContext(Dispatchers.IO) {
+            val imgDir = File(context.filesDir, "images")
+            buildMap {
+                ImageSlot.entries.forEach { slot ->
+                    val file = File(imgDir, slot.fileName)
+                    if (file.exists() && file.length() > 0L) {
+                        put(slot, file.absolutePath)
+                    }
+                }
             }
         }
+        importedPaths.putAll(existing)
         refreshCapabilities()
     }
 
@@ -110,8 +121,8 @@ private fun OpenAvmHomeScreen() {
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val targetSlot = pendingSlot
-        statusMessage = "正在经 SAF 导入 ${targetSlot.label}..."
+        val targetSlot = runCatching { ImageSlot.valueOf(pendingSlotName) }.getOrDefault(ImageSlot.SYSTEM_GSI)
+        statusMessage = "正在经 SAF 导入并校验 ${targetSlot.label}..."
         scope.launch {
             RomSafImporter.importFromUri(context, targetSlot, uri)
                 .onSuccess { imported ->
@@ -202,7 +213,7 @@ private fun OpenAvmHomeScreen() {
                             }
                             OutlinedButton(
                                 onClick = {
-                                    pendingSlot = slot
+                                    pendingSlotName = slot.name
                                     safPicker.launch(arrayOf("*/*"))
                                 },
                             ) {
@@ -219,49 +230,68 @@ private fun OpenAvmHomeScreen() {
             ) {
                 Button(
                     modifier = Modifier.weight(1f),
-                    enabled = quirkDecision?.backend == "avf_hardware",
+                    enabled = !launching && quirkDecision?.backend == "avf_hardware",
                     onClick = {
                         val decision = quirkDecision ?: return@Button
-                        val userdata = File(context.filesDir, "instances/default/userdata.img").apply {
-                            parentFile?.mkdirs()
-                            if (!exists()) createNewFile()
-                        }
-                        val reqJson = JSONObject().apply {
-                            put("vm_name", "openavm_default")
-                            put("kernel_path", importedPaths[ImageSlot.KERNEL].orEmpty())
-                            put("initrd_path", importedPaths[ImageSlot.INITRD].orEmpty())
-                            put("system_gsi_path", importedPaths[ImageSlot.SYSTEM_GSI].orEmpty())
-                            put("vendor_erofs_path", importedPaths[ImageSlot.VENDOR_EROFS].orEmpty())
-                            put("userdata_path", userdata.absolutePath)
-                            put("memory_mib", decision.recommendedGuestRamMib)
-                            put("display_width", 1080)
-                            put("display_height", 2400)
-                            put("display_dpi", 420)
-                            put("target_refresh_hz", 120)
-                        }.toString()
+                        launching = true
+                        statusMessage = "正在后台准备 userdata 与启动规格..."
+                        scope.launch {
+                            val prepared = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val userdata = File(context.filesDir, "instances/default/userdata.img")
+                                    userdata.parentFile?.mkdirs()
+                                    // 首次启动前分配 2 GiB 稀疏可写块设备镜像，后续启动保留现有数据
+                                    if (!userdata.exists() || userdata.length() == 0L) {
+                                        RandomAccessFile(userdata, "rw").use { raf ->
+                                            raf.setLength(DEFAULT_USERDATA_SIZE_BYTES)
+                                        }
+                                    }
 
-                        val specEnvelope = OpenAvmNativeBridge.nativeBuildAvfLaunchSpecJson(
-                            reqJson,
-                            decision.rawDataJson,
-                        )
-                        val parsed = JSONObject(specEnvelope)
-                        if (parsed.optString("ok") != "true") {
-                            statusMessage = "无法启动：${parsed.optString("error", "请先导入全部必需镜像")}"
-                            return@Button
-                        }
+                                    val reqJson = JSONObject().apply {
+                                        put("vm_name", "openavm_default")
+                                        put("kernel_path", importedPaths[ImageSlot.KERNEL].orEmpty())
+                                        put("kernel_profile", decision.kernelProfile)
+                                        put("initrd_path", importedPaths[ImageSlot.INITRD].orEmpty())
+                                        put("system_gsi_path", importedPaths[ImageSlot.SYSTEM_GSI].orEmpty())
+                                        put("vendor_erofs_path", importedPaths[ImageSlot.VENDOR_EROFS].orEmpty())
+                                        put("userdata_path", userdata.absolutePath)
+                                        put("memory_mib", decision.recommendedGuestRamMib)
+                                        put("display_width", 1080)
+                                        put("display_height", 2400)
+                                        put("display_dpi", 420)
+                                        put("target_refresh_hz", 120)
+                                    }.toString()
 
-                        val svcIntent = Intent(context, VmSupervisorService::class.java).apply {
-                            action = VmSupervisorService.ACTION_START_AVF
-                            putExtra(
-                                VmSupervisorService.EXTRA_LAUNCH_SPEC_JSON,
-                                parsed.getJSONObject("data").toString(),
-                            )
+                                    val specEnvelope = OpenAvmNativeBridge.nativeBuildAvfLaunchSpecJson(
+                                        reqJson,
+                                        decision.rawDataJson,
+                                    )
+                                    val parsed = JSONObject(specEnvelope)
+                                    if (parsed.optString("ok") != "true") {
+                                        error(parsed.optString("error", "请先导入全部必需镜像"))
+                                    }
+                                    parsed.getJSONObject("data").toString()
+                                }
+                            }
+                            launching = false
+                            prepared.onSuccess { specJson ->
+                                val sessionId = System.nanoTime()
+                                val svcIntent = Intent(context, VmSupervisorService::class.java).apply {
+                                    action = VmSupervisorService.ACTION_START_AVF
+                                    putExtra(VmSupervisorService.EXTRA_LAUNCH_SPEC_JSON, specJson)
+                                }
+                                context.startForegroundService(svcIntent)
+                                val displayIntent = Intent(context, VmDisplayActivity::class.java).apply {
+                                    putExtra(VmDisplayActivity.EXTRA_SESSION_ID, sessionId)
+                                }
+                                context.startActivity(displayIntent)
+                            }.onFailure { err ->
+                                statusMessage = "无法启动：${err.message ?: "镜像或存储准备失败"}"
+                            }
                         }
-                        context.startForegroundService(svcIntent)
-                        context.startActivity(Intent(context, VmDisplayActivity::class.java))
                     },
                 ) {
-                    Text("启动 AVF 实例")
+                    Text(if (launching) "准备中..." else "启动 AVF 实例")
                 }
 
                 OutlinedButton(
