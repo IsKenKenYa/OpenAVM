@@ -1,0 +1,8 @@
+# OpenAVM AVF virtio-blk 挂载表（配合 androidboot.fstab_suffix=virt）
+# system 与 vendor 均为只读 EROFS 镜像，userdata 为每实例独立可写 ext4 覆盖盘。
+# Android 17 已移除旧 ION 分配器并依赖 /metadata/aconfig 与 /dev/dma_heap。
+
+/dev/block/vda   /system    erofs   ro,barrier=1                                    wait,first_stage_mount
+/dev/block/vdb   /vendor    erofs   ro,barrier=1                                    wait,first_stage_mount
+/dev/block/vdc   /data      ext4    noatime,nosuid,nodev,barrier=1,errors=panic     wait,latemount,check,formattable
+tmpfs            /metadata  tmpfs   nosuid,nodev,noatime,mode=0755                  wait,first_stage_mount

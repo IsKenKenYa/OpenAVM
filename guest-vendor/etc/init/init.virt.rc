@@ -1,0 +1,42 @@
+# OpenAVM 最小虚拟 Vendor 初始化脚本（面向 Android 15 / 16 / 17 AOSP GSI）
+
+on early-init
+    # 准备 Android 15-17 强制校验的 /metadata/aconfig 存储目录
+    mkdir /metadata/aconfig 0755 system system
+    mkdir /metadata/aconfig/maps 0755 system system
+    mkdir /metadata/aconfig/boot 0755 system system
+
+    # 强制启用 64 位跨架构 dex2oat，避免 32 位兼容模式阻塞冷启动
+    setprop dalvik.vm.dex2oat64.enabled true
+    # 防止 Zygote 预加载 GL 导致子进程继承损坏的跨边界 GPU 连接
+    setprop ro.zygote.disable_gl_preload 1
+
+    # 统一 Guest ANGLE (GLES -> Vulkan) + 单开 gfxstream-vulkan 路径
+    setprop ro.hardware.egl angle
+    setprop ro.hardware.vulkan gfxstream
+    setprop persist.graphics.egl angle
+    setprop debug.hwui.renderer skiavk
+
+on init
+    # 虚拟 Wi-Fi（mac80211_hwsim）满足 ConnectivityService 与主流应用 Wi-Fi 检测
+    setprop ro.boot.wifi.virt 1
+
+on fs
+    mount_all /vendor/etc/fstab.virt --early
+
+on late-fs
+    mount_all /vendor/etc/fstab.virt --late
+
+on post-fs-data
+    mkdir /data/vendor/openavm 0770 system system
+    mkdir /data/vendor/openavm/vsock 0770 system system
+
+service openavm-guest-agent /vendor/bin/openavm-guest-agent
+    class core
+    user system
+    group system graphics audio input inet
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start openavm-guest-agent

@@ -1,0 +1,57 @@
+<!--
+  OpenAVM 最小虚拟 Vendor VINTF 清单（面向未修改上游 AOSP Android 15 / 16 / 17 GSI）。
+  原则：剥离废弃 VNDK 与旧版 HIDL，仅声明引导 system_server 与 120 FPS 零读回渲染所需的 7 项核心 AIDL HAL。
+-->
+<manifest version="9.0" type="device" target-level="202504">
+    <!-- 1. Stable-C IMapper 5.0（Gralloc5 零拷贝映射） -->
+    <hal format="native">
+        <name>mapper</name>
+        <version>5.0</version>
+        <interface>
+            <name>IMapper</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+
+    <!-- 2. Gralloc5 IAllocator v2（基于 /dev/dma_heap 分配共享缓冲） -->
+    <hal format="aidl">
+        <name>android.hardware.graphics.allocator</name>
+        <version>2</version>
+        <fqname>IAllocator/default</fqname>
+    </hal>
+
+    <!-- 3. 虚拟 HWC3 IComposer3（对接宿主机 AChoreographer VRR 与 ASurfaceTransaction） -->
+    <hal format="aidl">
+        <name>android.hardware.graphics.composer3</name>
+        <version>3</version>
+        <fqname>IComposer/default</fqname>
+    </hal>
+
+    <!-- 4. 纯软件 KeyMint（满足 keystore2 启动与凭据加密校验） -->
+    <hal format="aidl">
+        <name>android.hardware.security.keymint</name>
+        <version>3</version>
+        <fqname>IKeyMintDevice/default</fqname>
+    </hal>
+
+    <!-- 5. 软件 Gatekeeper（满足锁屏与用户凭据服务） -->
+    <hal format="aidl">
+        <name>android.hardware.gatekeeper</name>
+        <version>1</version>
+        <fqname>IGatekeeper/default</fqname>
+    </hal>
+
+    <!-- 6. 虚拟 Health（映射宿主机电量与充电状态） -->
+    <hal format="aidl">
+        <name>android.hardware.health</name>
+        <version>3</version>
+        <fqname>IHealth/default</fqname>
+    </hal>
+
+    <!-- 7. Primary Audio AIDL HAL（直连 64B 隔离无锁 SPSC + 宿主 Oboe PI 重采样） -->
+    <hal format="aidl">
+        <name>android.hardware.audio.core</name>
+        <version>2</version>
+        <fqname>IModule/default</fqname>
+    </hal>
+</manifest>
