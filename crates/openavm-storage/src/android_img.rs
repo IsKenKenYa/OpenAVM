@@ -31,6 +31,8 @@ pub enum ImageInspectError {
     Erofs(#[from] ErofsError),
     #[error("Android Sparse 镜像头损坏或字段溢出: {0}")]
     CorruptSparseHeader(&'static str),
+    #[error("Android Sparse CRC32 校验失败: 期望 0x{expected:08x}，实际 0x{actual:08x}")]
+    SparseCrcMismatch { expected: u32, actual: u32 },
     #[error("Dynamic Partition super.img 元数据损坏: {0}")]
     CorruptSuperMetadata(&'static str),
 }
@@ -79,6 +81,35 @@ fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     let b = buf.get(off..off + 4)?;
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// 生成 IEEE 802.3 CRC32 查找表（多项式反向写法 0xEDB8_8320），与 AOSP libsparse 一致。
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+/// 标准 CRC32 累加，等价于 zlib `crc32()` 与 AOSP `sparse_crc32()`（初值 0，标准输出异或）。
+fn sparse_crc32(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &byte in data {
+        let idx = ((c ^ u32::from(byte)) & 0xFF) as usize;
+        c = CRC32_TABLE[idx] ^ (c >> 8);
+    }
+    !c
 }
 
 fn parse_sparse_header(buf: &[u8]) -> Result<SparseHeaderInfo, ImageInspectError> {
@@ -236,6 +267,10 @@ pub fn inspect_image_file(path: &Path) -> Result<DetectedImageReport, ImageInspe
 
 /// 流式展开 Android Sparse 镜像为原生块设备镜像（支持 RAW / FILL / DONT_CARE 空洞跳过 / CRC32 校验块），
 /// 使导入的稀疏 AOSP GSI 可直接作为 AVF virtio-blk 磁盘挂载。
+///
+/// CRC 校验语义与 AOSP libsparse 一致：按输出顺序对 RAW 数据、FILL 重复字与 DONT_CARE 的零填充累计
+/// 标准 IEEE CRC32（初值 0）；遇到 CRC32 chunk 时要求其 4 字节值等于当前累计值，且不推进输出块；
+/// 头部 `image_checksum` 非零时还须等于全部输出的最终累计值。任何不匹配都返回 SparseCrcMismatch。
 pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, ImageInspectError> {
     let mut src = File::open(src_path)?;
     let mut hdr_buf = [0u8; 28];
@@ -244,6 +279,8 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
         return Err(ImageInspectError::CorruptSparseHeader("非 Android Sparse 魔数"));
     }
     let info = parse_sparse_header(&hdr_buf)?;
+    let image_checksum = read_u32_le(&hdr_buf, 24)
+        .ok_or(ImageInspectError::CorruptSparseHeader("image_checksum"))?;
     let file_hdr_sz = read_u16_le(&hdr_buf, 8)
         .ok_or(ImageInspectError::CorruptSparseHeader("file_hdr_sz"))? as usize;
     let chunk_hdr_sz = read_u16_le(&hdr_buf, 10)
@@ -255,6 +292,7 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
 
     let mut dst = File::create(dst_path)?;
     let mut written_blocks = 0u64;
+    let mut crc = 0u32;
     let mut copy_buf = vec![0u8; 64 * 1024];
 
     for _ in 0..info.total_chunks {
@@ -287,6 +325,7 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
                 while remaining > 0 {
                     let take = (remaining as usize).min(copy_buf.len());
                     src.read_exact(&mut copy_buf[..take])?;
+                    crc = sparse_crc32(crc, &copy_buf[..take]);
                     dst.write_all(&copy_buf[..take])?;
                     remaining -= take as u64;
                 }
@@ -306,6 +345,7 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
                 let mut remaining = out_bytes;
                 while remaining > 0 {
                     let take = (remaining as usize).min(copy_buf.len());
+                    crc = sparse_crc32(crc, &copy_buf[..take]);
                     dst.write_all(&copy_buf[..take])?;
                     remaining -= take as u64;
                 }
@@ -320,6 +360,13 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
                 let skip = i64::try_from(out_bytes)
                     .map_err(|_| ImageInspectError::CorruptSparseHeader("DONT_CARE 偏移超限"))?;
                 dst.seek(SeekFrom::Current(skip))?;
+                copy_buf.fill(0);
+                let mut remaining = out_bytes;
+                while remaining > 0 {
+                    let take = (remaining as usize).min(copy_buf.len());
+                    crc = sparse_crc32(crc, &copy_buf[..take]);
+                    remaining -= take as u64;
+                }
                 written_blocks = written_blocks
                     .checked_add(chunk_blocks)
                     .ok_or(ImageInspectError::CorruptSparseHeader("总块数溢出"))?;
@@ -330,6 +377,10 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
                 }
                 let mut crc_bytes = [0u8; 4];
                 src.read_exact(&mut crc_bytes)?;
+                let file_crc = u32::from_le_bytes(crc_bytes);
+                if file_crc != crc {
+                    return Err(ImageInspectError::SparseCrcMismatch { expected: file_crc, actual: crc });
+                }
             }
             _ => {
                 return Err(ImageInspectError::CorruptSparseHeader("未知 Sparse chunk 类型"));
@@ -339,6 +390,9 @@ pub fn expand_sparse_file(src_path: &Path, dst_path: &Path) -> Result<u64, Image
 
     if written_blocks != u64::from(info.total_blocks) {
         return Err(ImageInspectError::CorruptSparseHeader("展开总块数与头声明不符"));
+    }
+    if image_checksum != 0 && image_checksum != crc {
+        return Err(ImageInspectError::SparseCrcMismatch { expected: image_checksum, actual: crc });
     }
     dst.set_len(info.expanded_size_bytes)?;
     dst.sync_all()?;
@@ -469,6 +523,95 @@ mod tests {
         let raw_out = std::fs::read(&dst).unwrap();
         assert_eq!(&raw_out[4096..4100], &0xAABB_CCDDu32.to_le_bytes());
         assert_eq!(&raw_out[8192..8196], &[0, 0, 0, 0]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn verifies_sparse_crc32_chunk_and_image_checksum() {
+        let mut raw_blk0 = vec![0u8; 4096];
+        raw_blk0[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2]
+            .copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
+        let fill_word = 0xAABB_CCDDu32;
+        let fill_block = fill_word.to_le_bytes().repeat(1024);
+        let dont_care_block = vec![0u8; 4096];
+
+        let mut expected_crc = sparse_crc32(0, &raw_blk0);
+        expected_crc = sparse_crc32(expected_crc, &fill_block);
+        expected_crc = sparse_crc32(expected_crc, &dont_care_block);
+
+        let mut sparse = Vec::new();
+        sparse.extend_from_slice(&ANDROID_SPARSE_MAGIC.to_le_bytes());
+        sparse.extend_from_slice(&1u16.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&28u16.to_le_bytes());
+        sparse.extend_from_slice(&12u16.to_le_bytes());
+        sparse.extend_from_slice(&4096u32.to_le_bytes());
+        sparse.extend_from_slice(&3u32.to_le_bytes()); // total_blocks
+        sparse.extend_from_slice(&4u32.to_le_bytes()); // total_chunks
+        sparse.extend_from_slice(&expected_crc.to_le_bytes()); // image_checksum
+
+        // RAW、FILL、DONT_CARE 各一块，随后是覆盖前三块的 CRC32 chunk。
+        sparse.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&(12u32 + 4096u32).to_le_bytes());
+        sparse.extend_from_slice(&raw_blk0);
+
+        sparse.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&(12u32 + 4u32).to_le_bytes());
+        sparse.extend_from_slice(&fill_word.to_le_bytes());
+
+        sparse.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&12u32.to_le_bytes());
+
+        let crc_chunk_offset = sparse.len();
+        sparse.extend_from_slice(&CHUNK_TYPE_CRC32.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&0u32.to_le_bytes());
+        sparse.extend_from_slice(&(12u32 + 4u32).to_le_bytes());
+        sparse.extend_from_slice(&expected_crc.to_le_bytes());
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch/test_sparse_crc32");
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("in.sparse");
+        let dst = base.join("out.raw");
+        std::fs::write(&src, &sparse).unwrap();
+
+        // 合法 CRC：展开成功且 CRC32 chunk 与 image_checksum 两个校验点都通过。
+        assert_eq!(expand_sparse_file(&src, &dst).unwrap(), 3 * 4096);
+        let raw_out = std::fs::read(&dst).unwrap();
+        assert_eq!(&raw_out[4096..4100], &fill_word.to_le_bytes());
+
+        // 篡改 CRC32 chunk 的值应被拒绝。
+        let mut bad_crc_chunk = sparse.clone();
+        let bad_crc = expected_crc ^ 0x1;
+        bad_crc_chunk[crc_chunk_offset + 12..crc_chunk_offset + 16]
+            .copy_from_slice(&bad_crc.to_le_bytes());
+        std::fs::write(&src, &bad_crc_chunk).unwrap();
+        let err = expand_sparse_file(&src, &dst).unwrap_err();
+        assert!(matches!(
+            err,
+            ImageInspectError::SparseCrcMismatch { expected, actual }
+                if expected == bad_crc && actual == expected_crc
+        ));
+
+        // 恢复 CRC32 chunk，但篡改头部 image_checksum，也应被拒绝。
+        let mut bad_header_crc = sparse.clone();
+        let bad_header = expected_crc ^ 0x8000_0000;
+        bad_header_crc[24..28].copy_from_slice(&bad_header.to_le_bytes());
+        std::fs::write(&src, &bad_header_crc).unwrap();
+        let err = expand_sparse_file(&src, &dst).unwrap_err();
+        assert!(matches!(
+            err,
+            ImageInspectError::SparseCrcMismatch { expected, actual }
+                if expected == bad_header && actual == expected_crc
+        ));
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 
