@@ -72,6 +72,8 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 [静态 JNI 绑定](../../host-app/app/src/main/java/com/jacksonlin/labs/appos/Main.kt)保留上游要求的类名和签名。两个诊断回调 `readback` 和 `gesture` 均返回失败，不开放像素读取或手势回放。[宿主适配](../../host-app/app/src/main/java/org/openavm/userspace/AppOsGfx.kt)通过 Android AIDL 将窗口及输入交给[应用私有图形服务](../../host-app/app/src/debug/java/org/openavm/userspace/AppOsGraphicsService.kt)，不经 Binder 发送屏幕像素。服务使用 `gfxStart` 绑定窗口，通过 `gfxSetWindow` 重绑窗口，调用 `gfxInput` 传递触控与按键。加载器的 `APPOS_GFX_HOST` 与图形监听端使用相同的随机名称，保留同 UID 对等方校验。
 
+窗口创建和重建通过 [StateFlow](https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines.flow/-state-flow/) 通知后台协程，重绑与 250 ms 状态采样独立。每次挂接单独标识，即使 `SurfaceView` 复用同一对象，旧回调也不能摘除新窗口。重绑串行执行，期间多次替换只处理最新窗口。服务返回失败时，已失效或已替换的窗口可等待下一次挂接。当前有效窗口被拒绝或服务异常时结束会话。验收时快速切换窗口，检查末帧重发、触控与冷启动首帧，分别记录重绑耗时和实际呈现时间。
+
 上游没有停止监听的 JNI 接口。复用旧渲染器时曾出现第二次启动黑屏，尽管已收到启动完成事件且合成计数仍有增长。调试版每轮绑定独立的 `:gfx` 进程，解绑销毁服务时只结束该进程。主界面和系统镜像不受影响。验收需要连续启动两次，并逐次核对实际画面。
 
 ## Goldfish 桌面实验

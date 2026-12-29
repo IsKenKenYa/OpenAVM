@@ -16,6 +16,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,6 +100,22 @@ internal fun JSONObject.gfxReport(initial: JSONObject, hz: Int): String {
         }
 }
 
+// Binder calls cannot be cancelled halfway through. Serialize them and let StateFlow
+// skip obsolete attachments while the renderer is busy replacing a window.
+internal suspend fun <T : Any> StateFlow<T?>.followAppOsWindows(
+    initial: T, valid: (T) -> Boolean, rebind: (T) -> Boolean,
+) {
+    var bound = initial
+    collect { next ->
+        if (next == null || next === bound || !valid(next)) return@collect
+        if (rebind(next)) {
+            bound = next
+        } else {
+            check(value !== next || !valid(next)) { "gfxSetWindow" }
+        }
+    }
+}
+
 /** Bind input and window geometry. No bitmap or pixel data crosses the control interface. */
 internal suspend fun <T> withAppOsGfx(
     context: Context, builder: ProcessBuilder, id: String, screen: AppOsScreen, desktop: AppOsGpuDisplay,
@@ -113,10 +132,9 @@ internal suspend fun <T> withAppOsGfx(
         val renderer = withTimeoutOrNull(5_000L) { connection.ready.await() } ?: error(unavailable)
         fun status() = JSONObject(renderer.status())
         withContext(Dispatchers.Main.immediate) { bind(input) }
-        suspend fun awaitWindow(): AppOsInput.Attachment {
-            while (true) input.displaySurface?.let { return it } ?: delay(16)
-        }
-        var window = withTimeoutOrNull(5_000L) { awaitWindow() } ?: error(unavailable)
+        val window = withTimeoutOrNull(5_000L) {
+            input.displaySurfaces.filterNotNull().first { it.surface.isValid }
+        } ?: error(unavailable)
         val host = try {
             renderer.start(window.surface, desktop.width, desktop.height, desktop.hz, desktop.density)
         } catch (failure: IllegalStateException) {
@@ -126,13 +144,13 @@ internal suspend fun <T> withAppOsGfx(
         val initial = status()
         check(initial.optLong("native_swaps", -1) >= 0) { unavailable }
         val control = launch {
+            launch {
+                input.displaySurfaces.followAppOsWindows(window, { it.surface.isValid }) {
+                    renderer.rebind(it.surface)
+                }
+            }
             while (isActive) {
                 delay(250)
-                val next = input.displaySurface
-                if (next != null && next !== window && next.surface.isValid) {
-                    renderer.rebind(next.surface)
-                    window = next
-                }
                 val sample = status()
                 sample.traceDesktop(initial)
                 if (sample.newDesktopPost(initial)) session.streamFrame()

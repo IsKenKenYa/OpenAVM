@@ -28,12 +28,10 @@ class AppOsGraphicsService : Service() {
         }
 
         @Synchronized
-        override fun rebind(window: Surface) {
-            try {
-                check(window.isValid && Main.gfxSetWindow(window) == 0)
-            } finally {
-                window.release()
-            }
+        override fun rebind(window: Surface): Boolean = try {
+            window.isValid && Main.gfxSetWindow(window) == 0
+        } finally {
+            window.release()
         }
 
         // gfx_jni.c writes into one static status buffer.

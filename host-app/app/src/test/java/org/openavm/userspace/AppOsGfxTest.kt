@@ -3,6 +3,12 @@ package org.openavm.userspace
 
 import com.jacksonlin.labs.appos.Main
 import java.lang.reflect.Modifier
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertArrayEquals
@@ -12,6 +18,67 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppOsGfxTest {
+    private class Window(var valid: Boolean = true)
+
+    @Test(timeout = 3_000) fun skipsDetachedAndSupersededWindowsWhileRebinding() = runBlocking {
+        val first = Window()
+        val stale = Window()
+        val latest = Window()
+        val windows = MutableStateFlow<Window?>(first)
+        val calls = mutableListOf<Window>()
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            windows.followAppOsWindows(first, Window::valid) { next ->
+                calls.add(next)
+                if (next === stale) {
+                    windows.value = Window()
+                    windows.value = latest
+                }
+                next !== stale
+            }
+        }
+        windows.value = null
+        yield()
+        windows.value = Window(valid = false)
+        yield()
+        windows.value = stale
+        yield()
+        job.cancelAndJoin()
+        assertEquals(listOf(stale, latest), calls)
+    }
+
+    @Test(timeout = 3_000) fun invalidatedWindowCanBeReplacedAfterARejectedBind() = runBlocking {
+        val lost = Window()
+        val next = Window()
+        val windows = MutableStateFlow<Window?>(lost)
+        val calls = mutableListOf<Window>()
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            windows.followAppOsWindows(Window(), Window::valid) {
+                calls.add(it)
+                if (it === lost) it.valid = false
+                it.valid
+            }
+        }
+        windows.value = next
+        yield()
+        job.cancelAndJoin()
+        assertEquals(listOf(lost, next), calls)
+    }
+
+    @Test(timeout = 3_000) fun rejectedCurrentWindowAndServiceErrorsAreFatal() {
+        val current = MutableStateFlow<Window?>(Window())
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { current.followAppOsWindows(Window(), Window::valid) { false } }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking {
+                current.followAppOsWindows(Window(), Window::valid) {
+                    current.value = null
+                    throw IllegalArgumentException("service error")
+                }
+            }
+        }
+    }
+
     @Test fun reportRejectsRawDiagnosticsAndNeverTreatsMissingReadCountersAsZero() {
         val initial = JSONObject().put("buffer_reads", 4).put("sessions", 1)
         val status = JSONObject().put("driver", "Translator (Adreno (TM) 830) /path/private")

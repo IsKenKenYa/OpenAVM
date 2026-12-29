@@ -40,6 +40,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -284,14 +286,15 @@ internal class AppOsInput(
     // SurfaceView reuses its Surface object after destruction. Compare the
     // attachment itself, so a late frame cannot hide a newer fallback view.
     internal class Attachment(val surface: Surface)
-    @Volatile internal var displaySurface: Attachment? = null
-        private set
+    private val attachments = MutableStateFlow<Attachment?>(null)
+    internal val displaySurfaces = attachments.asStateFlow()
+    internal val displaySurface: Attachment? get() = attachments.value
 
     fun attachSurface(surface: Surface): AutoCloseable {
         check(Looper.myLooper() == Looper.getMainLooper())
         val current = Attachment(surface)
-        if (!stopped) displaySurface = current
-        return AutoCloseable { if (displaySurface === current) displaySurface = null }
+        if (!stopped) attachments.value = current
+        return AutoCloseable { attachments.compareAndSet(current, null) }
     }
 
     internal fun onFrame(image: Bitmap, black: Boolean, surface: Attachment? = null) {
@@ -317,7 +320,7 @@ internal class AppOsInput(
     internal fun stop() {
         check(Looper.myLooper() == Looper.getMainLooper())
         stopped = true
-        displaySurface = null
+        attachments.value = null
         blackFrame = null
         binding?.close()
         pending.cancel()
