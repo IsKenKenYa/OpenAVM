@@ -1,0 +1,46 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0ef4a68..20f8d52 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-﻿# Copyright 2020 The SwiftShader Authors. All Rights Reserved.
++# Copyright 2020 The SwiftShader Authors. All Rights Reserved.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -852,6 +852,8 @@ elseif(LINUX)
+ elseif(APPLE)
+     target_compile_definitions(vk_base INTERFACE "VK_USE_PLATFORM_MACOS_MVK")
+     target_compile_definitions(vk_base INTERFACE "VK_USE_PLATFORM_METAL_EXT")
++elseif(ANDROID)
++    set(OS_LIBS dl log)
+ elseif(FUCHSIA)
+     target_compile_definitions(vk_base INTERFACE "VK_USE_PLATFORM_FUCHSIA")
+ else()
+diff --git a/src/Vulkan/CMakeLists.txt b/src/Vulkan/CMakeLists.txt
+index bd05b0f..2c10fc8 100644
+--- a/src/Vulkan/CMakeLists.txt
++++ b/src/Vulkan/CMakeLists.txt
+@@ -201,7 +201,12 @@ target_link_libraries(vk_swiftshader
+         $<$<BOOL:${SWIFTSHADER_ENABLE_VULKAN_DEBUGGER}>:cppdap>
+ )
+ 
+-set_shared_library_export_map(vk_swiftshader ${CMAKE_CURRENT_SOURCE_DIR})
++if(ANDROID)
++    set_target_properties(vk_swiftshader PROPERTIES PREFIX "" OUTPUT_NAME "vulkan.pastel")
++    target_link_options(vk_swiftshader PRIVATE "-Wl,-Bsymbolic" "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/android_vk_swiftshader.lds")
++else()
++    set_shared_library_export_map(vk_swiftshader ${CMAKE_CURRENT_SOURCE_DIR})
++endif()
+ 
+ # The name of the application-facing library. Usually this would be the Vulkan Loader,
+ # which then loads the Installable Client Driver (ICD), see:
+@@ -215,6 +220,8 @@ elseif(LINUX)
+     set(VULKAN_API_LIBRARY_NAME "libvulkan.so.1")
+ elseif(APPLE)
+     set(VULKAN_API_LIBRARY_NAME "libvulkan.dylib")
++elseif(ANDROID)
++    return()
+ elseif(FUCHSIA)
+     set(VULKAN_API_LIBRARY_NAME "libvulkan.so")
+ else()

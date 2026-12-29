@@ -1,8 +1,8 @@
 # RFC-0001：高性能高稳定性开源 Android-in-Android 虚拟机总体架构规范
 
-> 状态：草案（待确认首期实施路线与项目名称）
-> 更新日期：2026-12-25
-> 目标许可证：核心仓库 **Apache-2.0**（可选 32 位 `qemu-arm` 兼容模块以独立进程外插件形式按 GPL-2.0 隔离分发）
+> 状态：架构草案。后端 B 为最高开发优先级，保留后端 A。请以[后端 B 实施记录](userspace.md)区分原型能力与下文的长期设计。
+> 更新日期：2026-12-26
+> OpenAVM 自有代码使用 **AGPL-3.0-only**。第三方模块保留各自许可证。
 > 目标环境：ARM64 Android 14–17 宿主机（原生支持 4 KiB 与 16 KiB 内存页），运行未修改上游 AOSP Android 15–17 GSI 镜像
 
 ## 1. 设计目标与工程约束
@@ -80,6 +80,8 @@ flowchart TD
 
 ### 3.2 后端 B：通用免 Root 用户态混合引擎
 
+当前主测机为无线 ADB 连接的 V2417A（MT6989、4 KiB 页）。解释器实验验证了特定启动阶段和受限的跨进程 Binder 服务。另一路可选 Debug 构建复用 AppOS 的 ARM64 原生加载器和用户态内核，在同一份未修改的 Android 17 GSI 上完成 44 个 APEX 激活、Launcher3 交互、单个验收应用安装与重启后数据读回。下表的通用原生执行、进程池与完整 Binder 能力仍是目标。见[真机验证范围](native-arm64.md#桌面应用与持久化验收)。
+
 面向尚不支持非受保护 AVF 的主流真机（如骁龙 8 Gen 2 / 3 / Elite / Gen 5 及未做 ADB 授权的普通用户），规避单一方案的致命缺陷（ARM64 GKI 5.15–6.12 无 SUD、上游 gVisor 缺 ARM64 指令热补丁与 16 KiB 页支持、ARM64 UML 存在 10.8 倍损耗）。
 
 | 设计维度 | 确定性规范 | 解决的核心痛点 |
@@ -93,8 +95,8 @@ flowchart TD
 
 针对移除 AArch32 EL0 的旗舰芯片（骁龙 8 Gen 3 / Elite、天玑 9300+ 等），排除方向不符的 `Box32`/`FEX` 及闭源不可再分发的 `Tango`/`libndk_translation`：
 
-- **可立即交付插件路径**：构建高位加载、`guest_base == 0` 恒等地址映射并补齐 Binder Protocol 8 与 Virtio-GPU `ioctl` 透传的 `qemu-arm` 进程外独立插件（按 GPL-2.0 隔离分发，不污染主仓 Apache-2.0）；同时启用 `dalvik.vm.dex2oat64.enabled=true` 跨架构编译与 `zygote_secondary` 惰性预加载，消除 32 位启动阻塞。
-- **长期原生路径**：基于 AOSP `berberis` 与 `native_bridge_support`（Apache-2.0）构建进程内 ARM32 NativeBridge，实现主仓全量 Apache-2.0 统一。
+- **可立即交付插件路径**：构建高位加载、`guest_base == 0` 恒等地址映射并补齐 Binder Protocol 8 与 Virtio-GPU `ioctl` 透传的 `qemu-arm` 进程外独立插件（按上游 GPL-2.0 条款独立分发）；同时启用 `dalvik.vm.dex2oat64.enabled=true` 跨架构编译与 `zygote_secondary` 惰性预加载，消除 32 位启动阻塞。
+- **长期原生路径**：基于 AOSP `berberis` 与 `native_bridge_support`（Apache-2.0）构建进程内 ARM32 NativeBridge。
 
 ---
 
@@ -166,15 +168,15 @@ sequenceDiagram
 
 | 路径 | 语言 / 许可证 | 职责边界 |
 | --- | --- | --- |
-| `host-app/` | Kotlin + Jetpack Compose（Apache-2.0） | 宿主 UI、SAF 镜像导入、`:vm_supervisor` 进程监控、`:gpu_compositor` 合成与 `SurfaceControl.reparent()` 热重绑 |
-| `crates/vm-core/` | Rust（Apache-2.0） | 统一 `VmBackend` 接口、生命周期状态机、SoC Quirk 表、`/proc/meminfo` 斜率采样与 `pidfd` 用户态 `lmkd` |
-| `crates/backend-avf/` | Rust / Kotlin（Apache-2.0） | 后端 A：一次性 `pm grant` 引导、`VirtualMachineManager` 接入、`connectVsock()` 多路复用与共享内存窗口 |
-| `crates/backend-userspace/` | Rust / ARM64 ASM（Apache-2.0） | 后端 B：Manifest 进程池调度、位图选择性 Seccomp-BPF 跳板、Rust VFS 与 `selinuxfs` 子系统 |
-| `crates/binder-engine/` | Rust（Apache-2.0） | 双层分片与三级单向锁序多线程用户态 Binder、`rsbinder::rpc` 宿主桥接 |
-| `crates/gpu-bridge/` | Rust / C++（Apache-2.0 / BSD-3-Clause） | Kumquat 改造、按进程隔离 `Broccolini` Worker、`gfxstream-vulkan` 与 `AHardwareBuffer` / Sync FD 移交 |
-| `crates/media-bridge/` | Rust / C++（Apache-2.0） | 64B 隔离无锁 SPSC + Oboe PI 分数阶重采样音频、CameraX 双路径 AHB、Codec2 透传 |
-| `crates/net-storage/` | Rust（Apache-2.0 / MIT） | 用户态 TCP/IP 网关、9p/FUSE 共享目录、内存安全 EROFS / `super.img` / `payload.bin` / APEX 解析器 |
-| `crates/protocol/` | Rust / AIDL（Apache-2.0） | 跨语言共享协议定义（AIDL、Protobuf、共享内存环形布局） |
-| `guest-vendor/` | Soong / Shell（Apache-2.0） | 可复现最小虚拟 Vendor 镜像构建脚本（7 项核心 AIDL HAL、VINTF、`mkfs.erofs`） |
+| `host-app/` | Kotlin + Jetpack Compose（自有代码 AGPL-3.0-only） | 宿主 UI、SAF 镜像导入、`:vm_supervisor` 进程监控、`:gpu_compositor` 合成与 `SurfaceControl.reparent()` 热重绑 |
+| `crates/vm-core/` | Rust（自有代码 AGPL-3.0-only） | 统一 `VmBackend` 接口、生命周期状态机、SoC Quirk 表、`/proc/meminfo` 斜率采样与 `pidfd` 用户态 `lmkd` |
+| `crates/backend-avf/` | Rust / Kotlin（自有代码 AGPL-3.0-only） | 后端 A：一次性 `pm grant` 引导、`VirtualMachineManager` 接入、`connectVsock()` 多路复用与共享内存窗口 |
+| `crates/openavm-userspace/` | Rust（自有代码 AGPL-3.0-only） | 后端 B 的 ext4、APEX、ELF 检查和启动文件准备。隔离服务及执行控制位于 Android 宿主的 `userspace` 包 |
+| `crates/binder-engine/` | Rust（自有代码 AGPL-3.0-only） | 双层分片与三级单向锁序多线程用户态 Binder、`rsbinder::rpc` 宿主桥接 |
+| `crates/gpu-bridge/` | Rust / C++（自有代码 AGPL-3.0-only） | Kumquat 改造、按进程隔离 `Broccolini` Worker、`gfxstream-vulkan` 与 `AHardwareBuffer` / Sync FD 移交 |
+| `crates/media-bridge/` | Rust / C++（自有代码 AGPL-3.0-only） | 64B 隔离无锁 SPSC + Oboe PI 分数阶重采样音频、CameraX 双路径 AHB、Codec2 透传 |
+| `crates/net-storage/` | Rust（自有代码 AGPL-3.0-only） | 用户态 TCP/IP 网关、9p/FUSE 共享目录、内存安全 EROFS / `super.img` / `payload.bin` / APEX 解析器 |
+| `crates/protocol/` | Rust / AIDL（自有代码 AGPL-3.0-only） | 跨语言共享协议定义（AIDL、Protobuf、共享内存环形布局） |
+| `guest-vendor/` | Soong / Shell（自有代码 AGPL-3.0-only） | 可复现最小虚拟 Vendor 镜像构建脚本（7 项核心 AIDL HAL、VINTF、`mkfs.erofs`） |
 | `plugins/compat-arm32-qemu/` | C（GPL-2.0，独立进程外插件） | 可选 32 位兼容插件（高位恒等映射 `qemu-arm`），与主仓物理隔离分发 |
 | `docs/` | Markdown | 架构 RFC、二进制协议规范与上游开源调研记录 |

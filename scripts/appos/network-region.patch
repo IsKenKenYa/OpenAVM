@@ -1,0 +1,26 @@
+--- a/loader/shim/service.c
++++ b/loader/shim/service.c
+@@ -773,3 +773,4 @@
+-static void service_envp(char *out[4]) {
++#define REGION_PROBE_ENV "OPENAVM_REGION_PROBE="
++static void service_envp(char *out[5]) {
+     static char env[16384];
+-    char *slots[3]={0,0,0};
++    char *slots[4]={0,0,0,0};
+@@ -800,6 +801,10 @@
+             slots[2]=e;
++        } else if(env_key(e,len,REGION_PROBE_ENV,sizeof(REGION_PROBE_ENV)-1)) {
++            if(len==sizeof(REGION_PROBE_ENV)+1 && e[len-2]=='c' && e[len-1]=='n') {
++                slots[3]=e;
++            }
+         }
+     }
+     unsigned k=0;
+-    for(unsigned j=0;j<3;j++) if(slots[j]) out[k++]=slots[j];
++    for(unsigned j=0;j<4;j++) if(slots[j]) out[k++]=slots[j];
+     out[k]=0;
+@@ -861,3 +866,3 @@
+-    char *envp[4];
++    char *envp[5];
+     service_envp(envp);
+     s3(execve,path,argv,envp);

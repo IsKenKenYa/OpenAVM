@@ -1,0 +1,6 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <!-- Same endpoints as the mcc460 resources of the pinned AOSP NetworkStack. -->
+    <string name="probe_http" translatable="false">http://connectivitycheck.gstatic.cn/generate_204</string>
+    <string name="probe_https" translatable="false">https://connectivitycheck.gstatic.cn/generate_204</string>
+</resources>

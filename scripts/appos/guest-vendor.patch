@@ -1,0 +1,36 @@
+--- a/service/src/storage.rs
++++ b/service/src/storage.rs
+@@ -195,1 +195,4 @@
++#[path = "openavm_vendor.rs"]
++mod openavm_vendor;
++
+ struct State {
+@@ -548,1 +551,21 @@
++        // The raw GSI has no metadata disk. Use the instance's private
++        // AppOS metadata tree, keeping the read-only image unchanged.
++        if self.layout_facts.as_ref().is_some_and(|facts| facts.ramdisk.format == "absent") {
++            if !fs::symlink_metadata(&metadata).is_ok_and(|m| m.is_dir()) {
++                return Err("invalid metadata directory".into());
++            }
++            let spec = MountSpec {
++                dev: Self::anon_dev(&mut st),
++                source: "openavm-metadata".into(),
++                fstype: "tmpfs".into(),
++                flags: MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME,
++                backing: Backing::Host { dir: metadata.clone() },
++                hidden: false,
++                opts: String::new(),
++            };
++            let rc = self.mount_row(&mut st, ns, "/metadata", spec);
++            if rc != 0 {
++                return Err(format!("mount /metadata: {rc}"));
++            }
++        }
+         let minors = st.logical.clone();
+@@ -2015,1 +2038,6 @@
++        if self.layout_facts.as_ref().is_some_and(|facts| facts.ramdisk.format == "absent") {
++            if let Err(error) = self.mount_openavm_vendor(&mut st, ns, boot) {
++                return stage_failed(&format!("OpenAVM vendor: {error}"));
++            }
++        }
+         let made = self.tmpfs_new(&mut st, Some("mode=0755"));

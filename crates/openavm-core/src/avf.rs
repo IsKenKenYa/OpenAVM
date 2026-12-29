@@ -259,7 +259,7 @@ impl AvfLaunchSpecBuilder {
             "androidboot.boot_devices=pci0000:00/0000:00:01.0".to_string(),
             "mac80211_hwsim.radios=2".to_string(),
             format!(
-                "openavm.vsock_ctrl={} openavm.vsock_disp={} openavm.vsock_audio={} openavm.vsock_net={}",
+                "androidboot.openavm.vsock_ctrl={} openavm.vsock_disp={} openavm.vsock_audio={} openavm.vsock_net={}",
                 self.vsock_ports.control_port,
                 self.vsock_ports.display_port,
                 self.vsock_ports.audio_port,
@@ -341,7 +341,15 @@ mod tests {
         assert!(!spec.disks[1].writable);
         assert!(spec.disks[2].writable);
         assert!(spec.kernel_cmdline.contains("mac80211_hwsim.radios=2"));
-        assert!(spec.kernel_cmdline.contains("openavm.vsock_ctrl=5500"));
+        let port_arg = format!(
+            "androidboot.openavm.vsock_ctrl={}",
+            spec.vsock_ports.control_port
+        );
+        assert!(
+            spec.kernel_cmdline
+                .split_ascii_whitespace()
+                .any(|arg| arg == port_arg)
+        );
     }
 
     #[test]

@@ -1,0 +1,201 @@
+--- a/unpack/src/store.rs
++++ b/unpack/src/store.rs
+@@ -130,4 +130,6 @@
+     pub header: Header,
+     serial: u64,
++    remaining: Option<std::cell::Cell<u64>>,
++    metadata: usize,
+ }
+ impl Store {
+@@ -139,6 +141,22 @@
+             header,
+             serial: 0,
++            remaining: None,
++            metadata: 0,
+         })
+     }
++    /// Opt in on a fresh store. Charge temporary files before deduplication,
++    /// including one block per file for directory and inode overhead.
++    pub fn limit_output(&mut self, bytes: u64) {
++        self.remaining = Some(std::cell::Cell::new(bytes));
++    }
++
++    pub(crate) fn output<'a, W: Write + 'a>(&'a self, inner: W) -> Result<impl Write + 'a> {
++        let limit = self.remaining.as_ref();
++        if let Some(left) = limit {
++            charge(left, BLOCK)?;
++        }
++        Ok(Charged { inner, limit, credit: 0 })
++    }
++
+     pub fn blob_path(&self, h: &str) -> PathBuf {
+         self.root.join("blobs").join(&h[..2]).join(h)
+@@ -155,5 +173,5 @@
+                 hash: Sha256::new(),
+             };
+-            fill(&mut w)?;
++            fill(&mut self.output(&mut w)?)?;
+             w.f.flush()?;
+             let h = hex(&w.hash.finalize());
+@@ -193,4 +211,16 @@
+             }
+         }
++        if self.remaining.is_some() {
++            // Decoders bound each filesystem separately. Bound the aggregate
++            // entry count and metadata retained across all mount points.
++            if self.entries.len() >= 200_000 || e.x.len() > 128 || e.p.len() > 4096 {
++                return Err(bad("partition entry limit"));
++            }
++            let size = e.json().len();
++            if size > 1 << 20 || self.metadata > (128 << 20) - size {
++                return Err(bad("partition metadata limit"));
++            }
++            self.metadata += size;
++        }
+         self.entries.insert(e.p.clone(), e);
+         Ok(())
+@@ -201,5 +231,5 @@
+     pub fn write_index(&self, name: &Path, entries: &BTreeMap<String, Entry>) -> Result<()> {
+         let tmp = self.root.join(name).with_extension("tmp");
+-        let mut f = File::create(&tmp)?;
++        let mut f = self.output(File::create(&tmp)?)?;
+         writeln!(f, "{}", self.header.line())?;
+         for e in entries.values() {
+@@ -211,4 +241,37 @@
+     }
+ }
++const BLOCK: u64 = 4096;
++
++fn charge(left: &std::cell::Cell<u64>, bytes: u64) -> Result<()> {
++    let next = left.get().checked_sub(bytes).ok_or_else(|| bad("partition output limit"))?;
++    left.set(next);
++    Ok(())
++}
++
++struct Charged<'a, W> {
++    inner: W,
++    limit: Option<&'a std::cell::Cell<u64>>,
++    credit: u64,
++}
++
++impl<W: Write> Write for Charged<'_, W> {
++    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
++        let Some(left) = self.limit else {
++            return self.inner.write(bytes);
++        };
++        // Reserve only new blocks. Keep any prepaid tail on short writes.
++        let needed = (bytes.len() as u64).saturating_sub(self.credit);
++        let extra = needed.checked_next_multiple_of(BLOCK).ok_or_else(|| bad("output overflow"))?;
++        charge(left, extra)?;
++        self.credit += extra;
++        let n = self.inner.write(bytes)?;
++        self.credit -= n as u64;
++        Ok(n)
++    }
++    fn flush(&mut self) -> Result<()> {
++        self.inner.flush()
++    }
++}
++
+ struct HashWriter {
+     f: File,
+@@ -235,4 +298,34 @@
+         assert_eq!(json("a\n\"\\"), "\"a\\u000a\\\"\\\\\"");
+     }
++    #[test]
++    fn limits_cover_streamed_and_duplicate_blobs_and_index() -> Result<()> {
++        let p = std::env::temp_dir().join(format!("appos-limit-{}", std::process::id()));
++        fs::create_dir(&p)?;
++        let mut s = Store::new(&p, Header { format: 1, build: "test".into() })?;
++        s.limit_output(6 * BLOCK);
++        let h = s.blob(|w| { w.write_all(b"a")?; w.write_all(b"b") })?;
++        assert_eq!(s.blob(|w| w.write_all(b"ab"))?, h);
++        s.finish()?;
++        assert!(s.blob(|w| w.write_all(b"ab")).is_err());
++        assert_eq!(fs::read(s.blob_path(&h))?, b"ab");
++        assert!(s.finish().is_err());
++        fs::remove_dir_all(p)
++    }
++
++    #[test]
++    fn oversized_blob_is_not_published() -> Result<()> {
++        let p = std::env::temp_dir().join(format!("appos-large-{}", std::process::id()));
++        fs::create_dir(&p)?;
++        let mut s = Store::new(&p, Header { format: 1, build: "test".into() })?;
++        s.limit_output(2 * BLOCK);
++        assert!(s.blob(|w| {
++            w.write_all(&[0; BLOCK as usize])?;
++            w.write_all(b"x")
++        }).is_err());
++        assert_eq!(fs::read_dir(&p)?.count(), 1);
++        assert_eq!(fs::read_dir(p.join("blobs"))?.count(), 0);
++        fs::remove_dir_all(p)
++    }
++
+     #[test]
+     fn idempotent_store() {
+--- a/unpack/src/apex.rs
++++ b/unpack/src/apex.rs
+@@ -134,9 +134,10 @@
+         Ok(())
+     }
+-    fn write(&self, root: &Path, header: &crate::store::Header) -> Result<()> {
++    fn write(&self, store: &Store) -> Result<()> {
++        let root = &store.root;
+         let tmp = root.join(".apex-map.tmp");
+         let result = (|| {
+-            let mut f = File::create(&tmp)?;
+-            writeln!(f, "{}", header.line())?;
++            let mut f = store.output(File::create(&tmp)?)?;
++            writeln!(f, "{}", store.header.line())?;
+             for m in self.names.values() {
+                 writeln!(f, "{}", m.json())?;
+@@ -197,7 +198,7 @@
+-fn payload(path: &Path, stage: &Path) -> Result<(Manifest, u64, u64, String)> {
++fn payload(store: &Store, path: &Path, stage: &Path) -> Result<(Manifest, u64, u64, String)> {
+     let mut f = File::open(path)?;
+     let mut z = Zip::open(&mut f)?;
+     let id = manifest(&z.small("apex_manifest.pb", 1024 * 1024)?)?;
+-    let mut out = File::create(stage)?;
++    let mut out = store.output(File::create(stage)?)?;
+     let n = z.extract("apex_payload.img", &mut out)?;
+     drop(out);
+@@ -221,5 +222,5 @@
+     };
+     let (manifest, payload_off, payload_size, payload_h) =
+-        payload(&store.blob_path(&active_h), stage)?;
++        payload(store, &store.blob_path(&active_h), stage)?;
+     if outer.as_ref().is_some_and(|outer| outer != &manifest) {
+         return Err(bad("capex manifest mismatch"));
+@@ -277,5 +278,5 @@
+             }.map_err(|e| bad(format!("{root}: {e}")))?;
+         }
+-        mappings.write(&store.root, &store.header)?;
++        mappings.write(store)?;
+         Ok(mappings
+             .names
+@@ -422,5 +423,5 @@
+         let mut maps = Mappings::default();
+         maps.insert(m).unwrap();
+-        maps.write(&s.root, &s.header).unwrap();
++        maps.write(&s).unwrap();
+         let text = fs::read_to_string(s.root.join("apex.jsonl")).unwrap();
+         assert_eq!(text.lines().count(), 2);
+@@ -429,4 +430,17 @@
+             "{\"format\":1,\"build\":\"test\"}"
+         );
++        fs::remove_dir_all(s.root).unwrap();
++    }
++
++    #[test]
++    fn output_limit_covers_apex_staging_and_map() {
++        let mut s = fixture("limited");
++        let e = entry(&mut s, "a.apex", &container(0));
++        let stage = s.root.join("payload");
++        s.limit_output(4096);
++        assert!(inspect(&mut s, &e, &stage).is_err());
++        assert_eq!(fs::metadata(&stage).unwrap().len(), 0);
++        assert!(Mappings::default().write(&s).is_err());
++        assert!(!s.root.join("apex.jsonl").exists());
+         fs::remove_dir_all(s.root).unwrap();
+     }

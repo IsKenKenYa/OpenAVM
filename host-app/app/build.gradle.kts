@@ -3,6 +3,22 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Fixed-address AppOS loader requires execve of an installed native file.
+// Only an explicit debug build may include these experimental executables.
+val appOsBuild = providers.gradleProperty("openavmAppOs").orNull?.let { id ->
+    require(Regex("runtime\\.[A-Za-z0-9]{8}").matches(id))
+    rootProject.file("../target/appos/$id/package").also { dir ->
+        for (part in listOf("exec", "loader", "kernel", "unpack")) {
+            require(dir.resolve("jniLibs/arm64-v8a/libappos$part.so").isFile) { "Incomplete AppOS build" }
+        }
+        for (notice in listOf("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt",
+            "starnix/Fuchsia-BSD-2-Clause.txt", "cuttlefish-sepolicy-17174557.txt", "ubpf-Apache-2.0.txt")) {
+            val file = dir.resolve("assets/appos/$notice")
+            require(file.isFile && file.length() > 0) { "Missing native runtime notice: $notice" }
+        }
+    }
+}
+
 android {
     namespace = "org.openavm"
     compileSdk {
@@ -17,13 +33,21 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0-alpha"
+        buildConfigField("boolean", "APPOS_RUNTIME", "false")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs.getByName("debug") {
+        enableV3Signing = true
+    }
+
     buildTypes {
+        debug {
+            if (appOsBuild != null) buildConfigField("boolean", "APPOS_RUNTIME", "true")
+        }
         release {
             isMinifyEnabled = false
         }
@@ -36,12 +60,29 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    appOsBuild?.let { appos ->
+        sourceSets.getByName("debug").apply {
+            jniLibs.directories.add(appos.resolve("jniLibs").absolutePath)
+            assets.directories.add(appos.resolve("assets").absolutePath)
+        }
     }
 
     packaging {
         jniLibs {
             // 16 KiB 页设备要求未压缩按页边界直接映射加载
             useLegacyPackaging = false
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        if (appOsBuild != null) {
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+            variant.packaging.jniLibs.keepDebugSymbols.add("**/libappos*.so")
         }
     }
 }
@@ -59,6 +100,13 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    implementation("com.google.protobuf:protobuf-java:3.25.5")
+    implementation("org.tukaani:xz:1.13")
+    implementation("org.apache.commons:commons-compress:1.27.1") {
+        // Only the bzip2 streams are used. Their sole external dependency is Commons IO.
+        isTransitive = false
+    }
+    implementation("commons-io:commons-io:2.16.1")
 
     testImplementation(project(":avf-stubs"))
     testImplementation("junit:junit:4.13.2")

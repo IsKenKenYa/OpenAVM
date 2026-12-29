@@ -28,7 +28,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   android:
-    name: Android host app + JNI
+    name: Android host app + JNI + Guest agent + userspace runner
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,14 +48,80 @@ jobs:
           "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358"
       - name: Add Rust aarch64-linux-android target
         run: rustup target add aarch64-linux-android
-      - name: Build JNI library (16 KiB page aligned)
+      - name: Build JNI and Microdroid payload (16 KiB page aligned)
         run: ./scripts/build-android-jni.sh
+      - name: Build Guest agent (16 KiB page aligned)
+        run: bash scripts/build-guest-agent.sh
+      - name: Check and build ARM64 userspace runner
+        run: |
+          bash -n scripts/build-userspace-runner.sh
+          bash -n scripts/userspace/guest-metadata.sh
+          bash -n scripts/userspace/jit-report.sh
+          bash -n scripts/userspace/jit-a64.sh
+          bash -n scripts/build-perf-probe.sh
+          bash -n scripts/build-policy-query.sh
+          bash -n scripts/userspace/policy/build.sh
+          bash -n scripts/userspace/mount-watch.sh
+          bash -n scripts/userspace/guest-namespace.sh
+          bash -n scripts/userspace/guest-exec.sh
+          bash -n scripts/userspace/guest-peer.sh
+          bash -n scripts/userspace/guest-security.sh
+          bash -n scripts/userspace/guest-caps.sh
+          bash scripts/userspace/test-guest-caps.sh
+          bash -n scripts/build-mount-probe.sh
+          bash -n scripts/build-userspace-binder.sh
+          bash scripts/build-userspace-binder.sh --test
+          bash scripts/build-userspace-binder.sh --probe
+          bash scripts/build-mount-probe.sh
+          bash scripts/build-perf-probe.sh
+          bash scripts/userspace/policy/build.sh --test
+          bash scripts/build-policy-query.sh
+          bash scripts/build-userspace-runner.sh
       - name: Android unit tests
         working-directory: host-app
         run: ./gradlew :app:testDebugUnitTest --no-daemon
       - name: Assemble debug APK
         working-directory: host-app
         run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Check Guest probes and Microdroid payload packaging
+        run: |
+          apk=host-app/app/build/outputs/apk/debug/app-debug.apk
+          unzip -p "$apk" assets/probes/openavm-mount-probe | cmp - host-app/app/src/debug/assets/probes/openavm-mount-probe
+          unzip -p "$apk" assets/probes/openavm-binder-peer | cmp - host-app/app/src/debug/assets/probes/openavm-binder-peer
+          unzip -p "$apk" assets/probes/openavm-perf-probe | cmp - host-app/app/src/debug/assets/probes/openavm-perf-probe
+          unzip -p "$apk" lib/arm64-v8a/libopenavm_perf_probe.so | cmp - host-app/app/src/debug/assets/probes/openavm-perf-probe
+          for fixture in lookup.cil conflict.cil; do
+            unzip -p "$apk" "assets/probes/$fixture" | cmp - "host-app/app/src/debug/assets/probes/$fixture"
+          done
+          unzip -lv "$apk" lib/arm64-v8a/libopenavm_binder_probe.so | grep -q 'Stored'
+          unzip -lv "$apk" lib/arm64-v8a/libopenavm_policy_query.so | grep -q 'Stored'
+          unzip -lv "$apk" lib/arm64-v8a/libopenavm_perf_probe.so | grep -q 'Stored'
+          unzip -p "$apk" assets/licenses/starnix-policy/Fuchsia-BSD-2-Clause.txt | cmp - target/starnix-study/licenses/Fuchsia-BSD-2-Clause.txt
+          unzip -p "$apk" lib/arm64-v8a/libopenavm_microdroid_payload.so > "$RUNNER_TEMP/openavm-payload.so"
+          readelf --dyn-syms --wide "$RUNNER_TEMP/openavm-payload.so" | grep -E 'GLOBAL +DEFAULT +[0-9]+ +AVmPayload_main$'
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+      - name: Check packaged userspace runner and notices
+        shell: bash
+        run: |
+          export LC_ALL=C
+          apk=host-app/app/build/outputs/apk/debug/app-debug.apk
+          runner="$RUNNER_TEMP/libopenavm_runner.so"
+          entry=lib/arm64-v8a/libopenavm_runner.so
+          # Android's linker64 can load a signed APK member directly only if stored and page-aligned.
+          unzip -lv "$apk" "$entry" | awk -v path="$entry" '$NF == path && $2 == "Stored" { ok++ } END { exit ok != 1 }'
+          unzip -p "$apk" "$entry" > "$runner"
+          readelf -W -h -l -d "$runner" > "$runner.elf"
+          grep -q 'Machine:.*AArch64' "$runner.elf"
+          grep -q 'FLAGS_1.*PIE' "$runner.elf"
+          grep -q 'interpreter: /system/bin/linker64' "$runner.elf"
+          awk '$1 == "LOAD" { segments++; if ($NF != "0x4000") exit 1 } END { if (!segments) exit 1 }' "$runner.elf"
+          for component in arm64emu-user appos-binder; do
+            for notice in LICENSE NOTICE; do
+              entry="assets/licenses/$component/$notice"
+              test -s "host-app/app/src/main/$entry"
+              unzip -p "$apk" "$entry" | cmp - "host-app/app/src/main/$entry"
+            done
+          done
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,556 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,1 +24,1 @@
+-pub use smwatch::ManagerEvent;
++pub use smwatch::{ManagerEvent, manager_request_fields};
+@@ -39,2 +39,86 @@
+     fn euid(&self) -> u32;
++
++    /// OpenAVM: check the resolved peers under the driver lock. Never block.
++    fn permits_transaction(&self, _receiver: &[u8], _reply: bool, _object: TransactionObject<'_>, _oneway: bool) -> bool {
++        true
++    }
++    fn permits_request(&self, _target: u32, _code: u32, _data: Option<&[u8]>, _object: TransactionObject<'_>, _node: (NodeKind, Option<u64>), _oneway: bool) -> bool {
++        true
++    }
++    fn accepts_transaction(&self, _reply: bool, _object: TransactionObject<'_>) -> bool {
++        true
++    }
++    fn expected_kind(&self, _target: u32, _code: u32, _data: &[u8], _kind: NodeKind) -> NodeKind {
++        NodeKind::Other
++    }
++    /// OpenAVM service callers must never use the unrestricted upstream FD path.
++    fn requires_file_grant(&self) -> bool {
++        false
++    }
++    fn allocation_request(&self, _code: u32, _data: &[u8], _kind: NodeKind) -> Option<Allocation> {
++        None
++    }
++    fn allocation_reply(&self, _data: &[u8], _offsets: &[u8]) -> Option<(Allocation, u64)> {
++        None
++    }
++    fn display_channel_reply(&self, _data: &[u8], _offsets: &[u8]) -> bool {
++        false
++    }
++    fn display_mode_reply(&self, _data: &[u8], _token: bool) -> bool {
++        false
++    }
++    fn display_brightness_reply(&self, _data: &[u8]) -> bool {
++        false
++    }
++    fn display_diagnostic(&self, _decision: DisplayDecision) {}
++    fn single_physical_id(&self, _reply: &[u8]) -> Option<u64> {
++        None
++    }
++    fn is_apex_daemon(&self) -> bool {
++        false
++    }
++    fn allows_reply_object(&self, _receiver: &[u8], _code: u32, _data: &[u8]) -> bool {
++        false
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Allocation {
++    pub width: u32,
++    pub height: u32,
++    pub format: u32,
++    pub usage: u64,
++}
++
++pub const ALLOCATION_METADATA_SIZE: u64 = 11372;
++
++/// OpenAVM: closed diagnostics for the single display token round trip.
++/// Never pass through guest values such as handle numbers or display IDs.
++#[repr(u8)]
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum DisplayDecision {
++    Issued = 1, MissingGrant = 2, UnknownHandle = 3, Weak = 4, WrongNode = 5,
++    WrongOwner = 6, Envelope = 7, Denied = 8, Stale = 9, Sent = 10,
++    Replied = 11, ReplyDenied = 12, Sending = 13, Replying = 14,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum NodeKind {
++    Other, Suspend, Control, Internal, WakeLock, Released, Flinger, FlingerAidl, Allocator,
++    Composer, ComposerClient, ComposerCallback, DisplayEventConnection, DisplayChannelTaken, DisplayToken,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum TransactionObject<'a> {
++    None,
++    LocalRequest { at: usize },
++    Local { fresh: bool },
++    Relayed(&'a [u8]),
++    ApexService,
++    RegisteredService,
++    Allocation,
++    DisplayChannel,
++    DisplayTokenRequest,
++    DisplayTokenReply,
++    Other,
+ }
+@@ -89,1 +173,7 @@
+-    fn take_fd(&self, fd: i32) -> Result<GuestFile, i64>;
++    fn take_fd(&self, fd: i32) -> Result<GuestFile, i64>;
++    fn take_allocation_fd(&self, _fd: i32, _index: u32, _size: u64) -> Result<GuestFile, i64> {
++        Err(-95)
++    }
++    fn take_display_channel_fd(&self, _fd: i32, _index: u32) -> Result<GuestFile, i64> {
++        Err(-95)
++    }
+--- a/src/driver.rs
++++ b/src/driver.rs
+@@ -87,1 +87,5 @@
+-struct Node {
++struct Node {
++    kind: crate::NodeKind,
++    enumeration: Option<TxnId>,
++    physical_id: Option<u64>,
++    token: Option<DisplayToken>,
+@@ -221,2 +225,30 @@
+     sm: Option<(u32, String)>,
++    allows_reply_object: bool,
++    expected_kind: crate::NodeKind,
++    publication: Option<NodeId>,
++    file_grant: Option<FileGrant>,
++    display_query: Option<TxnId>,
++}
++
++// The service node alone holds the current single-use grant. A new
++// enumeration or token request immediately invalidates the previous one.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum DisplayToken {
++    Pending(TxnId),
++    Issued(NodeId),
++    Query(TxnId, NodeId),
++    Brightness(NodeId, u32),
++    BrightnessQuery(TxnId),
++}
++
++#[derive(Clone, Copy)]
++enum FileGrant {
++    Allocation(crate::Allocation),
++    DisplayChannel,
++}
++
++#[derive(Clone, Copy)]
++enum FilePair {
++    Allocation(u64),
++    DisplayChannel,
+ }
+@@ -291,2 +323,3 @@
+     loads: Vec<Load>,
++    file_reply: Option<(TxnId, FilePair)>,
+ }
+@@ -887,12 +920,71 @@
++        // OpenAVM: plan() has already consumed a single immutable snapshot.
++        // Match both ends of the synchronous transaction stack before any
++        // descriptor is borrowed. Release the lock before calling the peer.
++        let mut restricted = false;
++        let mut grant = None;
++        if steps.iter().any(|s| matches!(s, Step::Fd { .. } | Step::FdArray { .. })) {
++            let st = self.live(p)?;
++            let source = &st.procs[&p];
++            restricted = source.opener.requires_file_grant();
++            if restricted && reply && extra == 0 && tr.code == 0
++                && tr.flags & !(TF_ACCEPT_FDS | TF_CLEAR_BUF) == 0
++                && matches!(steps.as_slice(), [Step::Fd { .. }, Step::Fd { .. }])
++            {
++                grant = (|| {
++                    let top = source.threads.get(&c.tid())?.stack?;
++                    let call = st.txns.get(&top)?;
++                    let (from, tid) = call.from?;
++                    let client = st.procs.get(&from)?;
++                    use crate::TransactionObject as Object;
++                    let expected = call.file_grant?;
++                    let obj = match (call.code, expected) {
++                        (2, FileGrant::Allocation(_)) => Object::Allocation,
++                        (1, FileGrant::DisplayChannel) => Object::DisplayChannel,
++                        _ => return None,
++                    };
++                    if call.to_proc != p || call.to_thread != Some(c.tid())
++                        || call.flags & TF_ACCEPT_FDS == 0
++                        || client.threads.get(&tid)?.stack != Some(top)
++                        || !source.opener.permits_transaction(&client.secctx, true, obj, false)
++                        || !client.opener.accepts_transaction(true, obj)
++                    {
++                        return None;
++                    }
++                    let (bytes, table) = (data.as_deref().ok()?, offsets.as_deref().ok()?);
++                    match expected {
++                        FileGrant::Allocation(expected) => {
++                            let (actual, size) = source.opener.allocation_reply(bytes, table)?;
++                            (expected == actual).then_some((top, FilePair::Allocation(size)))
++                        }
++                        FileGrant::DisplayChannel => source.opener.display_channel_reply(bytes, table)
++                            .then_some((top, FilePair::DisplayChannel)),
++                    }
++                })();
++            }
++        }
+         let loads = steps
+             .iter()
+             .map(|step| match *step {
++                Step::Fd { at, fd } if restricted => {
++                    let file = match (grant, at) {
++                        (Some((_, FilePair::Allocation(size))), 40) => c.take_allocation_fd(fd, 0, size),
++                        (Some((_, FilePair::Allocation(_))), 72) => c.take_allocation_fd(fd, 1, crate::ALLOCATION_METADATA_SIZE),
++                        (Some((_, FilePair::DisplayChannel)), 8) => c.take_display_channel_fd(fd, 0),
++                        (Some((_, FilePair::DisplayChannel)), 32) => c.take_display_channel_fd(fd, 1),
++                        _ => Err(-EPERM),
++                    };
++                    if file.is_err() {
++                        grant = None;
++                    }
++                    Load::File(file)
++                }
++                Step::FdArray { .. } if restricted => Load::Files(Err(-EPERM)),
+                 Step::Fd { fd, .. } => Load::File(c.take_fd(fd)),
+                 Step::Buffer { src, len, .. } => Load::Bytes(fetch(src, len).map_err(|_| -EINVAL)),
+                 Step::FdArray { src, count, .. } => Load::Files(fetch(src, count * 4).map_err(|_| -EINVAL).map(|fds| {
+                     fds.chunks_exact(4).map(|fd| c.take_fd(u32_at(fd, 0) as i32)).collect()
+                 })),
+                 _ => Load::Nothing,
+             })
+             .collect();
+-        let request = Request { tr, data, offsets, extra, reply, steps, loads };
++        let request = Request { tr, data, offsets, extra, reply, steps, loads, file_reply: grant };
+@@ -1154,2 +1246,6 @@
+             Node {
++                kind: crate::NodeKind::Other,
++                enumeration: None,
++                physical_id: None,
++                token: None,
+                 owner: Some(owner),
+@@ -1518,1 +1614,1 @@
+-        let Request { tr, data, offsets, extra, reply, steps, loads } = request;
++        let Request { tr, data, offsets, extra, reply, steps, loads, file_reply } = request;
+@@ -1569,1 +1665,215 @@
+-        if !reply && self.proc(target).frozen {
++        // OpenAVM: use only the driver's immutable request and resolved owner.
++        // A reply inherits the original call's grant, never its own BC_REPLY code.
++        use crate::{DisplayDecision as D, NodeKind as Kind, TransactionObject as Object};
++        const TF_STATUS_CODE: u32 = 0x08;
++        let source = &self.procs[&p];
++        let receiver = &self.procs[&target].secctx;
++        let kind = node.map_or(Kind::Other, |id| self.nodes[&id].kind);
++        let mode_request = kind == Kind::FlingerAidl && tr.code == 50;
++        let mode_reply = in_reply_to.is_some_and(|id| {
++            let t = &self.txns[&id];
++            t.code == 50 && t.display_query.is_some()
++        });
++        let physical_id = node.and_then(|id| self.nodes[&id].physical_id);
++        let display_query = if kind == Kind::FlingerAidl && matches!(tr.code, 7 | 12 | 13 | 50 | 54) {
++            node.and_then(|id| self.nodes[&id].enumeration)
++        } else {
++            None
++        };
++        let mut mode_token = None;
++        // A later enumeration supersedes an outstanding per-display read,
++        // even if the display ID in its eventual response happens to match.
++        if let Some(id) = in_reply_to {
++            let t = &self.txns[&id];
++            if let Some(query) = t.display_query {
++                let n = t.node.and_then(|n| self.nodes.get(&n)).ok_or(failed(EPERM))?;
++                if let Some(DisplayToken::Query(call, token)) = n.token {
++                    if mode_reply && call == id { mode_token = Some(token); }
++                }
++                if n.enumeration != Some(query)
++                    || (t.code == 7 && n.token != Some(DisplayToken::Pending(id)))
++                    || (mode_reply && mode_token.is_none())
++                    || (t.code == 54 && (n.token != Some(DisplayToken::BrightnessQuery(id))
++                        || n.owner != Some(p) || tr.code != 0 || tr.offsets_size != 0
++                        || extra != 0 || !steps.is_empty() || tr.flags & !(TF_ACCEPT_FDS | TF_CLEAR_BUF) != 0
++                        || !data.as_ref().is_ok_and(|d| source.opener.display_brightness_reply(d))))
++                {
++                    if mode_reply { source.opener.display_diagnostic(D::Stale); }
++                    return Err(failed(EPERM));
++                }
++            }
++        }
++        let expected = in_reply_to.map_or(Kind::Other, |id| self.txns[&id].expected_kind);
++        let grants = in_reply_to.is_some_and(|id| self.txns[&id].allows_reply_object);
++        let one = grants && tr.offsets_size == 8 && extra == 0 && tr.flags & TF_STATUS_CODE == 0
++            && data.as_ref().is_ok_and(|buf| buf.starts_with(&[0; 4]));
++        let object = match steps.as_slice() {
++            // Recheck the transaction identity after dropping the lock for
++            // the two callbacks. Never redirect a grant to a nested reply.
++            [Step::Fd { .. }, Step::Fd { .. }] if accepts_fds => match file_reply {
++                Some((id, FilePair::Allocation(_))) if Some(id) == in_reply_to => Object::Allocation,
++                Some((id, FilePair::DisplayChannel)) if Some(id) == in_reply_to => Object::DisplayChannel,
++                _ => Object::Other,
++            },
++            [] if tr.offsets_size == 0 && extra == 0 => Object::None,
++            [Step::Binder { at, strong: true, ptr, .. }] if !reply && *ptr != 0
++                && tr.offsets_size == 8 && extra == 0 && tr.flags & TF_STATUS_CODE == 0 => {
++                Object::LocalRequest { at: *at }
++            }
++            [Step::Binder { at, strong: true, ptr, .. }] if one && *at >= 4 && *ptr != 0
++                && match expected {
++                    Kind::ComposerClient | Kind::DisplayEventConnection | Kind::DisplayToken => *at == 4 && data.as_ref().is_ok_and(|buf|
++                        buf.len() == 4 + SIZE_FLAT + 4 && u32_at(buf, 4 + SIZE_FLAT)
++                            == if expected == Kind::ComposerClient { 0x3f } else { 0x0c }),
++                    _ => true,
++                } => {
++                Object::Local { fresh: !source.nodes.contains_key(ptr) }
++            }
++            // DisplayModeSpecs starts with the original display token.
++            // AppOS may translate the existing strong reference only, never
++            // mint or reintroduce a binder that the receiver already dropped.
++            [Step::Binder { at: 12, strong: true, ptr, cookie, flags }] if mode_reply
++                && tr.offsets_size == 8 && extra == 0 && tr.code == 0
++                && tr.flags & !(TF_ACCEPT_FDS | TF_CLEAR_BUF) == 0 => {
++                let id = mode_token.ok_or(failed(EPERM))?;
++                let peer = &self.procs[&target];
++                let denied = if source.nodes.get(ptr) != Some(&id) {
++                    Some(D::WrongNode)
++                } else if self.nodes.get(&id).is_none_or(|n| n.kind != Kind::DisplayToken
++                    || n.owner != Some(p) || n.ptr != *ptr || n.cookie != *cookie || n.flags != *flags)
++                {
++                    Some(D::WrongOwner)
++                } else if peer.by_node.get(&id).and_then(|h| peer.refs.get(h))
++                    .is_none_or(|r| r.node != id || r.strong == 0)
++                {
++                    Some(D::Weak)
++                } else if !data.as_ref().is_ok_and(|d| source.opener.display_mode_reply(d, true)) {
++                    Some(D::Denied)
++                } else {
++                    None
++                };
++                if let Some(reason) = denied {
++                    source.opener.display_diagnostic(reason);
++                    return Err(failed(EPERM));
++                }
++                Object::DisplayTokenReply
++            }
++            // Return exactly one live display token to the AIDL node
++            // that issued it. No new remote reference can be created.
++            [Step::Handle { at: 76, strong: true, handle }] if !reply && *handle != 0
++                && kind == Kind::FlingerAidl && matches!(tr.code, 50 | 54) && display_query.is_some()
++                && physical_id.is_some() && tr.offsets_size == 8 && extra == 0
++                && tr.flags & !(TF_ACCEPT_FDS | TF_CLEAR_BUF) == 0 => {
++                let issued = match (tr.code, node.and_then(|id| self.nodes[&id].token)) {
++                    (50, Some(DisplayToken::Issued(id))) => Some(id),
++                    (54, Some(DisplayToken::Brightness(id, client))) if client == p => Some(id),
++                    _ => None,
++                };
++                let denied = match (issued, source.refs.get(handle)) {
++                    (Some(_), None) => Some(D::UnknownHandle),
++                    (Some(id), Some(r)) if id != r.node => Some(D::WrongNode),
++                    (Some(_), Some(r)) if r.strong == 0 => Some(D::Weak),
++                    (Some(id), Some(_)) => {
++                        self.nodes.get(&id).is_none_or(|n| n.owner != Some(target)
++                            || n.kind != Kind::DisplayToken).then_some(D::WrongOwner)
++                    }
++                    _ => Some(D::MissingGrant),
++                };
++                if let Some(reason) = denied {
++                    if mode_request { source.opener.display_diagnostic(reason); }
++                    return Err(failed(EPERM));
++                }
++                Object::DisplayTokenRequest
++            }
++            [Step::Handle { at, strong: true, handle }] if one && *at >= 4 && *handle != 0 => {
++                source.refs.get(handle)
++                    .filter(|r| r.strong != 0)
++                    .and_then(|r| self.nodes.get(&r.node))
++                    .and_then(|n| self.procs.get(&n.owner?).map(|owner| (owner, n.kind)))
++                    .map_or(Object::Other, |(owner, actual)| {
++                        if expected != Kind::Other {
++                            return if actual == expected && !matches!(expected, Kind::WakeLock | Kind::DisplayEventConnection | Kind::DisplayToken) {
++                                Object::RegisteredService
++                            } else {
++                                Object::Other
++                            };
++                        }
++                        // The snapshot helper has the same SID as apexd.
++                        if owner.opener.is_apex_daemon() {
++                            Object::ApexService
++                        } else {
++                            Object::Relayed(&owner.secctx)
++                        }
++                    })
++            }
++            _ => Object::Other,
++        };
++        if mode_reply && object == Object::None
++            && !data.as_ref().is_ok_and(|d| source.opener.display_mode_reply(d, false))
++        {
++            source.opener.display_diagnostic(D::ReplyDenied);
++            return Err(failed(EPERM));
++        }
++        // A plain exception may report failure, but a successful reply
++        // needs the exact pair authorized by the original request.
++        if in_reply_to.is_some_and(|id| self.txns[&id].file_grant.is_some())
++            && !matches!(object, Object::Allocation | Object::DisplayChannel)
++            && !(object == Object::None
++                && data.as_ref().is_ok_and(|buf| buf.len() >= 4 && (u32_at(buf, 0) as i32) < 0))
++        {
++            return Err(failed(EPERM));
++        }
++        let request = data.as_deref().ok().filter(|_| tr.flags & TF_STATUS_CODE == 0);
++        if !source.opener.permits_transaction(receiver, reply, object, oneway)
++            || (!reply && !source.opener.permits_request(tr.target as u32, tr.code, request, object, (kind, physical_id), oneway))
++            || !self.procs[&target].opener.accepts_transaction(reply, object)
++        {
++            if mode_request {
++                source.opener.display_diagnostic(if object == Object::DisplayTokenRequest {
++                    D::Denied
++                } else {
++                    D::Envelope
++                });
++            } else if mode_reply {
++                source.opener.display_diagnostic(D::ReplyDenied);
++            }
++            return Err(failed(EPERM));
++        }
++        if mode_request { source.opener.display_diagnostic(D::Sending); }
++        if mode_reply { source.opener.display_diagnostic(D::Replying); }
++        let brightness_grant = if object == Object::DisplayTokenReply {
++            mode_token.map(|token| DisplayToken::Brightness(token, target))
++        } else {
++            None
++        };
++        let can_receive = !reply && !oneway && object == Object::None
++            && tr.flags & TF_ACCEPT_FDS != 0 && tr.flags & !(TF_ACCEPT_FDS | TF_CLEAR_BUF) == 0;
++        let file_grant = match (kind, tr.code) {
++            (Kind::Allocator, 2) if can_receive => request
++                .and_then(|buf| source.opener.allocation_request(tr.code, buf, kind))
++                .map(FileGrant::Allocation),
++            (Kind::DisplayEventConnection, 1) if can_receive => Some(FileGrant::DisplayChannel),
++            (Kind::DisplayEventConnection, 1) => return Err(failed(EPERM)),
++            _ => None,
++        };
++        let expected_kind = if !reply && !oneway {
++            request.map_or(Kind::Other, |buf| {
++                source.opener.expected_kind(tr.target as u32, tr.code, buf, kind)
++            })
++        } else {
++            Kind::Other
++        };
++        // A service registration must introduce its own node. A second
++        // attempt cannot rebrand it while the manager is processing a call.
++        if let [Step::Binder { ptr, .. }] = steps.as_slice() {
++            if expected_kind != Kind::Other && source.nodes.contains_key(ptr) {
++                return Err(failed(EPERM));
++            }
++        }
++        let allows_reply_object = !reply && !oneway && object == Object::None
++            && tr.flags & TF_STATUS_CODE == 0
++            && data.as_ref().is_ok_and(|buf| {
++                source.opener.allows_reply_object(receiver, tr.code, buf)
++            });
++
++        if !reply && self.proc(target).frozen {
+@@ -1627,1 +1937,88 @@
++        // Tag only successfully translated strong objects, never pointers
++        // supplied by a client. The manager commits the name on EX_NONE.
++        let mut publication = None;
++        if let [Step::Binder { ptr, .. }] = steps.as_slice() {
++            if expected_kind != Kind::Other {
++                publication = self.procs[&p].nodes.get(ptr).copied();
++                // registerCallback can synchronously deliver onHotplug before
++                // returning. Only the newly translated local callback is callable.
++                if expected_kind == Kind::ComposerCallback {
++                    if let Some(n) = publication.and_then(|id| self.nodes.get_mut(&id)) {
++                        n.kind = Kind::ComposerCallback;
++                    }
++                }
++            } else if matches!(expected, Kind::WakeLock | Kind::ComposerClient | Kind::DisplayEventConnection | Kind::DisplayToken) {
++                if let Some(&id) = self.procs[&p].nodes.get(ptr) {
++                    if let Some(n) = self.nodes.get_mut(&id) {
++                        n.kind = expected;
++                    }
++                    if expected == Kind::DisplayToken {
++                        let issuer = in_reply_to.and_then(|call| self.txns[&call].node);
++                        if let Some(n) = issuer.and_then(|issuer| self.nodes.get_mut(&issuer)) {
++                            n.token = Some(DisplayToken::Issued(id));
++                            self.procs[&p].opener.display_diagnostic(D::Issued);
++                        }
++                    }
++                }
++            }
++        }
++        if let Some(t) = in_reply_to.map(|id| &self.txns[&id]) {
++            if let Some(id) = t.publication {
++                if let Some(n) = self.nodes.get_mut(&id) {
++                    if tr.flags & TF_STATUS_CODE == 0 && data == [0; 4] {
++                        n.kind = t.expected_kind;
++                    } else if t.expected_kind == Kind::ComposerCallback {
++                        n.kind = Kind::Released;
++                    }
++                }
++            }
++        }
++        if mode_request { self.procs[&p].opener.display_diagnostic(D::Sent); }
++        if mode_reply { self.procs[&p].opener.display_diagnostic(D::Replied); }
++        // Only the real published AIDL service can establish a physical ID.
++        // Keep the response intact, including empty lists and errors.
++        if let Some(id) = in_reply_to {
++            let t = &self.txns[&id];
++            if let Some(n) = t.node.and_then(|node| self.nodes.get_mut(&node)) {
++                // Only the successful, translated token reply authorizes
++                // this same client to read brightness support once.
++                if mode_reply {
++                    n.token = brightness_grant;
++                } else if t.code == 54 && t.display_query.is_some() {
++                    n.token = None;
++                }
++                if t.code == 6 && n.kind == Kind::FlingerAidl && n.enumeration == Some(id)
++                    && n.owner == Some(p) && tr.code == 0 && tr.offsets_size == 0 && extra == 0
++                    && tr.flags & !(TF_ACCEPT_FDS | TF_CLEAR_BUF) == 0
++                {
++                    n.physical_id = self.procs[&p].opener.single_physical_id(&data);
++                }
++            }
++        }
++        if let Some(n) = node.and_then(|id| self.nodes.get_mut(&id)) {
++            if n.kind == Kind::FlingerAidl {
++                match tr.code {
++                    6 => {
++                        n.enumeration = Some(self.next_txn);
++                        n.physical_id = None;
++                        n.token = None;
++                    }
++                    7 => n.token = Some(DisplayToken::Pending(self.next_txn)),
++                    50 => {
++                        if let Some(DisplayToken::Issued(token)) = n.token {
++                            n.token = Some(DisplayToken::Query(self.next_txn, token));
++                        }
++                    }
++                    54 => n.token = Some(DisplayToken::BrightnessQuery(self.next_txn)),
++                    _ => {}
++                }
++            }
++            if n.kind == Kind::WakeLock && oneway {
++                n.kind = Kind::Released;
++            } else if matches!(file_grant, Some(FileGrant::DisplayChannel)) {
++                // Reserve this connection's one transfer before a second
++                // calling thread could race the still-pending reply.
++                n.kind = Kind::DisplayChannelTaken;
++            }
++        }
+         // M4-04: a call holds its target strong until the receiver frees the buffer, as
+@@ -1687,2 +2084,7 @@
+                 sm,
++                allows_reply_object,
++                expected_kind,
++                publication,
++                file_grant,
++                display_query,
+             },
+--- a/src/smwatch.rs
++++ b/src/smwatch.rs
+@@ -36,1 +36,2 @@
+-pub(crate) fn parse_request(data: &[u8]) -> Option<String> {
++/// OpenAVM: borrow the String16 name bytes and remaining arguments for policy checks.
++pub fn manager_request_fields(data: &[u8]) -> Option<(&[u8], &[u8])> {
+@@ -44,2 +45,7 @@
+     let name = string16(&mut rest)?;
++    Some((name, rest))
++}
++
++pub(crate) fn parse_request(data: &[u8]) -> Option<String> {
++    let (name, _) = manager_request_fields(data)?;
+     let mut out = String::new();

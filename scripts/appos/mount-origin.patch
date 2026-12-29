@@ -1,0 +1,124 @@
+--- a/ukernel/service/src/mntns.rs
++++ b/ukernel/service/src/mntns.rs
+@@ -58,1 +58,4 @@
+-    pub id: MountId,
++    pub id: MountId,
++    /// File descriptors retain the open mount through namespace copies.
++    /// A bind or propagation, even of the same tree, gets a new origin.
++    pub origin: MountId,
+@@ -136,1 +139,2 @@
+-            id: 1,
++            id: 1,
++            origin: 1,
+@@ -178,1 +182,6 @@
+-    fn insert(&mut self, mut row: Mount) -> MountId {
++    fn insert(&mut self, mut row: Mount) -> MountId {
++        row.origin = self.next_mount;
++        self.insert_copy(row)
++    }
++
++    fn insert_copy(&mut self, mut row: Mount) -> MountId {
+@@ -247,1 +256,1 @@
+-            ids.insert(old, self.insert(row));
++            ids.insert(old, self.insert_copy(row));
+@@ -472,1 +481,2 @@
+-            id: 0,
++            id: 0,
++            origin: 0,
+@@ -1008,1 +1018,23 @@
+-    fn unshare_slave_direction() {
++    fn fd_origin_survives_namespace_clones_but_not_bind_or_remount_after_detach() {
++        let (mut t, parent) = MountTable::new(spec());
++        t.mount(parent, "/apex", spec()).unwrap();
++        t.bind(parent, "/apex", "/bootstrap-apex", true).unwrap();
++        let open = t.at(parent, "/apex").unwrap().origin;
++        let alias = t.at(parent, "/bootstrap-apex").unwrap().origin;
++        assert_ne!(open, alias);
++        let (child, _) = t.clone_ns(parent).unwrap();
++        let (grandchild, _) = t.clone_ns(child).unwrap();
++        for ns in [child, grandchild] {
++            let row = t.at(ns, "/apex").unwrap();
++            assert_ne!(row.id, open);
++            assert_eq!(row.origin, open);
++            assert_eq!(t.at(ns, "/bootstrap-apex").unwrap().origin, alias);
++        }
++        t.umount(grandchild, "/apex", false).unwrap();
++        t.mount(grandchild, "/apex", spec()).unwrap();
++        assert_ne!(t.at(grandchild, "/apex").unwrap().origin, open);
++        assert_eq!(t.at(parent, "/apex").unwrap().origin, open);
++    }
++
++    #[test]
++    fn unshare_slave_direction() {
+--- a/ukernel/service/src/storage.rs
++++ b/ukernel/service/src/storage.rs
+@@ -1511,1 +1511,2 @@
+-            id: m.id,
++            id: m.id,
++            origin: m.origin,
+@@ -1532,1 +1533,2 @@
+-                    id: 0,
++                    id: 0,
++                    origin: 0,
+--- a/ukernel/service/src/shm.rs
++++ b/ukernel/service/src/shm.rs
+@@ -63,1 +63,2 @@
+-    pub id: u32,
++    pub id: u32,
++    pub origin: u32,
+@@ -122,1 +123,1 @@
+-            packed.extend_from_slice(&0u32.to_le_bytes());
++            packed.extend_from_slice(&row.origin.to_le_bytes());
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -481,2 +481,2 @@
+-    uint32_t dev;                          /* new_encode_dev of st_dev */
+-    uint32_t pad;
++    uint32_t dev;                          /* new_encode_dev of st_dev */
++    uint32_t origin;                       /* stable across namespace clones */
+--- a/loader/shim/internal.h
++++ b/loader/shim/internal.h
+@@ -151,1 +151,1 @@
+-    uint32_t id, kind, flags, dev, target_len, back_len;
++    uint32_t id, origin, kind, flags, dev, target_len, back_len;
+--- a/loader/shim/view.c
++++ b/loader/shim/view.c
+@@ -264,1 +264,2 @@
+-    out->id=r->id;
++    out->id=r->id;
++    out->origin=r->origin;
+@@ -314,1 +315,2 @@
+-static int row_by_id(unsigned slot, uint32_t id, struct view_row *out, char *target) {
++/* Each fd note names the original mount, not the clone's local mount ID. */
++static int row_by_origin(unsigned slot, uint32_t id, struct view_row *out, char *target) {
+@@ -322,1 +324,1 @@
+-            if(r->id!=id) continue;
++            if(r->origin!=id) continue;
+@@ -763,1 +765,1 @@
+-        if(row_by_id(slot,row,&r,target) && r.kind==APPOS_ROW_TREE && under(key,r.back,r.back_len))
++        if(row_by_origin(slot,row,&r,target) && r.kind==APPOS_ROW_TREE && under(key,r.back,r.back_len))
+@@ -823,1 +825,1 @@
+-    if(row && row_by_id(p->ns,row,&r,target)) return r.dev;
++    if(row && row_by_origin(p->ns,row,&r,target)) return r.dev;
+@@ -834,1 +836,1 @@
+-        if(row_by_id(p->ns,notes[fd].row,&r,target) && r.kind==APPOS_ROW_HOST && under(host,r.back,r.back_len))
++        if(row_by_origin(p->ns,notes[fd].row,&r,target) && r.kind==APPOS_ROW_HOST && under(host,r.back,r.back_len))
+@@ -1067,1 +1069,1 @@
+-    if(!row_by_id(p->ns,notes[fd].row,&r,target) || !fuse_row(&r)) return;
++    if(!row_by_origin(p->ns,notes[fd].row,&r,target) || !fuse_row(&r)) return;
+--- a/loader/shim/exec.c
++++ b/loader/shim/exec.c
+@@ -220,1 +220,1 @@
+-        f->image_row=v.row.id;
++        f->image_row=v.row.origin;
+--- a/loader/shim/vfd.c
++++ b/loader/shim/vfd.c
+@@ -468,1 +468,1 @@
+-    if(!s2(fstat,fd,&st)) shim_fd_note(fd,e,v->row.id,st.st_ino);
++    if(!s2(fstat,fd,&st)) shim_fd_note(fd,e,v->row.origin,st.st_ino);
+@@ -586,1 +586,1 @@
+-    if(fd>=0 && !s2(fstat,fd,&st)) shim_fd_note(fd,0,v->row.id,st.st_ino);
++    if(fd>=0 && !s2(fstat,fd,&st)) shim_fd_note(fd,0,v->row.origin,st.st_ino);
+@@ -636,1 +636,1 @@
+-            v->entry=e; v->row.dev=dev; v->row.id=row;
++            v->entry=e; v->row.dev=dev; v->row.origin=row;

@@ -1,0 +1,11 @@
+cecf1213fe4f0c95a9c4899a4a14bbcc0b50b77cdff88e3f855eae3dde608316  408632  health/payload/bin/hw/android.hardware.health-service.cuttlefish
+421d911c7e8bd305c30eee276385a5b160d8228152d6b62393d5955a727b6c42  255  health/payload/etc/android.hardware.health-service.cuttlefish.rc
+e5db8d0436eb2b953b435068a4ab2aeb21f107d4a4e9d57d9b63e626831309ef  319  health/payload/etc/vintf/android.hardware.health-service.cuttlefish.xml
+8b4c93dda7f3d89cbe9e9e5fc63b5e5a35ddba7965743a5c359b87ca37f72df0  70144  health/NOTICE.html.gz
+a2088236c1177791392f9ce479d8682a1848e20b4515166777e27b09ffabfe5d  69632  power/payload/bin/hw/android.hardware.power-service.example
+84480919ee664756b8263763604b78ccf98761ee8fb5ce5cb1fada61cd58590a  322  power/payload/etc/com.android.hardware.power.rc
+af8af7ad00da7803f1db496e0c217b6d4b6da49dbdbe636773a52f4535fb42ec  378  power/payload/etc/vintf/android.hardware.power.xml
+1d45ae1fe96316705317329f57db814f54c6d5a17382a7e3b230b318edfe8717  51312  power/payload/lib64/android.hardware.common.fmq-V1-ndk.so
+5cad27084272ab65eb4e418c1075b0e4c957333b222bc82f97f838ecd8323b95  119024  power/payload/lib64/android.hardware.power-V7-ndk.so
+7e8b406ed651108e586cf4c4ad72712310cbad5ca66ba5082a5d8f993b3ac1d3  51752  power/payload/lib64/libfmq.so
+d3da80daa983b2a4991af1efe31ad106b8d7e9a72b7c26eea0ffb397455e588e  68814  power/NOTICE.html.gz

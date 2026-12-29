@@ -1,0 +1,36 @@
+; SPDX-License-Identifier: Apache-2.0
+; Android 17 Guest only. Compile with the platform and allocator CIL,
+; retaining all neverallows. AOSP system/sepolicy/vendor/hal_graphics_composer_default.te
+; (blob 7dcd2b2e059983dc51fb53d01633d10b3fe2aa4d).
+;
+; The platform's composer attributes supply IComposer registration, Binder
+; calls and callbacks, SYS_NICE and Guest gpu_device access. No coredomain,
+; blanket service grants, host device access or permissive mode.
+(type hal_graphics_composer_default)
+(roletype object_r hal_graphics_composer_default)
+(typeattributeset domain (hal_graphics_composer_default))
+(typeattributeset halserverdomain (hal_graphics_composer_default))
+(typeattributeset hal_graphics_composer (hal_graphics_composer_default))
+(typeattributeset hal_graphics_composer_server (hal_graphics_composer_default))
+; The pinned vendor libui opens the native Mapper before publishing IComposer.
+; Inherit the platform's allocator client rules, never the allocator server role.
+(typeattributeset halclientdomain (hal_graphics_composer_default))
+(typeattributeset hal_graphics_allocator_client (hal_graphics_composer_default))
+; Receive-only discovery in the Guest. The adapter never opens host netlink.
+(allow hal_graphics_composer_default self (netlink_kobject_uevent_socket (create bind read)))
+
+(type hal_graphics_composer_default_exec)
+(roletype object_r hal_graphics_composer_default_exec)
+(typeattributeset exec_type (hal_graphics_composer_default_exec))
+(typeattributeset vendor_file_type (hal_graphics_composer_default_exec))
+(typeattributeset file_type (hal_graphics_composer_default_exec))
+
+; Only init launches the checked executable, preserving secure exec.
+(allow init hal_graphics_composer_default_exec (file (read getattr map execute open)))
+(allow init hal_graphics_composer_default (process (transition siginh rlimitinh)))
+(allow hal_graphics_composer_default hal_graphics_composer_default_exec (file (read getattr map execute open entrypoint)))
+(typetransition init hal_graphics_composer_default_exec process hal_graphics_composer_default)
+
+; Use the existing shared graphics type defined by the pinned platform.
+(typetransition hal_graphics_composer_default tmpfs file hal_graphics_composer_server_tmpfs)
+(allow hal_graphics_composer_default hal_graphics_composer_server_tmpfs (file (read write getattr map)))

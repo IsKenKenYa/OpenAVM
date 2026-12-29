@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Materialize separate Android logical partitions with AppOS's actual VFS
+//! store and APEX decoder. Never publish a boot pointer or follow a guest link.
+#[path = "apex_fstype.rs"]
+mod apex_fstype;
+
+use appos_unpack::{
+    apex, bad,
+    erofs::Erofs,
+    ext4::Ext4,
+    facts, read_at,
+    store::{Header, Store},
+    unsupported, Result, STORE_FORMAT,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    path::Path,
+};
+
+pub const NAMES: [&str; 6] = ["system", "system_ext", "product", "vendor", "odm", "mi_ext"];
+pub const MAX_OUTPUT: u64 = 16 << 30;
+pub const MAX_INPUT: u64 = 32 << 30;
+
+#[cfg(any(test, target_os = "android"))]
+pub fn receipt<'a>(text: &'a str, id: &str) -> Result<Vec<(&'static str, u64, &'a str)>> {
+    let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut lines = text.lines();
+    if text.len() > 2048 || lines.next() != Some(id) || !lines.next().is_some_and(digest) {
+        return Err(bad("unexpected extraction identity"));
+    }
+    let mut remaining = MAX_INPUT;
+    let mut parts = Vec::new();
+    for row in lines {
+        let mut fields = row.split(' ');
+        let first = fields.next().ok_or_else(|| bad("missing partition"))?;
+        let name = NAMES
+            .iter()
+            .copied()
+            .find(|n| *n == first)
+            .ok_or_else(|| bad("unknown partition"))?;
+        let size = fields
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (4096..=remaining).contains(n))
+            .ok_or_else(|| bad("invalid size"))?;
+        let hash = fields
+            .next()
+            .filter(|s| digest(s))
+            .ok_or_else(|| bad("invalid digest"))?;
+        if fields.next().is_some() || parts.iter().any(|(n, _, _)| *n == name) {
+            return Err(bad("duplicate or malformed partition"));
+        }
+        remaining -= size;
+        parts.push((name, size, hash));
+    }
+    if !parts.iter().any(|(n, _, _)| *n == "system") {
+        return Err(bad("no system partition"));
+    }
+    Ok(parts)
+}
+
+pub struct Summary {
+    pub partitions: usize,
+    pub erofs: usize,
+    pub entries: usize,
+    pub apex: usize,
+    pub pending: usize,
+    pub api: u32,
+    pub policy: bool,
+    pub vintf: bool,
+}
+
+impl Summary {
+    pub fn report(&self) -> String {
+        format!(
+            "OPENAVM_PARTITIONS_V1 partitions={} erofs={} entries={} apex={} pending={} api={} policy={} vintf={}",
+            self.partitions, self.erofs, self.entries, self.apex, self.pending, self.api,
+            u8::from(self.policy), u8::from(self.vintf),
+        )
+    }
+}
+
+fn mountpoint(store: &mut Store, name: &str) -> Result<String> {
+    if name == "system" {
+        return Ok("/".into());
+    }
+    let root = format!("/{name}");
+    // An actual mount hides the fallback tree under an existing directory
+    // (e.g. Android's /odm). Do not follow a mountpoint symlink or merge
+    // stale children. Only discard entries in this unpublished guest index.
+    if let Some(entry) = store.entries.get(&root) {
+        let prefix = format!("{root}/");
+        if entry.t != 'd' || entry.o != "system" {
+            return Err(bad(format!("conflicting mount point {root}")));
+        }
+        let old = store.entries.len();
+        store.entries.retain(|path, _| !path.starts_with(&prefix));
+        eprintln!(
+            "openavm: {root} hides {} fallback entries",
+            old - store.entries.len()
+        );
+    }
+    Ok(root)
+}
+
+fn factory_apex(path: &str) -> bool {
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return false;
+    };
+    matches!(
+        parent,
+        "/system/apex"
+            | "/system_ext/apex"
+            | "/system/system_ext/apex"
+            | "/product/apex"
+            | "/system/product/apex"
+            | "/vendor/apex"
+            | "/odm/apex"
+            | "/mi_ext/apex"
+    )
+}
+
+// Device-specific HAL implementations may have the same manifest name. Without
+// a device selection, keep all their containers but expand none of the group.
+fn pending_hal(facts: &[facts::ExtraApexFact]) -> Result<BTreeSet<&str>> {
+    let mut groups = BTreeMap::new();
+    for fact in facts {
+        if matches!(fact.partition.as_str(), "vendor" | "odm") {
+            let (partition, files) = groups
+                .entry(fact.name.as_str())
+                .or_insert_with(|| (fact.partition.as_str(), Vec::new()));
+            if *partition != fact.partition {
+                return Err(bad("duplicate APEX name across partitions"));
+            }
+            files.push(fact.file.as_str());
+        }
+    }
+    Ok(groups
+        .into_values()
+        .filter(|(_, files)| files.len() > 1)
+        .flat_map(|(_, files)| files)
+        .collect())
+}
+
+fn system_version(store: &Store) -> Result<(String, u32)> {
+    let entry = store
+        .entries
+        .get("/system/build.prop")
+        .filter(|e| e.t == 'f' && e.o == "system" && e.s <= 1024 * 1024)
+        .ok_or_else(|| bad("missing regular /system/build.prop"))?;
+    let path = store.blob_path(
+        entry
+            .h
+            .as_ref()
+            .ok_or_else(|| bad("missing system properties"))?,
+    );
+    if fs::metadata(&path)?.len() != entry.s {
+        return Err(bad("system property file size"));
+    }
+    let props = fs::read_to_string(path)?;
+    let build = facts::parse_build_prop_single(&props, "ro.build.id")?;
+    let api = facts::parse_build_prop_single(&props, "ro.build.version.sdk")?
+        .parse::<u32>()
+        .map_err(|_| bad("system SDK"))?;
+    if !facts::valid_build_id(&build) || !(1..=999).contains(&api) {
+        return Err(bad("invalid system build"));
+    }
+    Ok((build, api))
+}
+
+/// Caller exclusively owns the empty working directory. The store is useful
+/// for offline inspection but is not a verified boot layout.
+pub fn assemble(mut images: Vec<(&str, File)>, dir: &Path, budget: u64) -> Result<Summary> {
+    if images.is_empty()
+        || images.len() > NAMES.len()
+        || !dir.is_dir()
+        || fs::read_dir(dir)?.next().is_some()
+        || !(1..=MAX_OUTPUT).contains(&budget)
+    {
+        return Err(bad("invalid partition set, output or limit"));
+    }
+    images.sort_by_key(|(name, _)| NAMES.iter().position(|n| n == name));
+    if images[0].0 != "system" || images.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(bad("unknown, missing or duplicate partition"));
+    }
+    let mut total = 0u64;
+    for (name, file) in &images {
+        let meta = file.metadata()?;
+        if !NAMES.contains(name)
+            || !meta.is_file()
+            || meta.len() < 4096
+            || meta.len() > MAX_INPUT - total
+        {
+            return Err(bad("unexpected partition type or size"));
+        }
+        total += meta.len();
+    }
+    let partitions = images.len();
+    let mut store = Store::new(
+        dir,
+        Header {
+            format: STORE_FORMAT,
+            build: String::new(),
+        },
+    )?;
+    store.limit_output(budget);
+    let mut erofs = 0;
+    for (name, mut input) in images {
+        let mount = mountpoint(&mut store, name)?;
+        let page = read_at(&mut input, 0, 4096)?;
+        if apex_fstype::matches(&page, "erofs") {
+            Erofs::open(&mut input)?.extract(&mut store, &mount, name)?;
+            erofs += 1;
+        } else if apex_fstype::matches(&page, "ext4") {
+            Ext4::open(&mut input)?.extract(&mut store, &mount, name)?;
+        } else {
+            return Err(unsupported(format!("unknown filesystem for {name}")));
+        }
+        if !store
+            .entries
+            .get(&mount)
+            .is_some_and(|e| e.t == 'd' && e.o == name)
+        {
+            return Err(bad("missing partition root directory"));
+        }
+        eprintln!(
+            "openavm: read {name} at {mount}, {} total entries",
+            store.entries.len()
+        );
+    }
+    let (build, api) = system_version(&store)?;
+    store.header.build = build;
+    let extra = apex::scan_extra(&store)?;
+    let pending = pending_hal(&extra)?;
+    let expanded = apex::extract_selected(&mut store, |path| {
+        factory_apex(path) && !pending.contains(path)
+    })?;
+    let names: BTreeSet<_> = expanded.iter().map(|item| item.name.as_str()).collect();
+    if extra.iter().any(|item| {
+        pending.contains(item.file.as_str()) && names.contains(item.name.as_str())
+    }) {
+        return Err(bad("duplicate APEX name across partitions"));
+    }
+    store.finish()?;
+    let has_file = |path: &str| {
+        store
+            .entries
+            .get(path)
+            .is_some_and(|e| e.o == "system" && e.t == 'f' && e.s > 0)
+    };
+    Ok(Summary {
+        partitions,
+        erofs,
+        entries: store.entries.len(),
+        apex: expanded.len(),
+        pending: pending.len(),
+        api,
+        policy: has_file("/system/etc/selinux/plat_sepolicy.cil"),
+        vintf: has_file("/system/etc/vintf/manifest.xml"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use appos_unpack::store::Entry;
+
+    #[test]
+    fn bind_all_inputs_before_opening_files() -> Result<()> {
+        let hash = "f".repeat(64);
+        let text = format!("id\n{hash}\nproduct 8192 {hash}\nsystem 4096 {hash}\n");
+        assert_eq!(receipt(&text, "id")?.len(), 2);
+        assert!(receipt(&text, "stale").is_err());
+        for extra in ["../system", "boot", "product", "vendor/other"] {
+            assert!(receipt(&format!("{text}{extra} 4096 {hash}\n"), "id").is_err());
+        }
+        assert!(receipt(&text.replace("system", "system_ext"), "id").is_err());
+        assert!(receipt(&text.replace("8192", &MAX_INPUT.to_string()), "id").is_err());
+        assert!(receipt(&text.replace("4096", "0"), "id").is_err());
+        assert!(receipt(&text.replace(&hash, "not-a-digest"), "id").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_aliases_and_hide_only_mounted_children() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openavm-mount-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut store = Store::new(
+            &dir,
+            Header {
+                format: STORE_FORMAT,
+                build: "TEST".into(),
+            },
+        )?;
+        assert_eq!(mountpoint(&mut store, "system")?, "/");
+        store.insert(Entry::new("/product".into(), 0o120777, 0, 0, 0, "system")?)?;
+        assert!(mountpoint(&mut store, "product").is_err());
+        store.insert(Entry::new("/vendor".into(), 0o40755, 0, 0, 0, "system")?)?;
+        store.insert(Entry::new(
+            "/vendor_dlkm".into(),
+            0o40755,
+            0,
+            0,
+            0,
+            "system",
+        )?)?;
+        assert_eq!(mountpoint(&mut store, "vendor")?, "/vendor");
+        store.insert(Entry::new(
+            "/vendor/bin".into(),
+            0o40755,
+            0,
+            0,
+            0,
+            "system",
+        )?)?;
+        assert_eq!(mountpoint(&mut store, "vendor")?, "/vendor");
+        assert!(!store.entries.contains_key("/vendor/bin"));
+        assert!(store.entries.contains_key("/vendor_dlkm"));
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn defer_all_hal_alternatives_by_manifest_but_no_other_duplicates() -> Result<()> {
+        let item = |partition: &str, name: &str, file: &str| facts::ExtraApexFact {
+            partition: partition.into(),
+            file: format!("/{partition}/apex/{file}.apex"),
+            name: name.into(),
+            version: 1,
+        };
+        let mut facts = vec![
+            item("vendor", "gatekeeper", "hw"),
+            item("vendor", "gatekeeper", "sw"),
+            item("vendor", "audio", "audio"),
+            item("odm", "camera", "one"),
+            item("odm", "camera", "two"),
+            item("product", "app", "one"),
+            item("product", "app", "two"),
+        ];
+        let pending = pending_hal(&facts)?;
+        assert_eq!(pending.len(), 4);
+        for i in [0, 1, 3, 4] {
+            assert!(pending.contains(facts[i].file.as_str()));
+        }
+        facts.push(item("odm", "gatekeeper", "other"));
+        assert!(pending_hal(&facts).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn include_only_factory_locations() {
+        for name in NAMES {
+            assert!(factory_apex(&format!("/{name}/apex/module.apex")));
+        }
+        assert!(factory_apex("/system/system_ext/apex/module.apex"));
+        assert!(!factory_apex("/data/apex/module.apex"));
+        assert!(!factory_apex("/system/apex/backup/module.apex"));
+    }
+}

@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<overlay>
+    <item target="string/config_captive_portal_http_url" value="@string/probe_http" />
+    <item target="string/config_captive_portal_https_url" value="@string/probe_https" />
+</overlay>

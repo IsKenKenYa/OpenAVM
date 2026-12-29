@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppOsDisplayTest {
+    @Test fun blackFrameIgnoresPaddingButChecksEveryColorByteWithoutConsumingPixels() {
+        for (order in listOf(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN)) {
+            val pixels = ByteBuffer.allocateDirect(20).order(order)
+            pixels.putInt(-1).putInt(0).putInt(0).putInt(0).putInt(-1)
+            pixels.position(4).limit(16)
+            pixels.put(7, 0xff.toByte()).put(11, 0x78)
+            assertTrue(isBlackAppOsFrame(pixels))
+            for (index in 4 until 16) {
+                if (index % 4 == 3) continue
+                pixels.put(index, 1)
+                assertFalse(isBlackAppOsFrame(pixels))
+                pixels.put(index, 0)
+            }
+            assertEquals(4, pixels.position())
+            assertEquals(16, pixels.limit())
+            assertEquals(order, pixels.order())
+        }
+    }
+
+    @Test fun emptyAndTruncatedFramesCannotTriggerWake() {
+        for (length in listOf(0, 1, 2, 3, 7)) {
+            assertFalse(isBlackAppOsFrame(ByteBuffer.allocate(length)))
+        }
+    }
+
+    @Test fun countsCompleteSecondsIncludingIdleGapsWithoutExtrapolatingPartialFrames() {
+        val peak = AppOsDeliveryPeak()
+        assertEquals(0, peak.completedPeak(5000))
+        for (t in listOf(5000L, 5050L, 5999L)) peak.delivered(t)
+        assertEquals(0, peak.completedPeak(5999))
+        assertEquals(3, peak.completedPeak(6000))
+        peak.delivered(6000)
+        for (t in 10950L..10999L step 10L) peak.delivered(t)
+        assertEquals(3, peak.completedPeak(10999))
+        peak.delivered(11000)
+        assertEquals(5, peak.completedPeak(11001))
+    }
+
+    private val header = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(1024).putInt(768).putInt(2).putInt(1).array()
+    private val frameBytes = 1024 * 768 * 4
+
+    private fun encoded(screen: AppOsScreen, format: Int = 2, color: Int = 1): ByteArray =
+        ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(screen.width).putInt(screen.height).putInt(format).putInt(color).array()
+
+    @Test fun everyRequestedLayoutReadsExactlyOnePackedFrame() = runBlocking {
+        for (screen in AppOsScreen.entries) {
+            val expected = screen.width * screen.height * 4
+            val reader = AppOsDisplayReader({ 0L }, screen) { target, _ ->
+                if (target.isDirect) {
+                    assertEquals(expected, target.remaining())
+                    target.position(target.limit())
+                } else {
+                    target.put(encoded(screen))
+                }
+            }
+            assertEquals(expected, reader.next().remaining())
+        }
+    }
+
+    @Test fun rejectsUnrequestedLayoutsAndColorChangesBeforeReadingPixels() {
+        val screen = AppOsScreen.TABLET
+        for (bad in listOf(
+            encoded(AppOsScreen.LEGACY), // Same byte count, different orientation.
+            encoded(AppOsScreen.PHONE),
+            encoded(screen, format = 1),
+            encoded(screen, color = 2),
+        )) {
+            var payloads = 0
+            val reader = AppOsDisplayReader({ 0L }, screen) { target, _ ->
+                if (target.isDirect) {
+                    payloads++
+                    target.position(target.limit())
+                } else {
+                    target.put(if (payloads == 0) encoded(screen) else bad)
+                }
+            }
+            runBlocking { reader.next() }
+            assertThrows(IOException::class.java) { runBlocking { reader.next() } }
+            assertEquals(1, payloads)
+        }
+    }
+
+    @Test fun fragmentedFramesReuseOneDirectBufferAndResetIdleWait() = runBlocking {
+        var clock = 10L
+        var frame = 0
+        val reader = AppOsDisplayReader({ clock }) { target, deadline ->
+            if (!target.isDirect && target.position() == 0) {
+                assertEquals(Long.MAX_VALUE, deadline)
+                clock += 60_000
+                frame++
+            } else {
+                assertTrue(deadline in (clock + 1) until Long.MAX_VALUE)
+            }
+            if (target.isDirect) {
+                val end = target.position() + minOf(target.remaining(), 65535)
+                target.put(frame.toByte())
+                target.position(end - 1)
+                target.put(frame.toByte())
+            } else {
+                target.put(header[target.position()])
+            }
+        }
+        val first = reader.next()
+        assertTrue(first.isDirect)
+        assertEquals(frameBytes, first.remaining())
+        assertEquals(1, first.get().toInt())
+        assertEquals(1, first.get(frameBytes - 1).toInt())
+        first.position(first.limit())
+        val second = reader.next()
+        assertSame(first, second)
+        assertEquals(frameBytes, second.remaining())
+        assertEquals(2, second.get().toInt())
+        assertEquals(2, second.get(frameBytes - 1).toInt())
+    }
+
+    @Test fun invalidHeaderNeverRequestsPixelData() {
+        val rotated = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(768).putInt(1024).putInt(2).putInt(1).array()
+        for (bad in header.indices.map { index ->
+            header.clone().apply { this[index] = (this[index].toInt() xor 1).toByte() }
+        } + listOf(rotated)) {
+            val reader = AppOsDisplayReader({ 0L }) { target, _ ->
+                assertEquals(16, target.capacity())
+                target.put(bad)
+            }
+            assertThrows(IOException::class.java) { runBlocking { reader.next() } }
+        }
+    }
+
+    @Test fun rejectsEofDuringHeaderOrPixels() {
+        for (limit in listOf(0, 1, 15, 16, 17, 16 + frameBytes - 1)) {
+            var remaining = limit
+            val reader = AppOsDisplayReader({ 0L }) { target, _ ->
+                val count = minOf(remaining, target.remaining())
+                if (target.isDirect) target.position(target.position() + count)
+                else target.put(header, 0, count)
+                remaining -= count
+            }
+            assertThrows(IOException::class.java) { runBlocking { reader.next() } }
+            assertEquals(0, remaining)
+        }
+    }
+
+    @Test fun slowChunksDoNotRefreshDeadline() {
+        var clock = 90_000L
+        var bound = 0L
+        val reader = AppOsDisplayReader({ clock }) { target, deadline ->
+            when {
+                deadline == Long.MAX_VALUE -> target.put(header[0])
+                !target.isDirect -> {
+                    bound = deadline
+                    target.put(header, 1, 15)
+                    clock = deadline - 1
+                }
+                else -> {
+                    assertEquals(bound, deadline)
+                    target.position(target.limit())
+                    clock = deadline
+                }
+            }
+        }
+        assertThrows(IOException::class.java) { runBlocking { reader.next() } }
+        assertTrue(bound in 90_001L until Long.MAX_VALUE)
+    }
+
+    @Test fun idleReaderStopsOnCancellation() = runBlocking {
+        val reader = AppOsDisplayReader({ 0L }) { _, deadline ->
+            assertEquals(Long.MAX_VALUE, deadline)
+            awaitCancellation()
+        }
+        val idle = launch(start = CoroutineStart.UNDISPATCHED) { reader.next() }
+        idle.cancelAndJoin()
+        assertTrue(idle.isCancelled)
+    }
+}

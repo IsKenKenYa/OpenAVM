@@ -1,0 +1,34 @@
+--- a/ukernel/service/src/storage.rs
++++ b/ukernel/service/src/storage.rs
+@@ -68,1 +68,1 @@
+-const OWNED: [&str; 4] = ["/dev/block", "/dev/binderfs", "/sys/block", crate::battery::CLASS];
++const OWNED: [&str; 5] = ["/dev/block", "/dev/binderfs", "/sys/block", crate::battery::CLASS, crate::netns::netclass::CLASS];
+--- a/ukernel/service/src/battery.rs
++++ b/ukernel/service/src/battery.rs
+@@ -220,1 +220,1 @@
+-struct Dir(Arc<[DirEnt]>);
++pub(crate) struct Dir(pub(crate) Arc<[DirEnt]>);
+--- a/ukernel/service/src/instance.rs
++++ b/ukernel/service/src/instance.rs
+@@ -201,1 +201,3 @@
+-        let bpf = crate::bpf_io::Bpf::new(vfs.clone());
++        let bpf = crate::bpf_io::Bpf::new(vfs.clone());
++        let netns = crate::netns::NetNs::new();
++        netns.register_class(&vfs)?;
+@@ -215,1 +217,1 @@
+-            netns: crate::netns::NetNs::new(),
++            netns,
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -32,1 +32,3 @@
+-use crate::netlink::{self, Net, Sender, NETLINK_NETFILTER, NETLINK_ROUTE};
++use crate::netlink::{self, Net, Sender, NETLINK_NETFILTER, NETLINK_ROUTE};
++#[path = "openavm_netclass.rs"]
++pub(crate) mod netclass;
+--- a/ukernel/service/src/netlink.rs
++++ b/ukernel/service/src/netlink.rs
+@@ -17,1 +17,3 @@
+-mod xfrm;
++mod xfrm;
++#[path = "openavm_link_attrs.rs"]
++pub(crate) mod link_attrs;

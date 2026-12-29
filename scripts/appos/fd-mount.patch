@@ -1,0 +1,47 @@
+--- a/loader/shim/dispatch.c
++++ b/loader/shim/dispatch.c
+@@ -29,2 +29,2 @@
+-    SHIM_TRAP_IF_FD_BAND(__NR_dup,0),
+-    SHIM_TRAP_IF_FD(__NR_dup3,0),SHIM_TRAP_IF_FD(__NR_dup3,1),
++    /* A duplicate also carries the open file's mount, even for low fds. */
++    __NR_dup,__NR_dup3,
+--- a/loader/shim/internal.h
++++ b/loader/shim/internal.h
+@@ -201,1 +201,2 @@
+-void shim_fd_note(long fd, const struct appos_ientry *e, uint32_t row, uint64_t ino);
++void shim_fd_note(long fd, const struct appos_ientry *e, uint32_t row, uint64_t ino);
++void shim_fd_copy_note(long src, long dst);
+--- a/loader/shim/view.c
++++ b/loader/shim/view.c
+@@ -779,1 +779,17 @@
+-}
++}
++/* APEX payloads can have the same backing inode in two mount namespaces.
++ * Preserve the row across dup, dup3 and F_DUPFD*. A successful replacement
++ * from an untracked fd must also invalidate the old destination note. */
++void shim_fd_copy_note(long src, long dst) {
++    if((unsigned long)dst>=FD_NOTES || src==dst) return;
++    __atomic_store_n(&notes[dst].ino,0,__ATOMIC_RELAXED);
++    if((unsigned long)src>=FD_NOTES) return;
++    uint64_t ino=__atomic_load_n(&notes[src].ino,__ATOMIC_ACQUIRE);
++    if(!ino) return;
++    uint32_t entry=notes[src].entry, row=notes[src].row;
++    if(__atomic_load_n(&notes[src].ino,__ATOMIC_ACQUIRE)!=ino) return;
++    notes[dst].entry=entry;
++    notes[dst].row=row;
++    /* Readers validate the destination against fstat as for the original fd. */
++    __atomic_store_n(&notes[dst].ino,ino,__ATOMIC_RELEASE);
++}
+--- a/loader/shim/vfd.c
++++ b/loader/shim/vfd.c
+@@ -1286,1 +1286,2 @@
+-    if(r>=0 && (unsigned long)r>=SHIM_FD_BASE) { s1(close,r); return -EMFILE; }
++    if(r>=0 && (unsigned long)r>=SHIM_FD_BASE) { s1(close,r); return -EMFILE; }
++    if(r>=0) shim_fd_copy_note(fd,r);
+--- a/loader/shim/service.c
++++ b/loader/shim/service.c
+@@ -593,1 +593,3 @@
+-    return sc(c->nr,c->args[0],c->args[1],c->args[2],c->args[3],c->args[4],c->args[5]);
++    long r=sc(c->nr,c->args[0],c->args[1],c->args[2],c->args[3],c->args[4],c->args[5]);
++    if(r>=0 && (c->nr==__NR_dup3 || c->nr==ARCH_DUP2_NR)) shim_fd_copy_note(c->args[0],r);
++    return r;

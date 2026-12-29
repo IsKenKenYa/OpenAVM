@@ -24,6 +24,10 @@ public final class VirtualMachineConfig {
             throw new RuntimeException("Stub!");
         }
 
+        public Builder setPayloadBinaryName(String payloadBinaryName) {
+            throw new RuntimeException("Stub!");
+        }
+
         public Builder setMemoryBytes(long memoryBytes) {
             throw new RuntimeException("Stub!");
         }

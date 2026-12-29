@@ -1,0 +1,30 @@
+[package]
+name = "openavm-binder"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+exclude = ["upstream"]
+
+[lib]
+crate-type = ["staticlib"]
+path = "lib.rs"
+
+[[bin]]
+name = "openavm-binder-probe"
+path = "probe.rs"
+
+[dependencies]
+# The adapter is staged under target/appos/adapter.XXXXXXXX.
+openavm-core = { path = "../../../crates/openavm-core" }
+appos-binder = { path = "upstream/ukernel/binder" }
+appos-loop = { path = "appos-loop" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

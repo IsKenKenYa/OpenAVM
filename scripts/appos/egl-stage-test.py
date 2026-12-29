@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Exercise egl-stage.py against the same local assets used by the Debug build."""
+import gzip
+import importlib.util
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("egl_stage", HERE / "egl-stage.py")
+egl = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(egl)
+
+
+class StageTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.prop = self.root / "build.prop"
+        self.original = (HERE / "build.prop").read_bytes().replace(b"\r", b"")
+        self.prop.write_bytes(self.original)
+
+    def test_exact_driver_set_and_no_overwrite(self):
+        egl.stage(self.root)
+        self.assertEqual(self.prop.read_bytes(), self.original + b"ro.hardware.vulkan=pastel\n")
+        self.assertEqual({p.name for p in (self.root / "egl").iterdir()}, set(egl.LIBS))
+        gralloc = self.root / "gralloc"
+        self.assertEqual(len(list(gralloc.iterdir())), 17)
+        self.assertTrue((gralloc / "mapper.minigbm.so").is_file())
+        self.assertTrue((gralloc / "android.hardware.graphics.allocator-service.minigbm").is_file())
+        self.assertFalse((gralloc / "android.hardware.graphics.allocator-V2-ndk.so").exists())
+        config = gzip.decompress((self.root / "v2417a.config.gz").read_bytes())
+        self.assertEqual(config.splitlines(), [b"CONFIG_ARM64_4K_PAGES=y", b"CONFIG_VMAP_STACK=y"])
+        with self.assertRaises(ValueError):
+            egl.stage(self.root)
+
+    def test_native_composer_pins_are_the_original_private_cache(self):
+        raw = egl.COMPOSER.read_text(encoding="utf-8")
+        pins = egl.composer_pins(raw)
+        self.assertIn('("android.hardware.composer.hwc3-service.drm", 512392, "fa84075c', pins)
+        self.assertIn('("NOTICE.html.gz", 74896, "40e4c893', pins)
+        self.assertEqual(pins.count('    ("'), 15)
+        for invalid in (raw.replace("512_392", "1_000_000"),
+                        raw.replace("libui.so", "liblz4.so"),
+                        raw.replace("libui.so", "../libui.so"),
+                        raw.replace("40e4c893", ""),
+                        raw.replace("NOTICE to", "UNKNOWN to")):
+            with self.assertRaises(ValueError):
+                egl.composer_pins(invalid)
+
+    def test_verified_companion_sets_without_embedding_payloads(self):
+        raw = (HERE / "companion-17174557.txt").read_bytes().replace(b"\r\n", b"\n")
+        pins = egl.companion_pins(raw)
+        self.assertEqual(pins, egl.companion_pins(raw.replace(b"\n", b"\r\n")))
+        health, power = pins.split("const POWER_PINS")
+        self.assertEqual(health.count('    ("'), 4)
+        self.assertIn('("android.hardware.health-service.cuttlefish", 408632, "cecf1213', health)
+        self.assertEqual(power.count('    ("'), 7)
+        self.assertIn('("android.hardware.power-service.example", 69632, "a2088236', power)
+        self.assertNotIn("stats-service", power)
+        egl.stage(self.root)
+        self.assertIn(pins, (self.root / "composer_pins.rs").read_text(encoding="ascii"))
+        self.assertFalse(any(self.root.rglob("*power-service*")))
+
+    def test_rejects_changed_companion_manifest(self):
+        raw = (HERE / "companion-17174557.txt").read_bytes()
+        for bad in (raw[1:], raw + raw, raw.replace(b"libfmq.so", b"../libfmq.so")):
+            with self.assertRaisesRegex(ValueError, "companion manifest"):
+                egl.companion_pins(bad)
+
+    def test_audio_service_pair_and_policy_are_local_only(self):
+        raw = (HERE / "audio-17174557.txt").read_bytes()
+        pins = egl.companion_pins(raw, audio=True)
+        self.assertEqual(pins.count('    ("'), 42)
+        for name in ("android.hardware.audio.service-aidl.example",
+                     "android.hardware.audio.effect.service-aidl.example",
+                     "android.hardware.audio.service-aidl.xml", "audio_policy_configuration.xml",
+                     "audio_effects_config.xml", "NOTICE.html.gz", "NOTICE.xml.gz"):
+            self.assertIn(f'("{name}",', pins)
+        for excluded in ("liberaser.so", "libtflite.so", "libfmq.so", "libutils.so"):
+            self.assertNotIn(excluded, pins)
+        with self.assertRaisesRegex(ValueError, "companion manifest"):
+            egl.companion_pins(raw.replace(b"libxml2.so", b"libevil.so"), audio=True)
+        egl.stage(self.root)
+        self.assertIn(pins, (self.root / "composer_pins.rs").read_text(encoding="ascii"))
+        self.assertFalse(any(self.root.rglob("android.hardware.audio*")))
+
+    def gralloc_copy(self):
+        assets = self.root / "assets"
+        for folder in ("probes/allocator", "probes/allocator-vendor", "probes/mapper",
+                       "probes/minigbm", "licenses/minigbm"):
+            shutil.copytree(egl.ASSETS / folder, assets / folder)
+        return assets
+
+    def test_rejects_wrong_mapper(self):
+        assets = self.gralloc_copy()
+        (assets / "probes/mapper/mapper.minigbm.so").write_bytes(b"invalid")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            egl.gralloc(self.root, assets)
+        self.assertFalse((self.root / "openavm_egl.rs").exists())
+
+    def test_rejects_wrong_gralloc_notice(self):
+        assets = self.gralloc_copy()
+        (assets / "licenses/minigbm/libdrm.txt").write_bytes(b"invalid")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            egl.gralloc(self.root, assets)
+        self.assertFalse((self.root / "openavm_egl.rs").exists())
+
+    def test_refuses_existing_apex_selection(self):
+        self.prop.write_bytes(self.original + b"ro.vulkan.apex=com.example\n")
+        with self.assertRaises(ValueError):
+            egl.stage(self.root)
+        self.assertFalse((self.root / "egl").exists())
+
+    def test_refuses_existing_output_directory(self):
+        (self.root / "egl").mkdir()
+        with self.assertRaises(FileExistsError):
+            egl.stage(self.root)
+        self.assertEqual(self.prop.read_bytes(), self.original)
+
+    def test_corruption_does_not_publish_driver_property(self):
+        copy = self.root / "assets"
+        for name in ("licenses/swiftshader/LICENSE.txt", "probes/swiftshader.sha256"):
+            (copy / name).parent.mkdir(parents=True)
+            shutil.copyfile(egl.ASSETS / name, copy / name)
+        (copy / "probes/swiftshader/lib64").mkdir(parents=True)
+        (copy / "probes" / egl.DRIVER).write_bytes(b"invalid")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            egl.stage(self.root, copy)
+        self.assertEqual(self.prop.read_bytes(), self.original)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.patch text eol=lf
+scripts/appos/fstab.* text eol=lf
+scripts/appos/*.rc text eol=lf
+guest-vendor/etc/init/*.rc text eol=lf
+guest-vendor/etc/selinux/*.txt text eol=lf

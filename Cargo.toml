@@ -3,14 +3,17 @@ resolver = "2"
 members = [
     "crates/openavm-protocol",
     "crates/openavm-core",
+    "crates/openavm-guest-agent",
+    "crates/openavm-microdroid-payload",
     "crates/openavm-storage",
+    "crates/openavm-userspace",
     "crates/openavm-jni",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 openavm-protocol = { path = "crates/openavm-protocol" }

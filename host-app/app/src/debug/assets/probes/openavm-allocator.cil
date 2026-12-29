@@ -1,0 +1,33 @@
+; SPDX-License-Identifier: Apache-2.0
+; Android 17 Guest only. Compile with the pinned platform CIL and neverallows.
+; Vendor domain model: AOSP system/sepolicy/vendor/hal_graphics_allocator_default.te
+; (blob a129ad43154cbda14e8809279faf66fd5a346bf5).
+;
+; Reuse the platform HAL attributes for IAllocator/default add/find, Binder,
+; SurfaceFlinger FD use, SYS_NICE and gpu_sphal_domain access to gpu_device.
+; Do not add this Vendor process to coredomain or grant raw device passthrough.
+(type hal_graphics_allocator_default)
+(roletype object_r hal_graphics_allocator_default)
+(typeattributeset domain (hal_graphics_allocator_default))
+(typeattributeset halserverdomain (hal_graphics_allocator_default))
+(typeattributeset hal_graphics_allocator (hal_graphics_allocator_default))
+(typeattributeset hal_graphics_allocator_server (hal_graphics_allocator_default))
+
+(type hal_graphics_allocator_default_exec)
+(roletype object_r hal_graphics_allocator_default_exec)
+(typeattributeset exec_type (hal_graphics_allocator_default_exec))
+(typeattributeset vendor_file_type (hal_graphics_allocator_default_exec))
+(typeattributeset file_type (hal_graphics_allocator_default_exec))
+
+; Only init performs this transition. Keep secure exec (no noatsecure grant).
+(allow init hal_graphics_allocator_default_exec (file (read getattr map execute open)))
+(allow init hal_graphics_allocator_default (process (transition siginh rlimitinh)))
+(allow hal_graphics_allocator_default hal_graphics_allocator_default_exec (file (read getattr map execute open entrypoint)))
+(typetransition init hal_graphics_allocator_default_exec process hal_graphics_allocator_default)
+
+; Keep allocator-owned tmpfs objects distinct from other HALs.
+(type hal_graphics_allocator_default_tmpfs)
+(roletype object_r hal_graphics_allocator_default_tmpfs)
+(typeattributeset file_type (hal_graphics_allocator_default_tmpfs))
+(typetransition hal_graphics_allocator_default tmpfs file hal_graphics_allocator_default_tmpfs)
+(allow hal_graphics_allocator_default hal_graphics_allocator_default_tmpfs (file (read write getattr map)))

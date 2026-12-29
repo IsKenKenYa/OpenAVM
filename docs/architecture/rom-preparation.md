@@ -1,0 +1,65 @@
+# 卡刷包分区准备
+
+在「系统镜像」点「检查 ROM 卡刷包」，选择已保存到本机的全量 A/B OTA ZIP 或原始 payload.bin。默认只读预检。若需单独校验完整数据，先勾选「同时校验完整 payload.bin（较慢）」。只有清单看起来包含完整 system 的包才会显示「提取系统分区」。提取会自动校验，通常不必事先勾选全文校验。取消后可重试。
+
+## 数据和信任边界
+
+- 通过 [SAF](../../host-app/app/src/main/java/org/openavm/storage/RomPackage.kt) 取得只读文档描述符，不申请持久授权。提取时重新打开同一 URI，复核头和清单的 SHA-256、属性及机型标识。检查过全文时再比对先前计算的 payload 摘要。
+- [提取器](../../host-app/app/src/main/java/org/openavm/storage/OtaWriter.kt) 按数据偏移依次读取，保留每个操作的原始目标块顺序。跳过的分区数据仍计入 payload 校验。不使用 ZIP 内的路径写盘。仅提取存在且有内容的 system、system_ext、product、vendor、odm、mi_ext。不会提取 boot、刷写固件、挂载宿主分区或执行包内脚本。
+- 接受 REPLACE、REPLACE_XZ、REPLACE_BZ 和 ZERO。按目标块限制解压输出，最多允许最后一块有零填充。XZ 单流限制 80 MiB 解码内存。每个目标分区都必须提供 SHA-256。操作哈希和 FILE_HASH 在声明时核对，ZIP 另查 payload 的 CRC。包内摘要不能认证厂商身份，尚无签名链或 AVB 验证。
+- 只支持根目录未再次压缩的 payload.bin，文件上限 128 GiB，清单上限 16 MiB，目标分区合计最多 32 GiB，要求额外保留 1 GiB 可用空间。拒绝需旧镜像的增量包、部分更新、目标块重叠、缺失、越界，以及需额外生成校验树或纠错数据的分区。
+- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，全部校验成功才在同一文件系统原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除已提取的分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
+- 重启时检查目录、普通文件、分区长度和回执以恢复清单。额外文件、符号链接或缺失的分区均会阻止使用。回执只用于识别候选，不能替代启动前的完整校验。
+
+## 选择独立实例
+
+提取完成或重新打开应用后，调用[已有的 Rust 镜像检查器](../../crates/openavm-storage/src/android_img.rs)，每个分区读取至多 128 KiB。显示分区名、格式、大小及 EROFS 块大小。未知格式和检查失败分别提示。仅凭 ext4 魔数或 EROFS 超级块不能判断系统可以启动。
+
+仅含 AppOS 的 Debug 构建支持启动。提取结果必须只有一个 system，且大小和 SHA-256 均与下面的 DP11 样本相同。点「切换到卡刷包实例」返回首页，选择「启动系统」或「安装应用」。初次准备另需至少 5 GiB 可用空间。若原 GSI 也已导入，可用「GSI 镜像」与「卡刷包」切换，安装弹窗会再次显示目标。切换时重置联网选择。
+
+| 选择 | 每次启动读取的镜像 | AppOS 系统副本、策略缓存和可写层 |
+| --- | --- | --- |
+| 原 GSI | `files/images/system-gsi.img` | `no_backup/appos-guest` |
+| 卡刷包 | `no_backup/ota-images/ready/system.img` | `no_backup/appos-ota` |
+
+[原生入口](../../scripts/appos/openavm_gsi.rs)只接受上述固定组合。卡刷包还需匹配本次提取标识和唯一分区记录，然后重新计算镜像哈希、核对索引及 44 个 APEX。复用已生成的系统副本时仍复核镜像和存储对象。任一步失败即停止，不回退到另一份镜像。两个实例使用相同宿主应用 UID 和前台预览通道，宿主串行运行，不能作为强隔离边界。移除分区只释放提取文件，保留独立实例和应用数据，可在存储统计中查看。该实例只分配给此固定构建。
+
+## 检查系统文件
+
+在含原生引擎的 Debug 包中，进入「导入系统」，在已提取的卡刷包下点「检查系统文件」。宿主通过 [PartitionAudit](../../host-app/app/src/main/java/org/openavm/storage/PartitionAudit.kt) 调用 AppOS 解包器，复用其 ext4、EROFS 和 APEX 读取逻辑。临时工作区上限为 16 GiB，预留 2 GiB 剩余空间。检查不会启动系统、替换 GSI 或刷写宿主。具体分区规则见[分区适配](../../scripts/appos/openavm_partitions.rs)。
+
+| 2026-12-28 样本 | 检查环境 | 文件系统条目 | 已展开 APEX | 待选文件 |
+| --- | --- | ---: | ---: | ---: |
+| 同一 DP11 的单分区 OTA，system 为 ext4 | V2417A 首页进入，API 37 | 7,164 | 44 | 0 |
+| Cuttlefish 17174557 的 system、system_ext、product、vendor、odm，均为 EROFS | 主机离线检查，API 37 | 6,826 | 85 | 10 |
+
+两次均找到平台 SELinux 策略及框架 VINTF 清单。真机检查结束后临时目录已移除。主机样本的 10 份同名候选均来自 vendor，涉及 Gatekeeper、Composer、KeyMint 和 Camera。保留这些文件，并逐个核对存储对象哈希，尚未根据硬件选择和激活。检查结果不能证明厂商签名可信、VINTF 兼容、策略可加载或 HAL 可以启动。真实厂商 ROM 还需要验证这些条件和设备代号，并分配独立可写层。
+
+## 可复验的样本
+
+使用现有 Python 3.11+ 在仓库根目录运行 `python scripts/ota-fixture.py`，文件保存在忽略的 `target/v2417a-native/ota-check`。通过系统文件选择器选取，保持原件。合成包不含有效厂商签名，禁止用于刷机。
+
+| 样本 | V2417A 实测 |
+| --- | --- |
+| OpenAVM-OTA-BAD.zip | 清单和容器均合法，故意改错 system 分区摘要。拒绝发布并清空临时目录 |
+| OpenAVM-OTA-LAB.zip | 混合四类操作、逆序目标与非连续区间。独立生成的五个 1 MiB 分区与 `partitions.sha256` 全部匹配。boot 未落盘。覆盖安装后仍可查看和移除 |
+| JVM ZIP64 | Windows NTFS 稀疏文件中识别 4 GiB + 4096 字节的替换操作，截短一字节的反例被拒绝。这项测试只在电脑读取清单 |
+
+若已有同一份 DP11 原镜像，可运行 `python scripts/ota-fixture.py --dp11 <system.img>` 将其封装为合成压缩包。该命令只接受固定大小和 SHA-256 的镜像，输出到同一测试目录，拒绝覆盖已有大包。只供本地检验，不分发用户镜像。
+
+V2417A 上实测从系统文件选择器打开 1,091,659,226 字节的测试 ZIP。首次取消曾被误报为读取失败。修复后在进度显示已写入 84 MiB 时取消，界面与临时目录均确认撤销。重新提取用时约 105 秒（从点击到观察到成功，含轮询间隔）。输出 system.img 为 2,133,286,912 字节，手机自带 cmp 对比原 GSI 无差异，两个文件的 SHA-256 均为 `2bc98fa49890e220e7b9b0a3386b07afccdbf6326208320985cc134007857554`。这是原版 Android 17 GSI 数据与合成 OTA 容器，不能据此推断已支持 HyperOS。尚未取得真实厂商卡刷包。
+
+### V2417A 独立实例实测
+
+使用同一份 DP11 重新生成上述测试 ZIP 并经 SAF 提取，校验输出后覆盖安装含双实例选择的调试版。首次启动前，原实例有三个测试应用，卡刷包实例尚无这些应用。四次运行都观察到 `sys.boot_completed=1`，操作后从 OpenAVM 停止，日志为 `stop=USER`。记录的时长从启动 Guest init 起算，包含静置和操作时间，不能当作启动耗时或帧率。
+
+| 场景 | init 运行时长 | 实际观察 |
+| --- | ---: | --- |
+| 首次启动 | 88.113 秒 | 独立建立系统副本，编译策略，进入 Launcher3，打开 WebView Browser Tester |
+| 单独安装 | 124.244 秒 | 在目标确认框核对 AVM Notes，安装回执 VERIFIED，包记录与 APK 哈希一致。点击应用切换笔记。原实例三份 APK 路径与摘要保持不变 |
+| 普通重启 | 71.568 秒 | 不带安装请求，应用仍在。打开后再次点按切换成功 |
+| 覆盖更新后重启 | 182.108 秒 | 正确显示 system 为 ext4，复用独立数据。97 次采样内 system_server 和 SystemUI 的 PID 各自保持不变，Launcher3 出现后 96 次采样 PID 相同 |
+
+覆盖更新后首次尝试打开抽屉时，前一帧仍为锁屏，滑动完成了解锁。另一次桌面滑动未打开抽屉，原因未确认。再次按主页后长、短上滑均能打开抽屉。该结果不覆盖长期稳定性、首次手势成功率、整机性能或设备厂商 ROM。
+
+切回「原 GSI」后，启动日志为 `slot=gsi`，观察到启动完成和 191 帧连续画面。原有三个测试应用都在，既有 AVM Network 实际打开，离线启动时报告无默认网络。两套实例停止后，界面按分配块统计提取分区为 2.14 GB，独立实例为 3.79 GB。原 GSI 与独立实例的文件分开存放，空间占用会相加。

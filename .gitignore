@@ -18,6 +18,28 @@ local.properties
 # Native binaries (built from Rust / NDK / Soong)
 *.so
 /host-app/app/src/main/jniLibs/
+/host-app/app/src/main/assets/licenses/arm64emu-user/
+/host-app/app/src/main/assets/licenses/appos-binder/
+/host-app/app/src/debug/assets/probes/openavm-mount-probe
+/host-app/app/src/debug/assets/probes/openavm-binder-peer
+/host-app/app/src/debug/assets/probes/openavm-perf-probe
+/host-app/app/src/debug/assets/probes/openavm-keymint-probe
+/host-app/app/src/debug/assets/probes/openavm-vulkan-probe
+/host-app/app/src/debug/assets/probes/vulkan.pastel.so
+/host-app/app/src/debug/assets/probes/swiftshader.sha256
+/host-app/app/src/debug/assets/probes/swiftshader/
+/host-app/app/src/debug/assets/probes/minigbm/
+/host-app/app/src/debug/assets/probes/allocator/
+/host-app/app/src/debug/assets/probes/allocator-vendor/
+/host-app/app/src/debug/assets/probes/mapper/
+/host-app/app/src/debug/assets/probes/openavm-gralloc-probe
+/host-app/app/src/debug/assets/licenses/minigbm/
+/host-app/app/src/debug/assets/licenses/swiftshader/
+/host-app/app/src/debug/assets/licenses/starnix-policy/
+/host-app/app/src/main/assets/licenses/starnix-policy/
+/host-app/app/src/debug/jniLibs/arm64-v8a/libopenavm_binder_probe.so
+/host-app/app/src/debug/jniLibs/arm64-v8a/libopenavm_gsi_probe.so
+/host-app/app/src/debug/assets/licenses/appos-unpack/
 
 # Guest vendor build outputs & VM / ROM / disk / kernel images
 /guest-vendor/out/

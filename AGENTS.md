@@ -1,9 +1,24 @@
 # OpenAVM 仓库开发规范（AGENTS.md）
 
+## 首要原则：禁止手搓，禁止重复造轮子
+- 完全禁止非必要的手写实现。先查[已有项目研究与组件选择](docs/architecture/reuse-and-refresh.md)和[版本回归清单](docs/architecture/feature-map.md)，不能只看 AppOS。优先使用平台 API、已有库和可维护的上游实现。手写部分限于确有必要的集成、兼容修复与验证，说明现成能力缺口。
+- 性能验收要求同机同负载的吞吐损失严格小于 30%。默认按当前分辨率请求屏幕最高刷新率。分开记录请求、实际显示模式、Guest 出帧、宿主接收与呈现，禁止以档位、刷新率或瞬时峰值代替持续新帧率。
+- 保留 OpenAVM 现有宿主与入口。按需复用 AppOS 和其他成熟开源项目的组件，不整体搬入 AppOS 应用。能直接复用的就直接复用，能改上游的就在上游实现上改，禁止另建平行框架或重写已有能力。
+- 优先用同机、同版本、同负载下的实测选择高性能、稳定的实现。只引入实际需要的组件，未经比较不得宣称性能最优。不要把上游功能计为本项目新增。
+- 默认增量构建，复用已验证的源码、工具链、中间产物和测试结果。按改动运行相关模块与回归用例。禁止例行 clean、重复解包重编整个引擎、反复全量构建或重复安装依赖。确因 ABI、工具链变更、失效缓存或发布门禁需要扩大验证时，先说明具体原因。不得用旧产物冒充新代码验证。
+- 实现前先检查仓库已有能力，再寻找成熟、可维护的开源组件；满足需求和本仓库约束时优先复用，不要重复造轮子。
+- 选型要核对许可证、维护状态、安全性、平台兼容性、性能与测试能力。遵守下方许可证隔离，记录来源、版本和许可信息，并维护 THIRD_PARTY.md。
+
+## 工作方式
+- 先读 README.md、docs/architecture/RFC-0001-architecture.md 与相关代码和测试；区分设计目标与已实现功能。沿用现有模块边界与邻近代码风格，避免无关重构。
+- 修改跨 Rust、JNI、Kotlin 或 Guest 的接口时，同步检查调用方、协议、资源和生命周期，补充相应测试与文档。保留用户的已有改动。
+- 按改动范围运行下方验证；无法执行时写明命令、缺失前置条件和未覆盖的风险，不把未运行的检查说成通过。
+
+
 ## 1. 项目定位与许可证
 
-- OpenAVM 是一个全新净室开源（Apache-2.0）的高性能、高稳定性 Android-in-Android 虚拟机项目，面向 ARM64 Android 14–17（原生支持 4 KiB 与 16 KiB 页），运行未修改上游 AOSP Android 15–17 GSI 镜像。
-- 严格遵循许可证隔离：主仓所有代码仅采用 Apache-2.0 / MIT / BSD 兼容依赖；禁止将 GPL / AGPL / 闭源项目的代码表达、文案或私有协议引入本仓。
+- OpenAVM 是净室开源的 Android-in-Android 虚拟机项目，自有代码采用 AGPL-3.0-only。目标是面向 ARM64 Android 14–17 的 4 KiB 与 16 KiB 页设备运行未修改的 AOSP Android 15–17 GSI 镜像。
+- 允许按许可复用适合的 GPL、AGPL、Apache、MIT、BSD 等开源实现。逐项确认版本、兼容性、源码提供、署名与再分发要求。保留上游原有许可及声明，禁止引入未授权的闭源代码、私有协议或反编译材料。
 
 ## 2. 仓库地图
 
@@ -35,3 +50,7 @@
 | Rust ARM64 Android 交叉编译 | `./scripts/build-android-jni.sh`（产物写入 `host-app/app/src/main/jniLibs/arm64-v8a/libopenavm_jni.so`） |
 | Android 宿主单元测试与调试构建 | `cd host-app && ./gradlew :app:testDebugUnitTest :app:assembleDebug` |
 | Guest Vendor 脚本校验 | `bash -n guest-vendor/scripts/build-vendor-erofs.sh` |
+
+### 验证环境
+- 上表默认从仓库根目录使用 Bash；Android 命令先进入 host-app。Windows 上可在 host-app 使用 gradlew.bat，Shell 脚本需要 Bash。
+- 运行前检查 Rust/Clippy、JDK、Android SDK/NDK 和脚本要求；缺失时报告。主机单测不能替代兼容真机上的 AVF 验证。

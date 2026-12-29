@@ -1,0 +1,45 @@
+--- a/ukernel/service/src/evdev.rs
++++ b/ukernel/service/src/evdev.rs
+@@ -201,4 +201,4 @@
+-fn proc_text() -> String {
++fn proc_text(devices: impl Iterator<Item = &'static Description>) -> String {
+     let mut out = String::new();
+-    for d in &DEVICES {
++    for d in devices {
+         let [bus, vendor, product, version] = d.id;
+@@ -456,5 +456,12 @@
+     pub fn new() -> Arc<Input> {
++        // OpenAVM currently forwards touch and GPIO buttons only. Advertising
++        // an unused hardware keyboard prevents the Guest IME from appearing.
++        Self::with_keyboard(false)
++    }
++
++    fn with_keyboard(attached: bool) -> Arc<Input> {
+         Arc::new(Input {
+             devices: DEVICES
+                 .iter()
++                .filter(|d| attached || d.index != KEYBOARD)
+                 .map(|d| {
+@@ -519,2 +526,2 @@
+-        let text: Arc<str> = proc_text().into();
++        let text: Arc<str> = proc_text(self.devices.iter().map(|d| d.desc)).into();
+         let open = move |flags: u32| -> Result<Arc<dyn File>, i64> {
+@@ -976,2 +983,12 @@
+-        assert_eq!(proc_text(), expected);
++        assert_eq!(proc_text(DEVICES.iter()), expected);
++    }
++
++    #[test]
++    fn touch_display_only_advertises_connected_devices() {
++        let input = Input::new();
++        let text = proc_text(input.devices.iter().map(|d| d.desc));
++        assert!(text.contains("Handlers=event0 "));
++        assert!(text.contains("Handlers=event1 "));
++        assert!(!text.contains("qwerty2"));
++        assert!(!input.inject(KEYBOARD, &[REPORT]));
+     }
+@@ -1049,3 +1066,3 @@
+     fn inject_state_clients_and_overflow() {
+-        let input = Input::new();
++        let input = Input::with_keyboard(true);
+         let a = client(&input, TOUCH);

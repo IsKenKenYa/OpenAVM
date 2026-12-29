@@ -31,12 +31,9 @@ on post-fs-data
     mkdir /data/vendor/openavm 0770 system system
     mkdir /data/vendor/openavm/vsock 0770 system system
 
-service openavm-guest-agent /vendor/bin/openavm-guest-agent
+# 随 core 启动，允许宿主在 boot_completed 前握手，进程异常退出时由 init 重启。
+# init 将 androidboot.openavm.vsock_ctrl 转成启动属性，代理无需读取受限的 /proc/cmdline。
+service openavm-guest-agent /vendor/bin/openavm-guest-agent ${ro.boot.openavm.vsock_ctrl}
     class core
     user system
-    group system graphics audio input inet
-    oneshot
-    disabled
-
-on property:sys.boot_completed=1
-    start openavm-guest-agent
+    group system

@@ -1,0 +1,23 @@
+--- a/service/src/layoutfacts.rs
++++ b/service/src/layoutfacts.rs
+@@ -244,2 +244,8 @@
+         for part in &facts.partitions {
++            // Only the pinned raw GSI can pass facts validation without a
++            // ramdisk. The entire vda is system, not an LP extent on super.
++            if facts.ramdisk.format == "absent" {
++                links.push(("/dev/block/by-name/system".into(), "/dev/block/vda".into()));
++                continue;
++            }
+             if !valid_name(&part.name) {
+--- a/service/src/storage.rs
++++ b/service/src/storage.rs
+@@ -1974,2 +1974,8 @@
+-            if let Some(root_idx) = self.firststage_layout.root_index() {
++            if self.layout_facts.as_ref().is_some_and(|facts| facts.ramdisk.format == "absent") {
++                let Some(root) = self.firststage_layout.disks.iter().find(|disk| disk.name == "vda") else {
++                    return stage_failed("missing raw GSI disk");
++                };
++                seed.dev = root.dev;
++                seed.source = "/dev/block/vda".into();
++            } else if let Some(root_idx) = self.firststage_layout.root_index() {
+                 if let Some(&system) = minors.get(root_idx) {

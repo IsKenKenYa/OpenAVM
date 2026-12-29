@@ -1,0 +1,18 @@
+[package]
+name = "openavm-userspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ext4-view = { version = "1.0.0", features = ["std"] }
+elf = "0.8.0"
+zip = { version = "9", default-features = false }
+sha2.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

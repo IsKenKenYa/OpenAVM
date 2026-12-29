@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import android.content.Context
+import android.os.Process
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal enum class GuestInstallStatus(val label: String) {
+    PENDING("等待虚拟机安装"),
+    COMMAND_OK("安装命令成功 · 上滑找应用"),
+    REJECTED("虚拟机拒绝安装"),
+    UNCONFIRMED("未确认安装结果"),
+    VERIFIED("已核对虚拟机包记录和 APK 内容"),
+    MISMATCH("安装命令成功，未能核对安装文件"),
+}
+
+internal fun guestInstallTicket(apk: GuestApk): ByteArray {
+    guestApkFileName(apk.token)
+    require(apk.size in 1..APK_LIMIT && apk.sha256.matches(Regex("[0-9a-f]{64}")))
+    return "${apk.token} ${apk.size} ${apk.sha256}".toByteArray(Charsets.US_ASCII)
+}
+
+internal fun guestInstallVerdict(receipt: Int?, verified: () -> Boolean): GuestInstallStatus =
+    when (receipt) {
+        '0'.code -> GuestInstallStatus.REJECTED
+        '1'.code -> if (verified()) GuestInstallStatus.VERIFIED else GuestInstallStatus.MISMATCH
+        else -> GuestInstallStatus.UNCONFIRMED
+    }
+
+private fun readReceipt(path: String): Int? {
+    val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC
+    val fd = try {
+        Os.open(path, flags, 0)
+    } catch (err: ErrnoException) {
+        if (err.errno == OsConstants.ENOENT) return null
+        throw err
+    }
+    try {
+        val st = Os.fstat(fd)
+        check(st.st_uid == Process.myUid() && st.st_nlink == 1L &&
+            st.st_mode == (OsConstants.S_IFREG or OsConstants.S_IRUSR or OsConstants.S_IWUSR))
+        if (st.st_size != 1L) return null
+        val bytes = ByteArray(2)
+        return if (Os.read(fd, bytes, 0, bytes.size) == 1) bytes[0].toInt() else null
+    } finally {
+        Os.close(fd)
+    }
+}
+
+// Called on IO only around the actual init process, never during linker checks.
+internal suspend fun <T> withGuestInstall(
+    context: Context, id: String, apk: GuestApk?, dataRoot: File,
+    onState: (GuestInstallStatus) -> Unit, run: suspend () -> T,
+): T {
+    if (apk == null) return run()
+    val prefix = "openavm-install-${requireNotNull(appOsPreviewToken(id))}"
+    val request = context.cacheDir.resolve("$prefix.request")
+    val result = context.cacheDir.resolve("$prefix.result")
+    check(Files.notExists(result.toPath(), NOFOLLOW_LINKS))
+    val bytes = guestInstallTicket(apk)
+    val flags = OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
+        OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
+    val fd = Os.open(request.path, flags, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+    try {
+        try {
+            check(Os.write(fd, bytes, 0, bytes.size) == bytes.size)
+        } finally {
+            Os.close(fd)
+        }
+        return coroutineScope {
+            val monitor = launch {
+                while (true) {
+                    delay(500)
+                    val state = when (readReceipt(result.path)) {
+                        '1'.code -> GuestInstallStatus.COMMAND_OK
+                        '0'.code -> GuestInstallStatus.REJECTED
+                        else -> continue
+                    }
+                    withContext(Dispatchers.Main.immediate) { onState(state) }
+                    break
+                }
+            }
+            val output = try {
+                run()
+            } finally {
+                monitor.cancelAndJoin()
+            }
+            val verdict = guestInstallVerdict(readReceipt(result.path)) {
+                verifyGuestApkInstalled(dataRoot, apk.packageName, apk.size, apk.sha256)
+            }
+            context.cacheDir.resolve("appos.log").appendText("run=$id install=${verdict.name}\n")
+            withContext(Dispatchers.Main.immediate) { onState(verdict) }
+            output
+        }
+    } finally {
+        try {
+            Files.deleteIfExists(request.toPath())
+        } finally {
+            Files.deleteIfExists(result.toPath())
+        }
+    }
+}

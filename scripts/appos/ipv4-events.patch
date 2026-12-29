@@ -1,0 +1,243 @@
+--- a/ukernel/service/src/netlink.rs
++++ b/ukernel/service/src/netlink.rs
+@@ -4,5 +4,5 @@
+ //! net/netfilter/{nfnetlink,nfnetlink_log}.c and include/uapi/linux headers.
+ //! State belongs to one instance (lo, eth0, addresses, FIBs, rules, NFLOG).
+-//! No sockets, I/O, multicast notifications, NETLINK_EXT_ACK TLVs, strict
++//! No sockets, I/O, NETLINK_EXT_ACK TLVs, strict
+ //! checking, packet logging, or per-route metrics beyond priority are modelled.
+ //! Scalars use the little-endian guest ABI; IP addresses and NFULA values
+@@ -219,5 +219,5 @@
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq, Eq)]
+ struct Address {
+     family: u8,
+@@ -276,4 +276,6 @@
+     links: Vec<Link>,
+     addrs: Vec<Address>,
++    // NetNs drains these under the same locks as each mutation. No initial replay.
++    ipv4_events: Vec<Vec<u8>>,
+     routes: BTreeMap<(u8, u32), Vec<Route>>,
+     rules: BTreeMap<u8, Vec<Rule>>,
+@@ -459,4 +461,5 @@
+             ],
+             addrs: Vec::new(),
++            ipv4_events: Vec::new(),
+             routes: BTreeMap::new(),
+             rules: BTreeMap::new(),
+@@ -909,4 +912,12 @@
+ impl Address {
+     fn encode(&self, req: &Request<'_>, from: &Sender) -> Vec<u8> {
++        self.encode_as(NEWADDR, MULTI, req.seq, from.portid)
++    }
++
++    fn event(&self, kind: u16) -> Vec<u8> {
++        self.encode_as(kind, 0, 0, 0)
++    }
++
++    fn encode_as(&self, kind: u16, flags: u16, seq: u32, portid: u32) -> Vec<u8> {
+         let size = width(self.family).unwrap();
+         let mut b = vec![self.family, self.prefix, self.flags as u8, self.scope];
+@@ -952,5 +963,5 @@
+             }
+         }
+-        message(NEWADDR, MULTI, req.seq, from.portid, &b)
++        message(kind, flags, seq, portid, &b)
+     }
+ }
+@@ -1158,4 +1169,8 @@
+     }
+ 
++    pub(crate) fn drain_ipv4_events(&mut self) -> impl Iterator<Item = Vec<u8>> + '_ {
++        self.ipv4_events.drain(..)
++    }
++
+     fn addr_input(&mut self, req: &Request<'_>) -> Result<(), i32> {
+         let attrs = req.attrs(8)?;
+@@ -1212,11 +1227,19 @@
+             // secondary addresses too (__inet_del_ifa).
+             if family == INET && removed.flags & 1 == 0 {
++                let events = &mut self.ipv4_events;
+                 self.addrs.retain(|a| {
+-                    !(a.family == INET
++                    let deleted = a.family == INET
+                         && a.index == index
+                         && a.flags & 1 != 0
+                         && a.prefix == removed.prefix
+-                        && network(a.address, a.prefix) == network(removed.address, removed.prefix))
++                        && network(a.address, a.prefix) == network(removed.address, removed.prefix);
++                    if deleted {
++                        events.push(a.event(DELADDR));
++                    }
++                    !deleted
+                 });
++            }
++            if family == INET {
++                self.ipv4_events.push(removed.event(DELADDR));
+             }
+             self.sync_address_routes(previous);
+@@ -1295,4 +1318,5 @@
+         if let Some(n) = existing {
+             // Linux replacement retains the address identity, label and scope.
++            let old = self.addrs[n].clone();
+             self.addrs[n].priority = addr.priority;
+             self.addrs[n].preferred = addr.preferred;
+@@ -1300,5 +1324,11 @@
+             self.addrs[n].flags =
+                 (self.addrs[n].flags & !(PERMANENT | 0x20)) | (flags & (PERMANENT | 0x20));
++            if family == INET && old != self.addrs[n] {
++                self.ipv4_events.push(self.addrs[n].event(NEWADDR));
++            }
+         } else if family != INET || local != [0; 16] {
++            if family == INET {
++                self.ipv4_events.push(addr.event(NEWADDR));
++            }
+             self.addrs.push(addr);
+         }
+@@ -2278,4 +2308,38 @@
+ 
+     #[test]
++    fn ipv4_events_reflect_committed_addresses_without_dump_or_ack_headers() {
++        let mut net = Net::new();
++        let primary = address_payload(INET, &[192, 0, 2, 9], 24, 2);
++        let secondary = address_payload(INET, &[192, 0, 2, 10], 24, 2);
++        let mut batch = request(NEWADDR, ACK, &primary);
++        batch.extend(request(NEWADDR, ACK, &secondary));
++        assert_eq!(send(&mut net, &batch).len(), 2);
++        let added: Vec<_> = net.drain_ipv4_events().collect();
++        assert_eq!(added.len(), 2);
++        for (event, last) in added.iter().zip([9, 10]) {
++            assert_eq!(u16_at(event, 4), NEWADDR);
++            assert_eq!(&event[6..16], &[0; 10]);
++            assert_eq!(&event[16..18], &[INET, 24]);
++            assert_eq!(u32_at(event, 20), 2);
++            assert_eq!(attributes(event, 8)[&IFA_LOCAL], [192, 0, 2, last]);
++        }
++        error(&send(&mut net, &request(NEWADDR, ACK, &primary)), libc::EEXIST);
++        error(&send(&mut net, &request(NEWADDR, ACK | REPLACE, &primary)), 0);
++        let _ = send(&mut net, &request(GETADDR, DUMP, &[INET]));
++        let v6 = address_payload(INET6, &[0x20; 16], 64, 2);
++        error(&send(&mut net, &request(NEWADDR, ACK, &v6)), 0);
++        assert_eq!(net.drain_ipv4_events().count(), 0);
++        error(&send(&mut net, &request(DELADDR, ACK, &primary)), 0);
++        let deleted: Vec<_> = net.drain_ipv4_events().collect();
++        assert_eq!(deleted.len(), 2);
++        for (event, original) in deleted.iter().zip(added.iter().rev()) {
++            assert_eq!(u16_at(event, 4), DELADDR);
++            assert_eq!(event[6..], original[6..]);
++        }
++        error(&send(&mut net, &request(DELADDR, ACK, &primary)), libc::EADDRNOTAVAIL);
++        assert_eq!(net.drain_ipv4_events().count(), 0);
++    }
++
++    #[test]
+     fn addr_add_delete_v4_v6() {
+         let mut net = Net::new();
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -12,5 +12,5 @@
+ //! owned, before the next socket is opened, bound or sent on.
+ //!
+-//! Not modelled: multicast delivery (no notifications reach a group), user-to-user
++//! Only IPv4 interface address events are multicast. Not modelled: user-to-user
+ //! broadcast, SCM_CREDENTIALS sent by the guest, NETLINK_PKTINFO's cmsg.
+ //!
+@@ -311,4 +311,12 @@
+         let (cmd, arg, family) = (call.args[0] as u32, call.args[1] as u64, call.args[2] as u16);
+         let admin = identity::capable(call, CAP_NET_ADMIN);
++        // Match send's sockets -> net lock order. Read-only ioctls need no sockets.
++        let listeners = if cmd == netlink::SIOCSIFADDR && admin {
++            let Ok(mut socks) = self.socks.lock() else { return err(libc::EIO) };
++            self.sweep(&mut socks);
++            Some(socks)
++        } else {
++            None
++        };
+         let Ok(mut net) = self.net.lock() else { return err(libc::EIO) };
+         if cmd == netlink::SIOCGIFCONF {
+@@ -319,5 +327,11 @@
+             return err(libc::EFAULT);
+         }
+-        match net.ifreq(cmd, family, admin, &mut ifr) {
++        let result = net.ifreq(cmd, family, admin, &mut ifr);
++        if let Some(socks) = listeners {
++            for event in net.drain_ipv4_events() {
++                Self::publish_ipv4(&socks, &event);
++            }
++        }
++        match result {
+             Ok(true) => {
+                 if call.write_mem(arg, &ifr).is_err() {
+@@ -1241,4 +1255,24 @@
+     }
+ 
++    fn publish_ipv4(socks: &Socks, event: &[u8]) {
++        const RTMGRP_IPV4_IFADDR: u64 = 0x10;
++        // Fixed milestones only, never persist addresses or socket identities.
++        use std::sync::atomic::{AtomicBool, Ordering};
++        static ADDED: AtomicBool = AtomicBool::new(false);
++        static DELETED: AtomicBool = AtomicBool::new(false);
++        match event.get(4..6) {
++            Some([20, 0]) if !ADDED.swap(true, Ordering::Relaxed) => eprintln!("appos-kernel: openavm-ethernet: address-added"),
++            Some([21, 0]) if !DELETED.swap(true, Ordering::Relaxed) => eprintln!("appos-kernel: openavm-ethernet: address-removed"),
++            _ => {}
++        }
++        for peer in socks.by_key.values() {
++            if peer.protocol == NETLINK_ROUTE && peer.groups & RTMGRP_IPV4_IFADDR != 0
++                && !Self::put(&peer.end, event) {
++                // A slow subscriber cannot block the address change or the caller's ACK.
++                eprintln!("appos-kernel: netlink: dropped IPv4 address event");
++            }
++        }
++    }
++
+     /// `netlink_sendmsg`, and the kernel's input for what is sent to port 0.
+     fn send(&self, call: &Call) -> i64 {
+@@ -1283,5 +1317,10 @@
+         let uid = identity::caller(call).uid;
+         let from = Sender { portid: sock.portid, net_admin: admin, cap_ack: sock.flag(NETLINK_CAP_ACK), uid };
+-        let replies = self.net.lock().expect("net").input(sock.protocol, &from, &data);
++        let Ok(mut net) = self.net.lock() else { return err(libc::EIO) };
++        let replies = net.input(sock.protocol, &from, &data);
++        for event in net.drain_ipv4_events() {
++            Self::publish_ipv4(&socks, &event);
++        }
++        drop(net);
+         for reply in replies {
+             if !Self::put(&sock.end, &reply) {
+@@ -1614,4 +1653,33 @@
+     use super::*;
+ 
++    #[test]
++    fn ipv4_delivery_requires_route_listener_and_current_membership() -> std::io::Result<()> {
++        use std::os::unix::net::UnixDatagram;
++        let mut socks = Socks { by_key: HashMap::new(), rover: -4096 };
++        let mut reads = Vec::new();
++        for (index, (protocol, groups)) in [(NETLINK_ROUTE, 0x11), (NETLINK_ROUTE, 0x100),
++                                             (NETLINK_NETFILTER, 0x10)].into_iter().enumerate() {
++            let (rx, tx) = UnixDatagram::pair()?;
++            rx.set_nonblocking(true)?;
++            reads.push(rx);
++            socks.by_key.insert((0, index as u64), Sock {
++                protocol, groups, end: tx.into(), portid: index as u32 + 1,
++                dst_portid: 0, dst_group: 0, flags: 0,
++            });
++        }
++        NetNs::publish_ipv4(&socks, &[20, 1]);
++        let mut data = [0; 2];
++        assert_eq!(reads[0].recv(&mut data)?, 2);
++        assert_eq!(data, [20, 1]);
++        for sock in socks.by_key.values_mut() {
++            sock.groups = 0;
++        }
++        NetNs::publish_ipv4(&socks, &[21, 1]);
++        for rx in reads {
++            assert!(rx.recv(&mut data).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
++        }
++        Ok(())
++    }
++
+     fn v4(ip: [u8; 4], port: u16) -> Vec<u8> {
+         let mut b = vec![0u8; SIN_LEN];

@@ -4,9 +4,15 @@ import android.content.Context
 import android.net.Uri
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -51,6 +57,44 @@ object RomImportValidator {
     }
 }
 
+// A ZIP or OTA payload may also contain the two-byte ext4 magic at offset 1080.
+// Reject the container before staging, including for the raw kernel/initrd slots.
+internal fun readImagePrefix(slot: ImageSlot, input: InputStream): ByteArray {
+    val prefix = ByteArray(4)
+    var used = 0
+    while (used < prefix.size) {
+        val count = input.read(prefix, used, prefix.size - used)
+        require(count in 1..(prefix.size - used)) { "${slot.label} 为空、文件头不完整或读取异常" }
+        used += count
+    }
+    val container = when (ByteBuffer.wrap(prefix).int) {
+        0x504b0304, 0x504b0506, 0x504b0708 -> "ZIP 压缩包"
+        0x43724155 -> "Android OTA payload.bin"
+        else -> return prefix
+    }
+    throw IllegalArgumentException("检测到${container}，无法直接导入${slot.label}。请使用「检查 ROM 卡刷包」。")
+}
+
+internal suspend fun stageImage(slot: ImageSlot, input: InputStream, destination: File) {
+    val job = currentCoroutineContext()
+    runInterruptible {
+        val prefix = readImagePrefix(slot, input)
+        job.ensureActive()
+        FileOutputStream(destination).use { dst ->
+            dst.write(prefix)
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                job.ensureActive()
+                val read = input.read(buffer)
+                if (read == -1) break
+                require(read in 1..buffer.size) { "镜像读取长度异常" }
+                dst.write(buffer, 0, read)
+            }
+            dst.fd.sync()
+        }
+    }
+}
+
 /**
  * 仅经系统 SAF（ACTION_OPEN_DOCUMENT）导入用户镜像：
  * 1. 每槽位独立 Mutex 串行化，配合唯一临时文件名避免并发导入互相截断；
@@ -78,17 +122,7 @@ object RomSafImporter {
                     val input = context.contentResolver.openInputStream(sourceUri)
                         ?: error("无法读取所选文件，请确认文件权限有效")
 
-                    input.use { src ->
-                        FileOutputStream(stagedFile).use { dst ->
-                            val buffer = ByteArray(128 * 1024)
-                            while (true) {
-                                val read = src.read(buffer)
-                                if (read <= 0) break
-                                dst.write(buffer, 0, read)
-                            }
-                            dst.fd.sync()
-                        }
-                    }
+                    input.use { stageImage(slot, it, stagedFile) }
 
                     OpenAvmNativeBridge.ensureLoaded().getOrThrow()
                     var candidateFile = stagedFile
@@ -104,6 +138,7 @@ object RomSafImporter {
                         )
                         val expandedBytes = NativeEnvelopeParser.parseExpandedSparseSize(expandEnvelope).getOrThrow()
                         check(expandedBytes > 0L) { "Sparse 镜像展开后体积为零" }
+                        expandedFile.inputStream().use { readImagePrefix(slot, it) }
                         candidateFile = expandedFile
                         report = NativeEnvelopeParser.parseImageInspect(
                             OpenAvmNativeBridge.nativeInspectImagePathJson(candidateFile.absolutePath),
@@ -111,6 +146,7 @@ object RomSafImporter {
                     }
 
                     RomImportValidator.validateFinalImageForSlot(slot, report).getOrThrow()
+                    currentCoroutineContext().ensureActive()
 
                     // POSIX rename 原子覆盖 targetFile，无需提前 delete，保证失败时旧镜像完好无损
                     check(candidateFile.renameTo(targetFile)) {
@@ -122,7 +158,7 @@ object RomSafImporter {
                         localPath = targetFile.absolutePath,
                         report = report,
                     )
-                }
+                }.onFailure { if (it is CancellationException) throw it }
             } finally {
                 if (stagedFile.exists()) stagedFile.delete()
                 if (expandedFile.exists()) expandedFile.delete()

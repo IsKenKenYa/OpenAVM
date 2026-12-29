@@ -1,0 +1,59 @@
+--- a/ukernel/service/src/storage.rs
++++ b/ukernel/service/src/storage.rs
+@@ -195,1 +195,4 @@
++#[path = "apex_fstype.rs"]
++mod apex_fstype;
++
+ #[path = "openavm_vendor.rs"]
+@@ -1436,1 +1439,1 @@
+-    fn payload_of(&self, st: &State, blk: Blk) -> Result<String, i32> {
++    fn payload_of(&self, st: &State, blk: Blk, fstype: &str) -> Result<String, i32> {
+@@ -1456,1 +1459,8 @@
++                    let mut page = [0u8; 4096];
++                    if apex.payload_size < page.len() as u64
++                        || pread(bound.backing.file.fd.as_raw_fd(), &mut page, bound.offset) != Ok(page.len())
++                        || !apex_fstype::matches(&page, fstype)
++                    {
++                        return Err(libc::EINVAL);
++                    }
+                     return Ok(apex.root.clone());
+@@ -1478,1 +1488,2 @@
+-            "fuse" => flags |= ROW_F_FUSE,
++            "fuse" => flags |= ROW_F_FUSE,
++            "erofs" => flags |= ROW_F_EROFS,
+@@ -1596,1 +1607,1 @@
+-        if fstype != "ext4" {
++        if fstype != "ext4" && fstype != "erofs" {
+@@ -1603,1 +1614,2 @@
+-        if st.image && name == "/dev/block/vdc" {
++        if st.image && name == "/dev/block/vdc" {
++            if fstype != "ext4" { return err(libc::EINVAL); }
+@@ -1607,1 +1619,2 @@
+-            if st.dm.exists(minor) && Self::on_vdc(&st, minor) {
++            if st.dm.exists(minor) && Self::on_vdc(&st, minor) {
++                if fstype != "ext4" { return err(libc::EINVAL); }
+@@ -1621,1 +1634,1 @@
+-        let key = match self.payload_of(&st, blk) {
++        let key = match self.payload_of(&st, blk, &fstype) {
+--- a/ukernel/proto/src/lib.rs
++++ b/ukernel/proto/src/lib.rs
+@@ -277,1 +277,2 @@
+-pub const ROW_F_FUSE: u32 = 2048;
++pub const ROW_F_FUSE: u32 = 2048;
++pub const ROW_F_EROFS: u32 = 4096;
+@@ -435,1 +436,2 @@
+-    ("APPOS_ROW_F_FUSE", ROW_F_FUSE as i64),
++    ("APPOS_ROW_F_FUSE", ROW_F_FUSE as i64),
++    ("APPOS_ROW_F_EROFS", ROW_F_EROFS as i64),
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -765,1 +765,2 @@
+-#define APPOS_ROW_F_FUSE 2048U              /* statfs says FUSE_SUPER_MAGIC */
++#define APPOS_ROW_F_FUSE 2048U              /* statfs says FUSE_SUPER_MAGIC */
++#define APPOS_ROW_F_EROFS 4096U
+--- a/loader/shim/fsops.c
++++ b/loader/shim/fsops.c
+@@ -646,1 +646,2 @@
+-           kind==VP_TREE?EXT4_MAGIC_:TMPFS_MAGIC_;
++           kind==VP_TREE && (v.row.flags&APPOS_ROW_F_EROFS)?0xe0f5e1e2L:
++           kind==VP_TREE?EXT4_MAGIC_:TMPFS_MAGIC_;

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# AppOS first stage has already mounted the system-as-root partition.
+# /vendor is a separate, read-only configuration tree, not a block disk.
+/dev/block/vda /system ext4 ro wait,first_stage_mount
+/dev/block/vdc /data ext4 nosuid,nodev,noatime wait,latemount

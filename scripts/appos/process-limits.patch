@@ -1,0 +1,129 @@
+--- a/loader/shim/dispatch.c
++++ b/loader/shim/dispatch.c
+@@ -104,1 +104,2 @@
+-    SHIM_TRAP_IF_EQ(__NR_getrlimit,0,RLIMIT_NOFILE),SHIM_TRAP_IF_EQ(__NR_setrlimit,0,RLIMIT_NOFILE),
++    SHIM_TRAP_IF_EQ(__NR_getrlimit,0,RLIMIT_NOFILE),SHIM_TRAP_IF_EQ(__NR_setrlimit,0,RLIMIT_NOFILE),
++    SHIM_TRAP_IF_EQ(__NR_getrlimit,0,8),
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -110,1 +110,1 @@
+- *   ID_NOFILE  host pid or 0, set, cur, max. RESULT args[1..2] the value before.
++ *   ID_NOFILE  host pid or 0, set, cur, max, resource (0 = NOFILE, 8 = MEMLOCK). RESULT args[1..2] old limits.
+--- a/loader/shim/vfd.c
++++ b/loader/shim/vfd.c
+@@ -1544,1 +1544,1 @@
+-static long nofile_swap(struct shim_call *c, long pid, long next, long old) {
++static long limit_swap(struct shim_call *c, long resource, long pid, long next, long old) {
+@@ -1555,1 +1555,1 @@
+-        long args[6]={host==me?0:host,next!=0,(long)value[0],(long)value[1],0,0};
++        long args[6]={host==me?0:host,next!=0,(long)value[0],(long)value[1],resource,0};
+@@ -1563,1 +1563,1 @@
+-    if(host==me) {
++    if(!resource && host==me) {
+@@ -1571,2 +1571,2 @@
+-/* RLIMIT_MEMLOCK, RLIMIT_NICE, RLIMIT_RTPRIO: init raises them for services (bpfloader's
+- * memlock of 1 GiB, rtprio for audio), which the guest's root may and the App may not
++/* MEMLOCK uses the per-process Guest limits above. Only NICE and RTPRIO
++ * use the bounded host path for limits raised by Guest init
+@@ -1596,1 +1596,1 @@
+-static int raised(long res) { return res==RLIMIT_MEMLOCK_ || res==RLIMIT_NICE_ || res==RLIMIT_RTPRIO_; }
++static int raised(long res) { return res==RLIMIT_NICE_ || res==RLIMIT_RTPRIO_; }
+@@ -1601,3 +1601,4 @@
+-    if(raised(res)) return raise_rlimit(c->args[0]?shim_id_g2h((int)c->args[0]):0,res,c->args[2],c->args[3]);
+-    if(res!=RLIMIT_NOFILE) return shim_sys_pid_args(c);
+-    return nofile_swap(c,(int)c->args[0],c->args[2],c->args[3]);
++    if(res==RLIMIT_MEMLOCK_ && shim_id_on()) return limit_swap(c,res,(int)c->args[0],c->args[2],c->args[3]);
++    if(raised(res)) return raise_rlimit(c->args[0]?shim_id_g2h((int)c->args[0]):0,res,c->args[2],c->args[3]);
++    if(res!=RLIMIT_NOFILE) return shim_sys_pid_args(c);
++    return limit_swap(c,0,(int)c->args[0],c->args[2],c->args[3]);
+@@ -1606,4 +1607,10 @@
+-static long sys_getrlimit(struct shim_call *c) { return nofile_swap(c,0,0,c->args[1]); }
+-static long sys_setrlimit(struct shim_call *c) {
+-    if(raised((int)c->args[0])) return raise_rlimit(0,(int)c->args[0],c->args[1],0);
+-    return nofile_swap(c,0,c->args[1],0);
++static long sys_getrlimit(struct shim_call *c) {
++    if((int)c->args[0]==RLIMIT_MEMLOCK_)
++        return shim_id_on()?limit_swap(c,RLIMIT_MEMLOCK_,0,0,c->args[1]):real(c);
++    return limit_swap(c,0,0,0,c->args[1]);
++}
++static long sys_setrlimit(struct shim_call *c) {
++    if((int)c->args[0]==RLIMIT_MEMLOCK_)
++        return shim_id_on()?limit_swap(c,RLIMIT_MEMLOCK_,0,c->args[1],0):real(c);
++    if(raised((int)c->args[0])) return raise_rlimit(0,(int)c->args[0],c->args[1],0);
++    return limit_swap(c,0,0,c->args[1],0);
+--- a/ukernel/service/src/identity.rs
++++ b/ukernel/service/src/identity.rs
+@@ -69,1 +69,1 @@
+-    nofile: [u64; 2],
++    limits: limits::Limits,
+@@ -115,1 +115,1 @@
+-    pub nofile: [u64; 2],
++    pub limits: limits::Limits,
+@@ -189,1 +189,1 @@
+-            return Admitted { cred: self.intern(Cred::init()), nofile: NOFILE_INIT, known: false, replaces: 0, ns: None };
++            return Admitted { cred: self.intern(Cred::init()), limits: limits::Limits::new(NOFILE_INIT), known: false, replaces: 0, ns: None };
+@@ -193,1 +193,1 @@
+-            return Admitted { cred, nofile: parent.nofile(), known: false, replaces: 0, ns: Some(parent.ns()) };
++            return Admitted { cred, limits: parent.limits(), known: false, replaces: 0, ns: Some(parent.ns()) };
+@@ -197,2 +197,2 @@
+-            Some(proc) => Some((proc.gen, proc.exec_cred(), proc.exec_file(), proc.nofile(), proc.ns())),
+-            None => self.find_gone(host, replaces).map(|g| (g.gen, g.cred, g.file, g.nofile, g.ns)),
++            Some(proc) => Some((proc.gen, proc.exec_cred(), proc.exec_file(), proc.limits(), proc.ns())),
++            None => self.find_gone(host, replaces).map(|g| (g.gen, g.cred, g.file, g.limits, g.ns)),
+@@ -200,2 +200,2 @@
+-        if let Some((gen, cred, file, nofile, ns)) = old {
+-            return Admitted { cred: self.after_exec(cred, &file), nofile, known: true, replaces: gen, ns: Some(ns) };
++        if let Some((gen, cred, file, limits, ns)) = old {
++            return Admitted { cred: self.after_exec(cred, &file), limits, known: true, replaces: gen, ns: Some(ns) };
+@@ -206,1 +206,1 @@
+-        Admitted { cred, nofile: NOFILE_INIT, known: false, replaces: 0, ns: parent.map(|p| p.ns()) }
++        Admitted { cred, limits: parent.map_or_else(|| limits::Limits::new(NOFILE_INIT), |p| p.limits()), known: false, replaces: 0, ns: parent.map(|p| p.ns()) }
+@@ -248,1 +248,1 @@
+-                nofile: proc.nofile(),
++                limits: proc.limits(),
+@@ -343,1 +343,3 @@
+-pub const NOFILE_INIT: [u64; 2] = [1024, 4096];
++pub const NOFILE_INIT: [u64; 2] = [1024, 4096];
++#[path = "openavm_limits.rs"]
++pub(crate) mod limits;
+@@ -717,1 +719,1 @@
+-    let [target, set, cur, max, ..] = call.args;
++    let [target, set, cur, max, resource, _] = call.args;
+@@ -731,7 +733,8 @@
+-    let was = proc.nofile();
+-    if set != 0 {
+-        if max as u64 > was[1] && !me.capable(cred::CAP_SYS_RESOURCE) {
+-            return err(cred::EPERM);
+-        }
+-        proc.set_nofile([cur as u64, max as u64]);
+-    }
++    let Ok(mut limits) = proc.limits.lock() else { return err(libc::EIO) };
++    let was = match limits.swap(resource, (set != 0).then_some([cur as u64, max as u64]),
++                                me.capable(cred::CAP_SYS_RESOURCE)) {
++        Ok(old) => old,
++        Err(limits::LimitError::Invalid) => return err(libc::EINVAL),
++        Err(limits::LimitError::Denied) => return err(cred::EPERM),
++    };
++    drop(limits);
+--- a/ukernel/service/src/instance.rs
++++ b/ukernel/service/src/instance.rs
+@@ -49,1 +49,1 @@
+-    nofile: Mutex<[u64; 2]>,
++    pub(crate) limits: Mutex<crate::identity::limits::Limits>,
+@@ -107,7 +107,3 @@
+-    pub fn nofile(&self) -> [u64; 2] {
+-        *self.nofile.lock().expect("nofile")
+-    }
+-
+-    pub fn set_nofile(&self, value: [u64; 2]) {
+-        *self.nofile.lock().expect("nofile") = value;
+-    }
++    pub(crate) fn limits(&self) -> crate::identity::limits::Limits {
++        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
++    }
+@@ -265,1 +261,1 @@
+-            nofile: Mutex::new(start.nofile),
++            limits: Mutex::new(start.limits),
+@@ -526,1 +522,1 @@
+-    let nofile = proc.nofile();
++    let nofile = proc.limits().nofile;

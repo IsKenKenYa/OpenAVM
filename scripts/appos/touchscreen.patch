@@ -1,0 +1,30 @@
+--- a/service/src/evdev.rs
++++ b/service/src/evdev.rs
+@@ -191 +191,7 @@
++// The bound ImageView reports absolute screen positions. Without
++// INPUT_PROP_DIRECT, Android routes this device through pointer gestures.
++fn properties(index: u32) -> u64 {
++    if index == TOUCH { 1 << 1 } else { 0 }
++}
++
+ fn proc_text() -> String {
+@@ -197,2 +203,2 @@
+-             N: Name=\"{}\"\nP: Phys={}\nS: Sysfs={}\nU: Uniq={}\nH: Handlers={} \nB: PROP=0\nB: EV={:x}\n",
+-            d.name, d.phys, d.sysfs, d.uniq.unwrap_or(""), d.handlers, d.ev));
++             N: Name=\"{}\"\nP: Phys={}\nS: Sysfs={}\nU: Uniq={}\nH: Handlers={} \nB: PROP={:x}\nB: EV={:x}\n",
++            d.name, d.phys, d.sysfs, d.uniq.unwrap_or(""), d.handlers, properties(d.index), d.ev));
+@@ -640 +646 @@
+-            (2, 0x09, size) => return copy_reply(mem, arg, &[0; 8], size),
++            (2, 0x09, size) => return copy_reply(mem, arg, &properties(d.index).to_le_bytes(), size),
+@@ -947,3 +953,3 @@
+             "H: Handlers=event1 \n",
+-            "B: PROP=0\n",
++            "B: PROP=2\n",
+             "B: EV=2b\n",
+@@ -1001,2 +1007,6 @@
+         assert_eq!(mem.bytes(16, 27), b"virtio_input_multi_touch_1\0");
++        assert_eq!(c.control(&mem, cmd(2, 9, 8), 16), Ok(8));
++        assert_eq!(mem.bytes(16, 8), 2u64.to_le_bytes());
++        assert_eq!(properties(GPIO_KEYS), 0);
++        assert_eq!(properties(KEYBOARD), 0);
+         let gpio = client(&input, GPIO_KEYS);

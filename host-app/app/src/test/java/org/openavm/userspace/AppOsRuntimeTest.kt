@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppOsRuntimeTest {
+    @Test fun everyStageUsesTheSameSlotAndOnlyStoreSeesPreparationIdentity() {
+        val ota = AppOsSource.Ota("e2e27012-d6cc-4013-b6fc-47213de2167b")
+        assertTrue(ota.image == "no_backup/ota-images/ready/system.img")
+        assertTrue(AppOsSource.Gsi.image == "files/images/system-gsi.img")
+        for (stage in listOf("loader", "store", "linker", "secilc", "boot-link", "init")) {
+            val original = AppOsRuntime.launchEnvironment(stage, false)
+            val alternate = AppOsRuntime.launchEnvironment(stage, false, source = ota)
+            assertTrue(original["APPOS_GUEST_DIR"] == "no_backup/appos-guest")
+            assertTrue(alternate["APPOS_GUEST_DIR"] == "no_backup/appos-ota")
+            assertFalse("OPENAVM_PREPARED_ID" in original)
+            assertTrue(alternate["OPENAVM_PREPARED_ID"] == if (stage == "store") ota.id else null)
+        }
+    }
+
+    @Test fun sessionsAreExclusiveAndFailuresReleaseTheSlot() {
+        val nested = runCatching {
+            AppOsRuntime.exclusiveSession {
+                AppOsRuntime.exclusiveSession { true }
+            }
+        }
+        assertTrue(nested.exceptionOrNull() is IllegalStateException)
+        assertTrue(AppOsRuntime.exclusiveSession { true })
+    }
+
+    @Test fun regionalProbeRequiresBothInternetAndAnExplicitSelection() {
+        val key = "OPENAVM_REGION_PROBE"
+        assertTrue(AppOsRuntime.launchEnvironment("init", true, true)[key] == "cn")
+        assertFalse(key in AppOsRuntime.launchEnvironment("init", true))
+        assertFalse(key in AppOsRuntime.launchEnvironment("init", false, true))
+        assertFalse(key in AppOsRuntime.launchEnvironment("store", true, true))
+    }
+
+    @Test fun networkIsLimitedToOneExplicitInit() {
+        val key = "APPOS_GUEST_NET"
+        assertTrue(AppOsRuntime.launchEnvironment("init", true)[key] == "1")
+        assertFalse(key in AppOsRuntime.launchEnvironment("init", false))
+        for (stage in listOf("", "prepare", "unpack", "init-check", "policy")) {
+            assertFalse(key in AppOsRuntime.launchEnvironment(stage, true))
+        }
+    }
+
+    @Test fun networkReceiptsNeverRecordQueries() {
+        val answer = "appos-kernel: openavm-dns: ndk-answer"
+        val failure = "appos-kernel: openavm-dns: ndk-failure"
+        val raw = listOf("$answer example.com", "guest: $answer", answer, answer, failure, "$failure 10.0.2.3")
+        val log = raw.joinToString("\n")
+        assertTrue(AppOsRuntime.bootRecord.findAll(log).map { it.value }.toList() == listOf(answer, answer, failure))
+        assertTrue(AppOsRuntime.displayEvents(log, "a".repeat(32)) ==
+            listOf("openavm-dns: ndk-answer", "openavm-dns: ndk-failure"))
+    }
+
+    @Test fun renderReleaseReceiptMustBeAnExactKernelRecord() {
+        val event = "Guest DRM render handle released"
+        val line = "appos-kernel: $event"
+        val log = listOf("unrelated $line", line, "$line handle=123", event).joinToString("\n")
+        assertTrue(AppOsRuntime.bootRecord.findAll(log).map { it.value }.toList() == listOf(line))
+        assertTrue(AppOsRuntime.displayEvents(log, "b".repeat(32)) == listOf(event))
+    }
+
+    @Test fun lateGraphicsFailuresHaveTheirOwnBoundAndCannotIncludeGuestText() {
+        val nav = "appos-kernel: Guest navigation key queued"
+        val failures = listOf("create", "import", "export", "map").map {
+            "appos-kernel: Guest DRM failure op=$it errno=12 used=201326592 bytes=0"
+        }
+        val create = failures.first().replace("bytes=0", "bytes=3031040")
+        val malformed = listOf(
+            "$create detail", "prefix $create", create.replace("create", "other"),
+            create.replace("errno=12", "errno=0"), create.replace("bytes=3031040", "bytes=100000000"),
+            create.replace("used=201326592", "used=-1"),
+        )
+        for (line in malformed) assertFalse(AppOsRuntime.bootRecord.containsMatchIn(line))
+        for (line in failures + create) assertTrue(AppOsRuntime.bootRecord.matches(line))
+        val log = List(30) { nav } + malformed + create + failures + List(20) { create }
+        val events = AppOsRuntime.displayEvents(log.joinToString("\n"), "a".repeat(32))
+        assertTrue(events.size == 32)
+        assertTrue(events.drop(20) == (listOf(create) + failures + List(7) { create })
+            .map { it.removePrefix("appos-kernel: ") })
+    }
+
+    @Test fun keyLogsAcceptOnlyKnownQueueReceipts() {
+        val marker = "Guest navigation key queued"
+        val wake = "Guest wake key queued"
+        val log = listOf(
+            "appos-kernel: $marker",
+            "appos-kernel: $wake",
+            "appos-kernel: $wake 143",
+            "appos-kernel: Guest wake key completed",
+            "appos-kernel: $marker 172",
+            "appos-kernel: Guest unknown key queued",
+        ).joinToString("\n")
+        assertTrue(AppOsRuntime.displayEvents(log, "a".repeat(32)) == listOf(marker, wake))
+    }
+
+    @Test fun displayEvidenceMustBeBoundedAndSpecificToOneRun() {
+        val run = "12345678-90ab-cdef-1234-567890abcdef"
+        val token = run.replace("-", "")
+        val frame = "width=1024 height=768 format=1 color=1 bytes=3145744 sha256=" + "a".repeat(64)
+        val event = "appos-kernel: preview $token $frame"
+        val complete = "[    8.102423] init: processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1234)"
+        val log = listOf(event, event.replace(token, "0".repeat(32)), "$event other", "sys.boot_completed=1",
+            "appos-kernel: touch channel attached", complete, complete.replace("=1", "=0")).joinToString("\n")
+        assertTrue(AppOsRuntime.displayEvents(log, run) == listOf("preview $frame", "touch channel attached",
+            "init action sys.boot_completed=1"))
+        assertTrue(AppOsRuntime.displayEvents(List(30) { event }.joinToString("\n"), run).size == 20)
+    }
+
+    @Test fun requiresPolicyLoadAndOrderedNativeReceipt() {
+        val load = "[    0.402000] init: Loading SELinux policy"
+        val trusted = "appos-kernel: selinux: verified v33 MLS bytes=889797 allow=1 deny=1"
+        val second = "[    0.510000] init: init second stage started!"
+        val accepted = "$load\n$trusted"
+        assertTrue(AppOsRuntime.bootStep(accepted) == AppOsRuntime.BootStep.POLICY)
+        assertTrue(AppOsRuntime.bootStep("$accepted\n$second") == AppOsRuntime.BootStep.SECOND_STAGE)
+        assertTrue(AppOsRuntime.bootStep("$second\n$accepted") == AppOsRuntime.BootStep.POLICY)
+        for (bad in listOf(trusted, "$trusted\n$load", "$accepted\n$trusted", "$load\ninit: $trusted",
+            accepted.replace("deny=1", "deny=0"), accepted.replace("889797", "886453"))) {
+            assertTrue(AppOsRuntime.bootStep(bad) == AppOsRuntime.BootStep.NO_REPORT)
+        }
+        val reject = "appos-kernel: selinux: policy validation failed errno=13"
+        assertTrue(AppOsRuntime.bootStep("$accepted\n$reject\n$second") == AppOsRuntime.BootStep.REJECTED)
+    }
+
+    private fun output(text: String) = GuestOutput(0, text, false)
+
+    @Test fun requiresExecAndARealTrapFromThisLoader() {
+        val boot = """{"check":"M1-01","case":"boot","result":"pass","detail":{"argv0_ok":1,"entry_ok":1,"phdr_ok":1,"argc":1,"at_pagesz":4096}}"""
+        val probe = """{"check":"M5-12","case":"selfcheck","result":"pass","detail":{"stub":1,"errno":38,"trapped":1,"at_pagesz":4096,"image":${0x5a00000000L}}}"""
+        val ok = output("$boot\n$probe\n")
+        assertTrue(AppOsRuntime.checkedLoader(ok))
+        assertFalse(AppOsRuntime.checkedLoader(output(probe)))
+        assertFalse(AppOsRuntime.checkedLoader(output(ok.output.replace("4096", "16384"))))
+        assertFalse(AppOsRuntime.checkedLoader(output(ok.output.replace("trapped\":1", "trapped\":0"))))
+        assertFalse(AppOsRuntime.checkedLoader(ok.copy(timedOut = true)))
+    }
+
+    @Test fun matchesCreatedOrReverifiedStoreOnly() {
+        val line = "OPENAVM_APPOS_STORE_V1 build=DP11.261030.003 apex=44 created="
+        for (flag in 0..1) assertTrue(AppOsRuntime.checkedStore(output("$line$flag\n")))
+        assertFalse(AppOsRuntime.checkedStore(output(line + "2")))
+        assertFalse(AppOsRuntime.checkedStore(output(line.replace("44", "43") + "1")))
+        assertFalse(AppOsRuntime.checkedStore(output(line + "1").copy(exitCode = 1)))
+    }
+
+    @Test fun android17BootstrapHelpUsesProgramAndIsNotDependencyEvidence() {
+        val help = output("Usage: /system/bin/bootstrap/linker64 [--list] PROGRAM [ARGS-FOR-PROGRAM...]\nPT_INTERP\n")
+        assertTrue(AppOsRuntime.checkedLinker(help))
+        assertFalse(AppOsRuntime.checkedLinker(help.copy(exitCode = 1)))
+        assertFalse(AppOsRuntime.checkedLinker(output(help.output.replace("bootstrap/", ""))))
+        assertFalse(AppOsRuntime.checkedInitLibraries(help))
+    }
+
+    @Test fun initMustResolveEveryLibraryOnceFromItsExpectedDirectory() {
+        val names = "base bootloader_message cutils ext4_utils fs_mgr gsi log logwrap lp processgroup " +
+            "processgroup_setup selinux unwindstack utils vendorsupport c++ c m dl z ext2_uuid crypto crypto_utils sparse jsoncpp lzma"
+        val deps = names.split(' ').map {
+            val path = if (it in listOf("c", "m", "dl")) "bootstrap/" else ""
+            "lib$it.so => /system/lib64/${path}lib$it.so (0x10)"
+        }
+        val listing = "linux-vdso.so.1 => [vdso] (0x1)\n" + deps.joinToString("\n")
+        assertTrue(AppOsRuntime.checkedInitLibraries(output(listing)))
+        assertFalse(AppOsRuntime.checkedInitLibraries(output(listing.replace(deps[0], deps[1]))))
+        assertFalse(AppOsRuntime.checkedInitLibraries(output(listing.replace("bootstrap/", ""))))
+        assertFalse(AppOsRuntime.checkedInitLibraries(output(listing).copy(timedOut = true)))
+    }
+}

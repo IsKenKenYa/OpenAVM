@@ -1,0 +1,21 @@
+--- a/unpack/src/lib.rs
++++ b/unpack/src/lib.rs
+@@ -13,1 +13,2 @@
++#[cfg(unix)]
+ pub mod install;
+--- a/unpack/src/apex.rs
++++ b/unpack/src/apex.rs
+@@ -258,1 +258,1 @@
+-                && e.p.starts_with("/system/apex/")
++                && (e.p.starts_with("/system/apex/") || e.p.starts_with("/system/system_ext/apex/"))
+@@ -271,3 +271,7 @@
+-            Ext4::open(&mut File::open(&stage)?)?
+-                .extract(store, &root, "apex")
+-                .map_err(|e| bad(format!("{root}: {e}")))?;
++            let mut payload = File::open(&stage)?;
++            let magic = u32le(&read_at(&mut payload, 1024, 4)?, 0)?;
++            if magic == 0xe0f5e1e2 {
++                crate::erofs::Erofs::open(&mut payload)?.extract(store, &root, "apex")
++            } else {
++                Ext4::open(&mut payload)?.extract(store, &root, "apex")
++            }.map_err(|e| bad(format!("{root}: {e}")))?;

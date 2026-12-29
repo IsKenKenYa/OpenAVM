@@ -1,0 +1,93 @@
+--- a/loader/shim/dispatch.c
++++ b/loader/shim/dispatch.c
+@@ -76,1 +76,2 @@
+-    SHIM_TRAP_IF_EQ(__NR_getsockopt,2,62),
++    SHIM_TRAP_IF_EQ(__NR_getsockopt,2,62),
++    SHIM_TRAP_IF_EQ(__NR_getsockopt,1,1),   /* SOL_SOCKET: Android optnames exceed trap encoding */
+--- a/loader/shim/sockopt.c
++++ b/loader/shim/sockopt.c
+@@ -25,1 +25,2 @@
+-#define SOL_SOCKET_ 1
++#define SOL_SOCKET_ 1
++#define ANDROID_NETD_OPTION_ 0x0ad01d01
+@@ -57,1 +58,2 @@
+-        case SO_ERROR_: case SO_PROTOCOL_: case SO_DOMAIN_: return !set;
++        case ANDROID_NETD_OPTION_:
++        case SO_ERROR_: case SO_PROTOCOL_: case SO_DOMAIN_: return !set;
+@@ -90,1 +92,2 @@
+-    long n=shim_standin_call(c,APPOS_SOCK_GETOPT,-1,s,level,arg,optval,0);
++    int fd=(level==SOL_SOCKET_ || level==SOL_TCP_) && optname==ANDROID_NETD_OPTION_?(int)c->args[0]:-1;
++    long n=shim_standin_call(c,APPOS_SOCK_GETOPT,fd,s,level,arg,optval,0);
+@@ -110,1 +113,2 @@
+-    return shim_standin_call(c,APPOS_SOCK_OPT,-1,s,level,arg,optval,0);
++    int fd=level==SOL_TCP_ && optname==ANDROID_NETD_OPTION_?(int)c->args[0]:-1;
++    return shim_standin_call(c,APPOS_SOCK_OPT,fd,s,level,arg,optval,0);
+--- a/ukernel/service/src/bpf.rs
++++ b/ukernel/service/src/bpf.rs
+@@ -814,1 +814,3 @@
+-pub(crate) mod openavm_ubpf;
++pub(crate) mod openavm_ubpf;
++#[path = "openavm_sockops.rs"]
++pub(crate) mod sockops;
+--- a/ukernel/service/src/bpf_io.rs
++++ b/ukernel/service/src/bpf_io.rs
+@@ -113,1 +113,5 @@
+-impl Bpf {
++impl Bpf {
++    pub(crate) fn socket_hook(&self, kind: u32) -> Result<Option<bpf::sockops::Hook>, i32> {
++        self.table.lock().map_err(|_| libc::EIO)?.socket_hook(kind)
++    }
++
+--- a/ukernel/service/src/sockrec.rs
++++ b/ukernel/service/src/sockrec.rs
+@@ -156,1 +156,2 @@
+-pub struct SockRec {
++pub struct SockRec {
++    pub(crate) android_storage: Option<crate::bpf::sockops::Storage>,
+@@ -196,1 +197,2 @@
+-        Ok(SockRec {
++        Ok(SockRec {
++            android_storage: None,
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -394,1 +394,10 @@
+-        self.recs.lock().expect("socket records").insert(key, rec, &ProcFds, Instant::now());
++        let mut rec = rec;
++        let hook = call.inst().bpf.socket_hook(crate::bpf::BPF_CGROUP_INET_SOCK_CREATE);
++        if let Err(e) = hook.and_then(|h| match h {
++            Some(h) => h.run(call, &mut rec, Some(&standin), 0, 0, 0).map(|_| ()),
++            None => Ok(()),
++        }) {
++            eprintln!("appos-kernel: inet_create errno={e}");
++            return err(e);
++        }
++        self.recs.lock().expect("socket records").insert(key, rec, &ProcFds, Instant::now());
+@@ -937,1 +946,9 @@
+-        let relayed = sockrec::opt_set(rec, level, optname, &value)?
++        if level == libc::IPPROTO_TCP && optname == crate::bpf::sockops::TCP_OPTION {
++            let fd = call.take_fd().ok_or(libc::EBADF)?;
++            if fd_key(&fd)? != key { return Err(libc::EBADF); }
++            let h = call.inst().bpf.socket_hook(crate::bpf::BPF_CGROUP_SETSOCKOPT)?.ok_or(libc::ENOPROTOOPT)?;
++            let r = h.run(call, rec, None, level, len as i32, value.first().copied().unwrap_or_default());
++            eprintln!("appos-kernel: setsockopt android level={level} len={len} errno={}", r.as_ref().err().copied().unwrap_or_default());
++            return r.map(|_| 0);
++        }
++        let relayed = sockrec::opt_set(rec, level, optname, &value)?
+@@ -956,1 +973,16 @@
+-        if level == sockrec::SOL_SOCKET && optname == sockrec::SO_ERROR {
++        let tcp = level == libc::IPPROTO_TCP && optname == crate::bpf::sockops::TCP_OPTION;
++        if tcp || (level == sockrec::SOL_SOCKET && optname == crate::bpf::sockops::DROP_REASON) {
++            if standin.is_none() { return Err(libc::EBADF); }
++            let result = call.inst().bpf.socket_hook(crate::bpf::BPF_CGROUP_GETSOCKOPT)
++                .and_then(|h| h.ok_or(libc::ENOPROTOOPT))
++                .and_then(|h| {
++                    let mut recs = self.recs.lock().map_err(|_| libc::EIO)?;
++                    let rec = recs.get_mut(key).ok_or(libc::ENOTSOCK)?;
++                    h.run(call, rec, None, level, len as i32, 0)
++                });
++            eprintln!("appos-kernel: getsockopt android level={level} len={len} errno={}", result.as_ref().err().copied().unwrap_or_default());
++            let width = if tcp { 1 } else { 8 };
++            call.write_mem(call.args[5] as u64, &result?.to_ne_bytes()[..width]).map_err(|e| (-e) as i32)?;
++            return Ok(width as i64);
++        }
++        if level == sockrec::SOL_SOCKET && optname == sockrec::SO_ERROR {

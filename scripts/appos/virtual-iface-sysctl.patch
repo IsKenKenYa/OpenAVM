@@ -1,0 +1,14 @@
+--- a/ukernel/service/src/sysctl.rs
++++ b/ukernel/service/src/sysctl.rs
+@@ -360,8 +360,4 @@
+-    // netd enumerates the host network interfaces; their controls still hold guest values.
++    // Match Net::new() and /sys/class/net even when the phone has no Ethernet.
++    // Guest netd must not depend on (or enumerate) physical interface names.
+     for family in ["ipv4", "ipv6"] {
+-        let mut interfaces = vec!["all".to_owned(), "default".to_owned(), "lo".to_owned()];
+-        if let Ok(entries) = std::fs::read_dir(format!("/proc/sys/net/{family}/conf")) {
+-            interfaces.extend(entries.flatten().filter_map(|e| e.file_name().into_string().ok()));
+-        }
+-        interfaces.sort(); interfaces.dedup();
+-        for iface in interfaces {
++        for iface in ["all", "default", "eth0", "lo"] {

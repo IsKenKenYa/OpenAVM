@@ -1,0 +1,73 @@
+--- a/ukernel/proto/src/lib.rs
++++ b/ukernel/proto/src/lib.rs
+@@ -163,1 +163,2 @@
+-pub const SOCK_GETOPT: i64 = 10;
++pub const SOCK_GETOPT: i64 = 10;
++pub const SOCK_SYNC_READERS: i64 = 11;
+@@ -423,1 +424,2 @@
+-    ("APPOS_SOCK_GETOPT", SOCK_GETOPT),
++    ("APPOS_SOCK_GETOPT", SOCK_GETOPT),
++    ("APPOS_SOCK_SYNC_READERS", SOCK_SYNC_READERS),
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -744,1 +744,2 @@
+-#define APPOS_SOCK_GETOPT 10L
++#define APPOS_SOCK_GETOPT 10L
++#define APPOS_SOCK_SYNC_READERS 11L  /* wait for the Guest instance network BPF readers */
+--- a/ukernel/service/src/bpf_io.rs
++++ b/ukernel/service/src/bpf_io.rs
+@@ -55,1 +55,5 @@
+-pub struct Bpf {
++#[path = "openavm_net_readers.rs"]
++mod readers;
++
++pub struct Bpf {
++    pub(crate) readers: readers::Readers,
+@@ -127,1 +131,2 @@
+-            table: Mutex::new(bpf::Table::new(possible_cpus())),
++            table: Mutex::new(bpf::Table::new(possible_cpus())),
++            readers: readers::Readers::default(),
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -367,1 +367,8 @@
+-            appos_proto::SOCK_OPEN => return self.sock_open(call),
++            appos_proto::SOCK_OPEN => return self.sock_open(call),
++            appos_proto::SOCK_SYNC_READERS => {
++                let cred = crate::identity::caller(call);
++                if cred.euid != 1000 || &*cred.sec.current != "u:r:system_server:s0" {
++                    return err(libc::EACCES);
++                }
++                call.inst().bpf.readers.synchronize().map(|_| 0).map_err(|_| libc::EIO)
++            }
+--- a/loader/shim/dispatch.c
++++ b/loader/shim/dispatch.c
+@@ -53,1 +53,2 @@
+-    SHIM_TRAP_IF_EQ(__NR_socket,0,16),          /* AF_NETLINK: fsops.c */
++    SHIM_TRAP_IF_EQ(__NR_socket,0,16),          /* AF_NETLINK: fsops.c */
++    SHIM_TRAP_IF_EQ(__NR_socket,0,15),          /* PF_KEY: never open the host key socket */
+--- a/loader/shim/net.c
++++ b/loader/shim/net.c
+@@ -259,1 +259,22 @@
+-    if(family==AF_PACKET_) { *out=-EACCES; return 1; }
++    if(family==AF_PACKET_) { *out=-EACCES; return 1; }
++    if(family==15) {
++        /* Android's network stats JNI opens then immediately closes a
++         * PF_KEY v2 socket for a grace period. Wait at open in the Guest,
++         * then return an already disconnected endpoint. No key operations
++         * are supported, and no descriptor can reach the host network. */
++        *out=-EACCES;
++        if(!shim_view_on() || type!=(SOCK_RAW_|SOCK_CLOEXEC_) || proto!=2) return 1;
++        long args[6]={APPOS_SOCK_SYNC_READERS,0,0,0,0,0};
++        struct shim_reply reply={.send_fd=-1,.recv_fd=-1};
++        long r=shim_service_request(c,APPOS_NR_SOCK,args,&reply);
++        if(r<0) { *out=r; return 1; }
++        int sv[2];
++        r=s4(socketpair,AF_UNIX_,SOCK_STREAM_|SOCK_CLOEXEC_,0,sv);
++        if(r<0) { *out=r; return 1; }
++        s1(close,sv[1]);
++        if((unsigned long)sv[0]>=SHIM_VFD_BAND) {
++            s1(close,sv[0]);
++            *out=-EMFILE;
++        } else *out=sv[0];
++        return 1;
++    }

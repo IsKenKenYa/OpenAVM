@@ -1,0 +1,180 @@
+--- a/ukernel/service/src/netlink.rs
++++ b/ukernel/service/src/netlink.rs
+@@ -107,7 +107,7 @@ const SIOCGIFNAME: u32 = 0x8910;
+ const SIOCGIFFLAGS: u32 = 0x8913;
+ const SIOCSIFFLAGS: u32 = 0x8914;
+ const SIOCGIFADDR: u32 = 0x8915;
+-const SIOCSIFADDR: u32 = 0x8916;
++pub const SIOCSIFADDR: u32 = 0x8916;
+ const SIOCGIFDSTADDR: u32 = 0x8917;
+ const SIOCSIFDSTADDR: u32 = 0x8918;
+ const SIOCGIFBRDADDR: u32 = 0x8919;
+@@ -544,6 +544,40 @@ impl Net {
+             .collect()
+     }
+ 
++    /// netd clears the interface's primary IPv4 address before adding the
++    /// replacement with RTM_NEWADDR. Use the same delete path as rtnetlink,
++    /// including secondary-address handling and connected route reconciliation.
++    fn configure_eth0(&mut self, cmd: u32, ifr: &[u8; IFREQ_SIZE]) -> Result<bool, i32> {
++        let n = self.links.iter().position(|l| l.name == "eth0").ok_or(libc::ENODEV)?;
++        if cmd == SIOCSIFFLAGS {
++            let flags = u32::from(u16_at(ifr, 16));
++            if (flags ^ self.links[n].flags) & (u32::from(u16::MAX) & !UP) != 0 {
++                return Err(libc::EOPNOTSUPP);
++            }
++            let previous = self.address_routes();
++            self.links[n].set_up(flags & UP != 0);
++            self.sync_address_routes(previous);
++            return Ok(false);
++        }
++        if u16_at(ifr, 16) != u16::from(INET) {
++            return Err(libc::EINVAL);
++        }
++        if ifr[20..24] != [0; 4] {
++            return Err(libc::EOPNOTSUPP);
++        }
++        let index = self.links[n].index as u32;
++        let Some(addr) = self.addrs.iter().find(|a| a.family == INET && a.index == index && a.label == "eth0") else {
++            return Ok(false);
++        };
++        let mut payload = vec![INET, addr.prefix, 0, 0];
++        payload.extend_from_slice(&index.to_le_bytes());
++        attr(&mut payload, IFA_LOCAL, &addr.local[..4]);
++        attr(&mut payload, IFA_LABEL, b"eth0\0");
++        let raw = message(DELADDR, 0, 0, 0, &payload);
++        self.addr_input(&Request { raw: &raw, kind: DELADDR, flags: 0, seq: 0 })?;
++        Ok(false)
++    }
++
+     /// M7-03: an interface ioctl on a guest socket of `family` (proto.h, NET_IFREQ), with
+     /// `ifr` the guest's `struct ifreq` as read. Ok(true) when the kernel copies the struct
+     /// back. The links are this table's, never the host's: netd's if_nametoindex("eth0")
+@@ -554,8 +588,16 @@ impl Net {
+     /// _INDEX, _TXQLEN, _HWADDR) for any family, and devinet_ioctl's (SIOCGIFADDR,
+     /// _BRDADDR, _NETMASK, _DSTADDR) for AF_INET. A change (SIOCS*, routes, ARP, multicast,
+     /// bonding, bridges, hardware stamps, device-private) is EPERM without CAP_NET_ADMIN and
+-    /// otherwise EOPNOTSUPP: not modelled, and never the host's. SIOCGIFCONF is `ifconf`.
+-    pub fn ifreq(&self, cmd: u32, family: u16, admin: bool, ifr: &mut [u8; IFREQ_SIZE]) -> Result<bool, i32> {
++    /// otherwise EOPNOTSUPP except virtual eth0 IPv4 clear and IFF_UP. SIOCGIFCONF is `ifconf`.
++    pub fn ifreq(&mut self, cmd: u32, family: u16, admin: bool, ifr: &mut [u8; IFREQ_SIZE]) -> Result<bool, i32> {
++        if family == u16::from(INET) && matches!(cmd, SIOCSIFADDR | SIOCSIFFLAGS)
++            && ifr.starts_with(b"eth0\0")
++        {
++            if !admin {
++                return Err(libc::EPERM);
++            }
++            return self.configure_eth0(cmd, ifr);
++        }
+         if family == u16::from(INET) {
+             if let Some(r) = self.devinet_ioctl(cmd, admin, ifr) {
+                 return r;
+@@ -861,13 +903,7 @@ impl Net {
+         let change = u32_at(p, 12);
+         // ifi_change == 0 is the legacy full-flags operation.
+         if (u32_at(p, 8) != 0 || change != 0) && (change == 0 || change & UP != 0) {
+-            if u32_at(p, 8) & UP != 0 {
+-                l.flags |= UP | RUNNING | LOWER_UP;
+-                l.operstate = if l.flags & LOOPBACK != 0 { 0 } else { 6 };
+-            } else {
+-                l.flags &= !(UP | RUNNING | LOWER_UP);
+-                l.operstate = 2;
+-            }
++            l.set_up(u32_at(p, 8) & UP != 0);
+         }
+         self.sync_address_routes(previous);
+         Ok(Reply::Complete(None))
+@@ -875,6 +911,16 @@ impl Net {
+ }
+ 
+ impl Link {
++    fn set_up(&mut self, up: bool) {
++        if up {
++            self.flags |= UP | RUNNING | LOWER_UP;
++            self.operstate = if self.flags & LOOPBACK != 0 { 0 } else { 6 };
++        } else {
++            self.flags &= !(UP | RUNNING | LOWER_UP);
++            self.operstate = 2;
++        }
++    }
++
+     fn encode(&self, req: &Request<'_>, from: &Sender, flags: u16) -> Vec<u8> {
+         let mut b = vec![0; 16];
+         b[2..4].copy_from_slice(&self.kind.to_le_bytes());
+@@ -2690,7 +2736,7 @@ mod tests {
+ 
+     #[test]
+     fn ifreq_is_the_instance_links() {
+-        let net = Net::new();
++        let mut net = Net::new();
+         let unix = 1;
+         // SIOCGIFINDEX, as if_nametoindex asks it; an alias is its device; unknown ENODEV.
+         for (name, index) in [("lo", 1), ("eth0", 2), ("eth0:1", 2)] {
+@@ -2746,9 +2792,55 @@ mod tests {
+         assert_eq!(net.ifreq(SIOCGIFADDR, INET6 as u16, false, &mut ifr("eth0")), Err(libc::ENOTTY));
+     }
+ 
++    #[test]
++    fn netd_clears_only_virtual_eth0_ipv4_before_provisioning() {
++        let mut net = Net::new();
++        let inet = u16::from(INET);
++        let mut b = ifr("eth0");
++        b[16..18].copy_from_slice(&inet.to_le_bytes());
++        assert_eq!(net.ifreq(SIOCSIFADDR, inet, false, &mut b), Err(libc::EPERM));
++        b[20] = 10;
++        assert_eq!(net.ifreq(SIOCSIFADDR, inet, true, &mut b), Err(libc::EOPNOTSUPP));
++        assert_eq!(net.ifreq(SIOCSIFADDR, inet, true, &mut ifr("lo")), Err(libc::EOPNOTSUPP));
++        assert_eq!(net.ifreq(SIOCSIFADDR, inet, true, &mut ifr("eth0")), Err(libc::EINVAL));
++        b[20] = 0;
++        let count = net.addrs.len();
++        for _ in 0..2 {
++            assert_eq!(net.ifreq(SIOCSIFADDR, inet, true, &mut b), Ok(false));
++            assert_eq!(net.ethernet_source(), None);
++            assert_eq!(net.ifreq(SIOCGIFADDR, inet, false, &mut ifr("eth0")), Err(libc::EADDRNOTAVAIL));
++            assert_eq!(net.addrs.len(), count - 1);
++            assert!(!net.routes.values().flatten().any(|r| r.family == INET && r.oif == 2));
++        }
++        let payload = address_payload(INET, &[10, 0, 2, 15], 24, 2);
++        error(&send(&mut net, &request(NEWADDR, ACK, &payload)), 0);
++        assert_eq!(net.ethernet_source(), Some([10, 0, 2, 15]));
++        assert_eq!(net.ifreq(SIOCGIFNETMASK, inet, false, &mut b), Ok(true));
++        assert_eq!(b[20..24], [255, 255, 255, 0]);
++        assert!(net.routes.values().flatten().any(|r| r.family == INET && r.oif == 2 && r.prefix == 24));
++    }
++
++    #[test]
++    fn netd_can_only_toggle_eth0_up_with_admin() {
++        let mut net = Net::new();
++        let inet = u16::from(INET);
++        let mut b = ifr("eth0");
++        assert_eq!(net.ifreq(SIOCGIFFLAGS, inet, false, &mut b), Ok(true));
++        b[16] ^= 2;
++        assert_eq!(net.ifreq(SIOCSIFFLAGS, inet, true, &mut b), Err(libc::EOPNOTSUPP));
++        for up in [false, true] {
++            assert_eq!(net.ifreq(SIOCGIFFLAGS, inet, false, &mut b), Ok(true));
++            b[16] ^= UP as u8;
++            assert_eq!(net.ifreq(SIOCSIFFLAGS, inet, false, &mut b), Err(libc::EPERM));
++            assert_eq!(net.ifreq(SIOCSIFFLAGS, inet, true, &mut b), Ok(false));
++            assert_eq!(net.ifreq(SIOCGIFFLAGS, inet, false, &mut b), Ok(true));
++            assert_eq!(u32::from(u16_at(&b, 16)) & RUNNING != 0, up);
++        }
++    }
++
+     #[test]
+     fn ifreq_devinet_and_ifconf() {
+-        let net = Net::new();
++        let mut net = Net::new();
+         let inet = INET as u16;
+         for (cmd, want) in [
+             (SIOCGIFADDR, [10, 0, 2, 15]),
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -310,7 +310,7 @@ impl NetNs {
+     fn ifreq(&self, call: &Call) -> i64 {
+         let (cmd, arg, family) = (call.args[0] as u32, call.args[1] as u64, call.args[2] as u16);
+         let admin = identity::capable(call, CAP_NET_ADMIN);
+-        let net = self.net.lock().expect("net");
++        let Ok(mut net) = self.net.lock() else { return err(libc::EIO) };
+         if cmd == netlink::SIOCGIFCONF {
+             return Self::ifconf(call, &net, arg);
+         }

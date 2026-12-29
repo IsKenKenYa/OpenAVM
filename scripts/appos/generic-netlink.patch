@@ -1,0 +1,27 @@
+--- a/loader/shim/net.c
++++ b/loader/shim/net.c
+@@ -44,1 +44,2 @@
+-#define NETLINK_NETFILTER_ 12
++#define NETLINK_NETFILTER_ 12
++#define NETLINK_GENERIC_ 16
+@@ -281,1 +282,1 @@
+-    if(family==AF_NETLINK_ && proto==NETLINK_XFRM_) {
++    if(family==AF_NETLINK_ && (proto==NETLINK_XFRM_ || proto==NETLINK_GENERIC_)) {
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -103,1 +103,2 @@
++        netlink::NETLINK_GENERIC => (0, false), // No generic multicast groups.
+         netlink::NETLINK_XFRM => (8, false), // XFRMNLGRP_MAX
+@@ -286,1 +287,1 @@
+-        if !matches!(protocol, NETLINK_ROUTE | NETLINK_NETFILTER | netlink::NETLINK_XFRM) {
++        if !matches!(protocol, NETLINK_ROUTE | NETLINK_NETFILTER | netlink::NETLINK_XFRM | netlink::NETLINK_GENERIC) {
+--- a/ukernel/service/src/netlink.rs
++++ b/ukernel/service/src/netlink.rs
+@@ -15,1 +15,4 @@
++pub const NETLINK_GENERIC: i32 = 16;
++#[path = "openavm_genl.rs"]
++mod genl;
+ pub const NETLINK_XFRM: i32 = 6;
+@@ -757,1 +760,2 @@
++                    NETLINK_GENERIC => genl::input(&req, from),
+                     NETLINK_XFRM => xfrm::input(&req, from),

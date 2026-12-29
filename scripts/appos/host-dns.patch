@@ -1,0 +1,74 @@
+--- a/ukernel/service/src/dns.rs
++++ b/ukernel/service/src/dns.rs
+@@ -14,3 +14,3 @@
+-//! The service exists only while the outbound gate is open and an App is attached to answer
++//! The service requires an open outbound gate and an attached App or Android's NDK resolver
+ //! (`available`): with the gate shut, 10.0.2.3 has no route (ENETUNREACH, §4.3), and no
+ //! query leaves the phone, nor even reaches the App.
+@@ -55,4 +55,20 @@
+-/// Whether 10.0.2.3:53 answers: the outbound gate open and an App attached to ask.
++#[cfg(target_os = "android")]
++#[path = "openavm_dns.rs"]
++mod openavm_dns;
++
++/// Both UDP and TCP require the instance's immutable launch gate.
+ pub fn available(gate_open: bool) -> bool {
+-    gate_open && crate::ctl::hub().attached()
++    gate_open && (cfg!(target_os = "android") || crate::ctl::hub().attached())
++}
++
++fn resolve(q: &[u8], gate_open: bool) -> Result<Vec<u8>, i32> {
++    if !gate_open {
++        return Err(libc::ENETUNREACH);
++    }
++    let hub = crate::ctl::hub();
++    #[cfg(target_os = "android")]
++    if !hub.attached() {
++        return openavm_dns::resolve(q);
++    }
++    hub.resolve(q, WAIT)
+ }
+@@ -98,3 +114,3 @@
+-pub fn answer(q: &[u8], udp: bool) -> Option<Vec<u8>> {
+-    answer_with(q, udp, &|q| crate::ctl::hub().resolve(q, WAIT))
++fn answer(q: &[u8], udp: bool, gate_open: bool) -> Option<Vec<u8>> {
++    answer_with(q, udp, &|q| resolve(q, gate_open))
+ }
+@@ -166,2 +182,2 @@
+-pub fn serve_datagram(q: &[u8], peer: &OwnedFd, standin: &Path) {
++pub fn serve_datagram(q: &[u8], peer: &OwnedFd, standin: &Path, gate_open: bool) {
+     let (slot, query) = match admit_with(q, &INFLIGHT) {
+@@ -178,2 +194,2 @@
+-        let a = resolve_with(slot, &q, query, true, &|q| crate::ctl::hub().resolve(q, WAIT));
++        let a = resolve_with(slot, &q, query, true, &|q| resolve(q, gate_open));
+         reply_datagram(&peer, &standin, &a);
+@@ -197,2 +213,2 @@
+-pub fn serve_stream(end: OwnedFd) {
++pub fn serve_stream(end: OwnedFd, gate_open: bool) {
+     spawn("dns-tcp", move || {
+@@ -210,1 +226,1 @@
+-            let Some(a) = answer(&q[..n], false) else { continue };
++            let Some(a) = answer(&q[..n], false, gate_open) else { continue };
+@@ -308,1 +324,2 @@
+-        assert!(!available(false));
++        assert!(!available(false));
++        assert_eq!(resolve(&query(), false), Err(libc::ENETUNREACH));
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -661,1 +661,1 @@
+-            crate::dns::serve_stream(server);
++            crate::dns::serve_stream(server, self.relay.open());
+--- a/ukernel/service/src/relay.rs
++++ b/ukernel/service/src/relay.rs
+@@ -374,2 +374,4 @@
+ struct Flow {
++    /// Snapshot of this instance's launch-only outbound gate, including for DNS.
++    gate_open: bool,
+     /// Made for the first external UDP datagram, or ICMP route; never for DNS alone.
+@@ -543,2 +545,3 @@
+                 let flow = Arc::new(Flow {
++                    gate_open: self.open(),
+                     host: OnceLock::new(),
+@@ -780,1 +783,1 @@
+-            crate::dns::serve_datagram(&buf[..n as usize], &fd, &flow.standin);
++            crate::dns::serve_datagram(&buf[..n as usize], &fd, &flow.standin, flow.gate_open);

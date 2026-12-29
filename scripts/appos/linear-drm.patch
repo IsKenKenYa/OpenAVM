@@ -1,0 +1,31 @@
+--- a/ukernel/service/src/main.rs
++++ b/ukernel/service/src/main.rs
+@@ -45,1 +45,2 @@
+-mod gfxdev;
++mod gfxdev;
++mod openavm_drm;
+--- a/ukernel/service/src/instance.rs
++++ b/ukernel/service/src/instance.rs
+@@ -203,1 +203,2 @@
+-        netns.register_class(&vfs)?;
++        netns.register_class(&vfs)?;
++        crate::openavm_drm::register(&vfs)?;
+--- a/ukernel/service/src/uevent_io.rs
++++ b/ukernel/service/src/uevent_io.rs
+@@ -238,1 +238,3 @@
+-        dev("misc", "goldfish_address_space", 10, 122, "goldfish_address_space", None),
++        dev("misc", "goldfish_address_space", 10, 122, "goldfish_address_space", None),
++        dev("drm", "card0", 226, 0, "dri/card0", None),
++        dev("drm", "renderD128", 226, 128, "dri/renderD128", None),
+--- a/loader/shim/dispatch.c
++++ b/loader/shim/dispatch.c
+@@ -94,1 +94,1 @@
+-    SHIM_TRAP_IF_FD_BAND(__NR_lseek,0),
++    __NR_lseek,
+--- a/loader/shim/vfd.c
++++ b/loader/shim/vfd.c
+@@ -1516,1 +1516,3 @@
+-static long sys_lseek(struct shim_call *c) {
++/* Binder may install a virtual PRIME fd below SHIM_VFD_BAND. Its seek
++ * must reach File::size, just like a high-numbered descriptor. */
++static long sys_lseek(struct shim_call *c) {

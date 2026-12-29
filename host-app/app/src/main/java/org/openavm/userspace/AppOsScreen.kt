@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+/** Layouts accepted by the Guest recorder. One layout is fixed for the lifetime of a stream. */
+internal enum class AppOsScreen(val code: Char, val width: Int, val height: Int) {
+    LEGACY('L', 1024, 768),
+    PHONE('P', 640, 1184),
+    TALL('T', 640, 1280),
+    LONG('X', 640, 1376),
+    HD('H', 640, 1136),
+    COMPACT('C', 640, 1024),
+    TABLET('D', 768, 1024),
+    SQUARE('S', 768, 768),
+    WIDE('W', 1136, 640),
+    CINEMA('F', 1376, 640),
+    ULTRAWIDE('U', 1536, 512);
+
+    // DP11 projects its logical display into the centre of a 1024x768
+    // headless output. InputReader still expects the *physical* touch panel.
+    // A raw, uncropped fallback screenshot already has panel coordinates.
+    private val projectedWidth = minOf(1024, width * 768 / height)
+    private val projectedLeft = (1024 - projectedWidth) / 2
+    private val projectedHeight = minOf(768, height * 1024 / width)
+    private val projectedTop = (768 - projectedHeight) / 2
+
+    fun panelX(x: Float, frameWidth: Int, frameHeight: Int): Float {
+        if (frameWidth * height != frameHeight * width) return x
+        return (projectedLeft + x * projectedWidth) / 1024f
+    }
+
+    fun panelY(y: Float, frameWidth: Int, frameHeight: Int): Float {
+        if (frameWidth * height != frameHeight * width) return y
+        return (projectedTop + y * projectedHeight) / 768f
+    }
+
+    companion object {
+        /** Window metrics include system bars. Reserve both 48 dp preview controls before fitting. */
+        fun fromWindow(
+            width: Int, height: Int, left: Int, top: Int, right: Int, bottom: Int, toolbar: Int,
+        ): AppOsScreen {
+            if (width <= 0 || height <= 0 || minOf(left, top, right, bottom, toolbar) < 0) return LEGACY
+            val availableWidth = width.toLong() - left - right
+            val availableHeight = height.toLong() - top - bottom - 2L * toolbar
+            if (availableWidth <= 0 || availableHeight <= 0) return LEGACY
+            return fit(availableWidth.toInt(), availableHeight.toInt())
+        }
+
+        /** Maximize the fraction of the viewport occupied by an uncropped FIT_CENTER image. */
+        fun fit(width: Int, height: Int): AppOsScreen {
+            if (width <= 0 || height <= 0) return LEGACY
+            return entries.maxBy { screen ->
+                val across = width.toDouble() * screen.height
+                val down = height.toDouble() * screen.width
+                minOf(across, down) / maxOf(across, down)
+            }
+        }
+    }
+}

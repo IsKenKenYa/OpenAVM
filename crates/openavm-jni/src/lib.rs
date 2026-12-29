@@ -1,10 +1,10 @@
 //! 面向 Android 宿主（Kotlin / Jetpack Compose）的薄 JNI 桥接层。
-//! 所有核心业务均位于 `openavm-core` / `openavm-storage` / `openavm-protocol`，
+//! 核心业务位于 core、storage、protocol 与 userspace 模块，
 //! 本层仅负责无 Panic 的结构化 JSON / 字节帧编解码与 JNI 类型转换。
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jbyteArray, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use openavm_core::{
     AvfLaunchSpecBuilder, DeviceCapabilities, GpuPipelineConfig, GuestKernelProfile, LmkCommand,
     MemInfoSnapshot, MemPressureMonitor, QuirkDecision, resolve_backend_and_quirks,
@@ -219,6 +219,63 @@ pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeI
         Err(e) => to_json_envelope::<()>(Err(e)),
     };
     write_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeInspectGsiFdJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+) -> jstring {
+    #[cfg(unix)]
+    let result = (|| {
+        use std::os::fd::BorrowedFd;
+        if fd < 0 {
+            return Err("无效镜像句柄".to_string());
+        }
+        // SAFETY: 隔离服务在 ParcelFileDescriptor.use 内同步调用，借用范围仅到 dup 完成。
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .map_err(|e| e.to_string())?;
+        openavm_userspace::inspect(owned.into()).map_err(|e| e.to_string())
+    })();
+    #[cfg(not(unix))]
+    let result = Err::<(), _>(format!("此平台不支持 Android 文件描述符 {fd}"));
+    write_jstring(&mut env, &to_json_envelope(result))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativePrepareGuestJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    image_path: JString,
+    root: JString,
+    apex_diagnostics: jboolean,
+) -> jstring {
+    let result = (|| {
+        let image = read_jstring(&mut env, image_path)?;
+        let directory = read_jstring(&mut env, root)?;
+        let file = std::fs::File::open(image).map_err(|e| e.to_string())?;
+        let prepare = if apex_diagnostics == jni::sys::JNI_TRUE {
+            openavm_userspace::prepare_for_apexd_diagnostics
+        } else {
+            openavm_userspace::prepare
+        };
+        prepare(file, Path::new(&directory)).map_err(|e| e.to_string())
+    })();
+    write_jstring(&mut env, &to_json_envelope(result))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeStageArtJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    root: JString,
+) -> jstring {
+    let result = read_jstring(&mut env, root).and_then(|directory| {
+        openavm_userspace::stage_art(Path::new(&directory)).map_err(|e| e.to_string())
+    });
+    write_jstring(&mut env, &to_json_envelope(result))
 }
 
 #[unsafe(no_mangle)]

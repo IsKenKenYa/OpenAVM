@@ -20,6 +20,8 @@ pub enum SocFamily {
     TensorG5,
     SnapdragonGen2To5,
     SnapdragonGen6Plus,
+    /// 天玑 9300 系列。仅凭 MT6989 不能区分 9300 和 9300+。
+    Dimensity9300,
     Dimensity9400Plus,
     Dimensity9500,
     Exynos2500Or2600,
@@ -104,6 +106,10 @@ pub fn classify_soc(soc_model: &str, device_model: &str) -> SocFamily {
         SocFamily::TensorG4
     } else if soc.contains("tensor g5") || dev.contains("pixel 10") {
         SocFamily::TensorG5
+    } else if soc.split(|c: char| !c.is_ascii_alphanumeric()).any(|id| {
+        matches!(id, "mt6989" | "dimensity9300") || (id == "9300" && soc.contains("dimensity"))
+    }) {
+        SocFamily::Dimensity9300
     } else if soc.contains("mt6993") || soc.contains("9500") || dev.contains("17t pro") || dev.contains("x300") {
         SocFamily::Dimensity9500
     } else if soc.contains("mt6991") || soc.contains("9400") || dev.contains("k80 ultra") || dev.contains("15t") {
@@ -140,7 +146,7 @@ pub fn classify_hypervisor(prop: &str, soc: SocFamily) -> HypervisorKind {
             SocFamily::Dimensity9400Plus | SocFamily::Dimensity9500 => HypervisorKind::GenieZone,
             SocFamily::Exynos2500Or2600 => HypervisorKind::Halla,
             SocFamily::SnapdragonGen2To5 | SocFamily::SnapdragonGen6Plus => HypervisorKind::Gunyah,
-            SocFamily::GenericArm64 => HypervisorKind::Unknown,
+            SocFamily::Dimensity9300 | SocFamily::GenericArm64 => HypervisorKind::Unknown,
         }
     }
 }
@@ -158,11 +164,11 @@ pub fn resolve_backend_and_quirks(cap: &DeviceCapabilities) -> QuirkDecision {
     let backend = if !cap.has_avf_feature || !cap.supports_non_protected_vm {
         if cap.supports_protected_vm {
             diagnostics.push(
-                "设备仅开放 CAPABILITY_PROTECTED_VM，缺少非受保护 VM 能力，路由至免 Root 用户态后端"
+                "仅检测到受保护 VM。可使用后端 B 检查 GSI，完整 Android 启动仍在开发中。"
                     .to_string(),
             );
         } else {
-            diagnostics.push("设备未声明 AVF 或非受保护 VM 能力，路由至免 Root 用户态后端".to_string());
+            diagnostics.push("未检测到非受保护 AVF。后端 B 可独立检查 GSI。".to_string());
         }
         BackendChoice::UserspaceFallback
     } else if !cap.has_manage_vm_permission || !cap.has_use_custom_vm_permission {
@@ -234,7 +240,7 @@ pub fn resolve_backend_and_quirks(cap: &DeviceCapabilities) -> QuirkDecision {
             // 已验证可稳定启用多核非受保护 AVF
             cpu_topology = AvfCpuTopology::MatchHost;
         }
-        SocFamily::SnapdragonGen2To5 | SocFamily::GenericArm64 => {}
+        SocFamily::SnapdragonGen2To5 | SocFamily::Dimensity9300 | SocFamily::GenericArm64 => {}
     }
 
     if cap.host_page_size_bytes == 16384 {
@@ -301,6 +307,46 @@ mod tests {
         assert_eq!(decision.cpu_topology, AvfCpuTopology::OneCpu);
         assert!(decision.mask_pkvm_leaked_cpu_features);
         assert!(decision.extra_kernel_cmdline.iter().any(|s| s == "arm64.nopauth"));
+    }
+
+    #[test]
+    fn dimensity_9300_family_uses_soc_identifiers_only() {
+        for soc in ["MT6989", "mt6989", "MediaTek Dimensity 9300+", "Dimensity9300"] {
+            assert_eq!(classify_soc(soc, ""), SocFamily::Dimensity9300);
+        }
+        for soc in ["", "MT69890", "SM9300", "Dimensity 93000"] {
+            assert_eq!(classify_soc(soc, "vivo V2417A"), SocFamily::GenericArm64);
+        }
+    }
+
+    #[test]
+    fn v2417a_does_not_infer_avf_or_inherit_newer_dimensity_quirks() {
+        let mut cap = base_cap();
+        cap.api_level = 36;
+        cap.soc_model = "MT6989".to_string();
+        cap.device_model = "vivo V2417A".to_string();
+        cap.host_page_size_bytes = 4096;
+        cap.hypervisor_version_prop.clear();
+        cap.has_avf_feature = false;
+        cap.supports_non_protected_vm = false;
+        cap.supports_protected_vm = false;
+        let decision = resolve_backend_and_quirks(&cap);
+        assert_eq!(decision.soc_family, SocFamily::Dimensity9300);
+        assert_eq!(decision.backend, BackendChoice::UserspaceFallback);
+        assert_eq!(decision.hypervisor, HypervisorKind::Unknown);
+        assert_eq!(decision.cpu_topology, AvfCpuTopology::MatchHost);
+        assert_eq!(decision.kernel_profile, GuestKernelProfile::Gki6_12Standard);
+        assert!(!decision.disable_geniezone_unstable_isa_flags);
+        assert!(decision.extra_kernel_cmdline.is_empty());
+
+        // 显式能力仍走通用后端选择，不能对整个系列禁用 AVF。
+        cap.has_avf_feature = true;
+        cap.supports_non_protected_vm = true;
+        cap.hypervisor_version_prop = "gzvm".to_string();
+        let supported = resolve_backend_and_quirks(&cap);
+        assert_eq!(supported.backend, BackendChoice::AvfHardware);
+        assert_eq!(supported.hypervisor, HypervisorKind::GenieZone);
+        assert!(!supported.disable_geniezone_unstable_isa_flags);
     }
 
     #[test]

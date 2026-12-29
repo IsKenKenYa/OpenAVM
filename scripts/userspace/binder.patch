@@ -1,0 +1,114 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -1052 +1052,19 @@
+-    return emu_loop(&m->cpu);
++    /* Modified by OpenAVM. Take inherited test channels before Guest code. */
++    extern int avm_binder_peer_init(int);
++    int graphics_role = 0;
++    if (!strcmp(prog, "/openavm-binder-peer")) {
++        if (argc - i == 4 && !strcmp(gargv_in[1], "buffer-manager")) graphics_role = 2;
++        if (argc - i == 3 && !strcmp(gargv_in[1], "buffer-client")) graphics_role = 1;
++        if (avm_binder_peer_init(graphics_role) < 0) return 126;
++    }
++    extern int avm_guest_loop_start(const char *);
++    extern int avm_prepare_loop(void);
++    if (avm_prepare_loop()) return 126;
++    extern int avm_drm_start(const char *);
++    if ((graphics_role || !strcmp(prog, "/openavm-gralloc-probe")) &&
++        (!m->no_dev || !m->no_proc || (!graphics_role && argc - i != 2) ||
++         m->keep_fds || avm_drm_start(rootfs))) return 126;
++    if (!strcmp(prog, "/system/bin/apexd") && (!m->no_dev || !m->no_proc ||
++        argc - i != 3 || strcmp(gargv_in[1], "--bootstrap") ||
++        avm_guest_loop_start(rootfs))) return 126;
++    return emu_loop(&m->cpu);
+--- a/src/sys_file.c
++++ b/src/sys_file.c
+@@ -36 +36,3 @@
+-#include "sys_netlink.h"
++#include "sys_netlink.h"
++/* Modified by OpenAVM for a guest-only Binder endpoint. */
++#include "openavm_binder.h"
+@@ -2076,2 +2078,8 @@
+-    int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
+-    if (r < 0) return (u64)(s64)r;
++    int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
++    if (r < 0) return (u64)(s64)r;
++    int binder = !strcmp(canon, "/dev/binder") || !strcmp(canon, "/dev/hwbinder");
++    struct stat placeholder;
++    if (binder && (r = avm_binder_check(c, &pin, gflags, &placeholder)) < 0) {
++        path_unpin(&pin);
++        return (u64)(s64)r;
++    }
+@@ -2105 +2113,6 @@
+-    int hflags = oflags_g2h(gflags);
++    int hflags = oflags_g2h(gflags);
++    /* The Guest driver uses ioctl and mmap. A stale Bionic tracing fd
++     * must never turn thread markers into contents of a Binder node. */
++    int loop = avm_guest_loop_check(canon);
++    if (loop && (hflags & (O_CREAT | O_TRUNC))) { path_unpin(&pin); return (u64)(s64)-EACCES; }
++    if (binder || loop) hflags = (hflags & ~O_ACCMODE) | O_RDONLY;
+@@ -2182 +2195,7 @@
+-        mfd_track_close(fd);   /* fresh number: drop any stale class */
++        mfd_track_close(fd);   /* fresh number: drop any stale class */
++        if ((binder && (r = avm_binder_open(c, fd, &placeholder)) < 0) ||
++            (r = avm_drm_open(fd, canon)) < 0 ||
++            (loop && (r = avm_guest_loop_attach(fd, canon)) < 0)) {
++            close(fd);
++            return (u64)(s64)r;
++        }
+@@ -2224 +2236,4 @@
+-    if ((r = sigfd_track_dup(m, oldfd, newfd)) < 0 ||
++    if ((r = avm_guest_loop_dup(oldfd)) < 0 ||
++        (r = avm_drm_dup(oldfd, newfd)) < 0 ||
++        (r = avm_binder_dup(oldfd, newfd)) < 0 ||
++        (r = sigfd_track_dup(m, oldfd, newfd)) < 0 ||
+@@ -2235 +2248,4 @@
+-void fd_track_close(struct Machine *m, int fd) {
++void fd_track_close(struct Machine *m, int fd) {
++    avm_guest_loop_close(fd);
++    avm_drm_close(fd);
++    avm_binder_close(fd);
+@@ -3811,2 +3825,7 @@
+-SYSDEF(ioctl) {
+-    u32 cmd = (u32)a1;
++SYSDEF(ioctl) {
++    u32 cmd = (u32)a1;
++    int loop_result;
++    if (avm_drm_ioctl(c, (int)a0, cmd, a2, &loop_result)) return (u64)(s64)loop_result;
++    if (avm_guest_loop_ioctl(c, (int)a0, cmd, a2, &loop_result)) return (u64)(s64)loop_result;
++    int64_t binder = avm_binder_handle((int)a0);
++    if (binder) return avm_binder_ioctl(c, binder, cmd, a2);
+@@ -4526 +4551,3 @@
+-    if (!fake_root(m)) return (u64)(s64)-EPERM;         /* may_mount */
++    if (!fake_root(m)) return (u64)(s64)-EPERM;         /* may_mount */
++    if (tisdir && avm_guest_loop_check(source))
++        return (u64)(s64)avm_guest_loop_mount(c, source, tcanon, fstype, flags, data);
+@@ -5988 +6004,4 @@
+-    return epoll_ctl((int)a0, (int)a1, (int)a2, evp) < 0 ? host_err() : 0;
++    extern int avm_binder_poll_ctl(int, int, int, struct epoll_event *);
++    if (avm_binder_handle((int)a2))
++        return (u64)(s64)avm_binder_poll_ctl((int)a0, (int)a1, (int)a2, evp);
++    return epoll_ctl((int)a0, (int)a1, (int)a2, evp) < 0 ? host_err() : 0;
+--- a/src/sys_mm.c
++++ b/src/sys_mm.c
+@@ -11 +11,3 @@
+-#include "jit.h"
++#include "jit.h"
++/* Modified by OpenAVM for a guest-only Binder mapping. */
++#include "openavm_binder.h"
+@@ -523 +525,8 @@
+-SYSDEF(mmap) {
++SYSDEF(mmap) {
++    int drm = 0;
++    if (!((int)a3 & G_MAP_ANONYMOUS)) {
++        int64_t binder = avm_binder_handle((int)(s32)a4);
++        if (binder) return avm_binder_mmap(c, binder, a0, a1, a2, a3, a5);
++        drm = avm_drm_map(&a4, &a5, a1, (int)a2, (int)a3);
++        if (drm < 0) return (u64)(s64)drm;
++    }
+@@ -528,2 +537,3 @@
+-    u64 r = mmap_locked(c, a0, a1, a2, a3, a4, a5, pe);
+-    as_unlock();
++    u64 r = mmap_locked(c, a0, a1, a2, a3, a4, a5, pe);
++    as_unlock();
++    if (drm > 0) fdheld_close((int)a4);

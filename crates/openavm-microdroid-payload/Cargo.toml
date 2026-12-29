@@ -1,0 +1,17 @@
+[package]
+name = "openavm-microdroid-payload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openavm-protocol.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+openavm-guest-agent = { path = "../openavm-guest-agent" }
+
+[lints]
+workspace = true

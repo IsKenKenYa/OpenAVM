@@ -1,17 +1,33 @@
 # OpenAVM
 
-Apache-2.0 开源高性能、高稳定性 Android-in-Android 虚拟机（面向 ARM64 Android 14–17，支持 4 KiB 与 16 KiB 页设备）。
+OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手机上运行独立的 Android 系统。项目自有代码采用 [AGPL-3.0-only](LICENSE)，依赖项保留[各自的许可和署名](THIRD_PARTY.md)。
 
-## 核心架构特性
+## 目前能做什么
 
-- **双后端统一抽象（首期交付后端 A：免 Root AVF 硬件虚拟化）**：
-  - 支持 `CAPABILITY_NON_PROTECTED_VM` 的量产设备仅需一次性 ADB / Shizuku 执行 `pm grant`（跨重启持久化），在应用自身 UID 内通过 `VirtualMachineManager` 引导极简 LTS 6.6/6.12 内核与未修改 AOSP Android 15–17 GSI。
-  - 内置 2026 真机 SoC Quirk 解析器：自动规避 Tensor G3/G4 多核 `STOP_REASON_REBOOT`、Android 17 `CpuOptions` 隐藏 API 空转过热、Pixel 8 Pro pKVM 特性位泄漏及联发科 GenieZone EL2 兼容问题。
-  - 以 `connectVsock()` 多路复用通道 + 64 字节隔离无锁共享内存环替代受 SELinux 限制的内部显示、音频与 `vmnic` 服务。
-- **120 FPS 零读回图形策略**：强制单开 `RUTABAGA_CAPSET_GFXSTREAM_VULKAN`（Guest ANGLE `GuestVulkanOnly`）、按进程隔离 `Broccolini` 渲染故障、移动 GPU 压缩格式（UBWC/AFBC/DCC/PVRIC）策略与 `AChoreographer` VRR 帧节拍。
-- **现代宿主界面与工具链**：宿主应用采用 Android 17（`compileSdk 37`）、AGP 9.5.3、Gradle 9.6.0、Kotlin 2.5.0、Compose BOM 2026.12.00 与 Google Material 3 Expressive（`material3 1.5.0`、`MaterialExpressiveTheme`、`MotionScheme.expressive()`、动态取色与 edge-to-edge 规范）。
-- **高稳定性治理**：`/proc/meminfo` 一阶导数内存斜率监测 + `lmkd` 协议主动防 OOM、`SurfaceControl.reparent()` 离屏热重绑（旋转/折叠不重启 VM）、内存安全 Rust EROFS / Sparse / `super.img` 校验与 SAF 导入。
-- **最小 7-HAL 虚拟 Vendor EROFS**：剥离废弃 VNDK 与旧版 HIDL，仅保留 7 项核心 AIDL HAL，支持公开脚本可复现构建。
+包含 [AppOS 原生运行时](docs/architecture/native-arm64.md#appos-运行环境构建)的 Debug 版已在 4 KiB 页设备上启动 Android 17 DP11 GSI，进入 Launcher3 桌面，安装并运行样例 APK。普通 Release 包不含该实验运行时。其他系统镜像、16 KiB 页设备、长期稳定性和桌面 GPU 加速仍待验证。
+
+[功能与限制](docs/architecture/feature-map.md) · [兼容性与验收](docs/architecture/compatibility.md) · [图形与性能](docs/architecture/reuse-and-refresh.md)
+
+## 开始使用
+
+1. **准备镜像**　按[原生运行时构建说明](docs/architecture/native-arm64.md#appos-运行环境构建)准备调试包和所需组件，预留至少 5 GiB 暂存空间。点「导入系统」，用系统文件选择器打开受支持的 ARM64 ext4 GSI。请只使用有权使用的镜像和可信应用。
+2. **启动系统**　点「启动系统」，保持 OpenAVM 在前台。上滑解锁，再上滑打开应用抽屉。底栏提供返回、主页和最近任务。点「停止」结束会话。
+3. **安装应用**　停止系统后点「安装应用」，选取单个 APK，核对实例、包名和摘要，点「启动并安装」。进入桌面后从抽屉打开应用。当前隔离仍在实验阶段，请勿在虚拟机中存放敏感数据。
+4. **调整显示**　在「显示与性能」中选择屏幕适配和帧率上限。系统决定实际刷新率，画面流畅度还取决于 Guest 出帧和宿主呈现。
+
+**联网**　普通启动前勾选「本次联网」。在中国大陆可进入「显示与性能」再勾选「使用中国大陆网络检测地址（gstatic.cn）」。V2417A 上这组设置已通过 [Android 17 系统网络验证和独立应用 HTTPS 测试](docs/architecture/native-arm64.md#受限联网)。默认检测地址在本次网络环境下握手失败。虚拟机使用手机网络，仅允许 DNS 和受限公网 IPv4 TCP 80、443，可能产生流量费用。安装 APK 与下次启动默认离线。
+
+**系统更新包**　可[检查 OTA ZIP 或 payload.bin](docs/architecture/rom-preparation.md)并单独提取受支持的分区。仅已适配的 DP11 单分区镜像可尝试启动。读取或提取成功不代表 ROM 可启动。
+
+## 运行环境
+
+| 路径 | 用途 | 前提与限制 |
+| --- | --- | --- |
+| [用户态运行时](docs/architecture/native-arm64.md) | 运行 Android 17 桌面和应用 | 使用 AppOS 用户态内核和 ARM64 加载器。需匹配的镜像、图形组件与宿主环境。 |
+| [启动诊断](docs/architecture/userspace.md) | 分阶段检查镜像、系统服务和兼容性 | 解释器测试有独立的超时和性能限制。 |
+| [Microdroid](docs/architecture/microdroid.md) | 在受支持设备上验证原生负载和 Vsock 通信 | 需要设备支持受保护 AVF。自定义 GSI 另需非受保护 AVF、相应权限和配套镜像，尚未端到端验证。 |
+
+遇到异常退出时，请先核对[真机诊断记录](docs/architecture/userspace.md#真机验收)。仅凭退出码 137 无法判断宿主是否回收了子进程。开发者可进一步查阅 [AVF 控制通道](docs/architecture/avf-control.md)及[项目架构](docs/architecture/RFC-0001-architecture.md)。
 
 ## 构建与验证
 
@@ -20,8 +36,28 @@ Apache-2.0 开源高性能、高稳定性 Android-in-Android 虚拟机（面向 
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 2. 交叉编译 Android arm64-v8a 16 KiB 边界原生库
+# 2. 交叉编译 Android arm64-v8a 的 JNI、Microdroid 负载、解释器和独立 GSI 代理
 ./scripts/build-android-jni.sh
+bash scripts/build-userspace-runner.sh  # 首次构建下载固定版本源码并校验 SHA-256
+bash scripts/build-mount-probe.sh       # 调试 APK 中的 Guest 挂载、Binder 测试程序
+bash scripts/build-userspace-binder.sh --probe  # 调试 APK 中的独立 AppOS 驱动进程
+bash scripts/build-userspace-binder.sh --test   # 本机 Binder 状态机与适配测试
+bash scripts/build-perf-probe.sh        # 同一份 ARM64 程序用于原生与 Guest 计时
+bash scripts/build-guest-vulkan-probe.sh  # 调试 APK 中独立检查 Vulkan 的设备和图形队列
+bash scripts/build-guest-gralloc-probe.sh  # 独立检查 Guest 线性缓冲区和 PRIME 导入
+# 可选，限本地 Debug 图形检查。仅接受 THIRD_PARTY.md 指定的官方 ARM64 APEX。
+# bash scripts/stage-guest-swiftshader.sh /path/to/com.google.cf.vulkan.pastel.apex
+# bash scripts/stage-guest-minigbm.sh /path/to/com.google.cf.gralloc.apex
+# bash scripts/stage-guest-mapper.sh  # 同版 Vendor Mapper 文件、VINTF 和已校验的 minigbm 声明
+bash scripts/check-appos-gsi.sh --android  # 调试版完整 APEX 暂存器和许可文件
+bash scripts/check-appos-gsi.sh --test-compose  # 离线运行上游合成数据测试，不启动渲染器
+# 仅调试软件 KeyMint 需要同一份本机 GSI 作为链接库来源，第二个路径须为新目录
+cargo run --offline -p openavm-userspace --example inspect_gsi -- "$GSI" target/keymint-stage --apexd
+bash scripts/build-keymint-probe.sh target/keymint-stage/system/lib64
+bash scripts/userspace/policy/build.sh --test   # Starnix 只读策略查询与反例测试
+bash scripts/userspace/test-guest-caps.sh      # Guest 能力集正反例，Windows 需 VS x64 Native Tools 环境
+bash scripts/build-policy-query.sh      # 调试 APK 中的策略查询工具和许可证
+bash scripts/build-guest-agent.sh
 
 # 3. 运行 Android 单元测试并打包 Debug APK
 cd host-app && ./gradlew :app:testDebugUnitTest :app:assembleDebug

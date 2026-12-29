@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Interpret only the digest-checked netd programs selected by openavm_sockops.rs.
+// All pointers visible to the interpreter refer to the private frame or its BPF stack.
+#include <ubpf.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct inputs {
+    uint64_t netns, pid_tid, gid_uid, cookie;
+    uint32_t storage_id, permission_id, family, type, protocol;
+    uint32_t level, pid_map, netd_pid, state;
+};
+struct sock {
+    uint32_t bound_dev_if, family, type, protocol;
+    uint32_t reserved[14], state;
+};
+struct sockopt {
+    struct sock *sk;
+    uint8_t *value, *end;
+    int32_t level, name, length, retval;
+};
+struct frame {
+    union { struct sock create; struct sockopt get; } ctx;
+    struct sock sk;
+    uint64_t value;
+    uint64_t storage[24];
+    uint64_t permission[128];
+    uint32_t pid_entry;
+    struct inputs input;
+    int error;
+    bool create, stored, has_permission;
+    uint64_t stack[64];
+};
+_Static_assert(sizeof(struct sockopt) == 40, "64-bit bpf_sockopt layout");
+_Static_assert(offsetof(struct sock, state) == 72, "bpf_sock state field");
+_Static_assert(sizeof(struct inputs) == 72, "Rust socket ABI");
+
+static bool valid(unsigned id, const struct ubpf_vm *vm) {
+    (void)vm;
+    switch (id) {
+    case 1: case 14: case 15: case 46: case 107: case 122: case 187: return true;
+    // Referenced only by unrelated SOL_SOCKET options. Dispatch rejects them.
+    case 131: case 132: return true;
+    default: return false;
+    }
+}
+
+static uint64_t helper(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+                       unsigned id, void *cookie) {
+    (void)e;
+    struct frame *f = cookie;
+    const struct inputs *in = &f->input;
+    const uintptr_t ctx = (uintptr_t)&f->ctx;
+    switch (id) {
+    case 1: { // map_lookup_elem, caller's permission chunk or Guest netd PID
+        if (b != (uintptr_t)(f->stack + 64) - sizeof(uint32_t)) break;
+        uint32_t key;
+        memcpy(&key, (uint8_t *)f->stack + sizeof(f->stack) - sizeof(key), sizeof(key));
+        if (!f->create) {
+            if (a != in->pid_map || key || in->level != 6) break;
+            return in->netd_pid ? (uintptr_t)&f->pid_entry : 0;
+        }
+        if (a != in->permission_id || key != (uint32_t)in->gid_uid / 1152) break;
+        return f->has_permission ? (uintptr_t)f->permission : 0;
+    }
+    case 14: return in->pid_tid;
+    case 15: return in->gid_uid;
+    case 46:
+        if (f->create && a == ctx) return in->cookie;
+        break;
+    case 107: // sk_storage_get
+        if (a != in->storage_id || c || d != (uint64_t)f->create ||
+            b != (f->create ? ctx : (uintptr_t)&f->sk)) break;
+        if (f->create) f->stored = true;
+        return f->stored ? (uintptr_t)f->storage : 0;
+    case 122:
+        if (!a || a == ctx) return in->netns;
+        break;
+    case 187: // set_retval
+        if (!f->create && (int32_t)a < 0 && (int32_t)a >= -4095) {
+            f->error = -(int32_t)a;
+            return 0;
+        }
+        break;
+    }
+    f->error = EOPNOTSUPP;
+    return 0;
+}
+
+int openavm_ubpf_socket(const uint8_t *code, uint32_t size, const struct inputs *in,
+                        const uint8_t *permissions, uint64_t *storage, uint64_t *out, int32_t len) {
+    struct frame f = {0};
+    f.input = *in;
+    f.sk = (struct sock){0, in->family, in->type, in->protocol};
+    f.sk.state = in->state;
+    f.create = !out;
+    const bool setting = size == 1632;
+    const int width = in->level == 6 ? 1 : 8;
+    if (f.create) {
+        if (!storage || size != 576) return EINVAL;
+        f.ctx.create = f.sk;
+        f.has_permission = permissions != NULL;
+        if (permissions) memcpy(f.permission, permissions, sizeof(f.permission));
+    } else {
+        if (len < 0 || (setting ? in->level != 6 : size != 864)) return EINVAL;
+        if (in->level != 1 && (in->level != 6 || in->type != 1 || in->protocol != 6))
+            return ENOPROTOOPT;
+        if (setting) f.value = *out;
+        f.pid_entry = in->netd_pid;
+        f.stored = storage != NULL;
+        if (storage) memcpy(f.storage, storage, sizeof(f.storage));
+        uint8_t *buf = (uint8_t *)&f.value;
+        f.ctx.get = (struct sockopt){&f.sk, buf, buf + (len < width ? len : width),
+                                     (int32_t)in->level, 0x0ad01d01, len, setting ? 0 : -ENOPROTOOPT};
+    }
+    struct ubpf_vm *vm = ubpf_create();
+    if (!vm) return ENOMEM;
+    char *message = NULL;
+    uint64_t allow = 0;
+    int failed = ubpf_register_external_dispatcher(vm, helper, valid) ||
+                 ubpf_set_instruction_limit(vm, 256, NULL) ||
+                 ubpf_load(vm, code, size, &message) ||
+                 ubpf_exec_ex(vm, &f, offsetof(struct frame, input), &allow,
+                              (uint8_t *)f.stack, sizeof(f.stack));
+    free(message);
+    ubpf_destroy(vm);
+    if (failed) return EIO;
+    if (f.error) return f.error;
+    if (allow != 1) return EPERM;
+    if (!storage || !f.stored) return EIO;
+    if (setting) {
+        if (f.ctx.get.length != -1 || len < 1) return EIO;
+    } else if (!f.create) {
+        if (f.ctx.get.retval != 0 || f.ctx.get.length != width || len < width) return EIO;
+        *out = f.value;
+    }
+    memcpy(storage, f.storage, sizeof(f.storage));
+    return 0;
+}

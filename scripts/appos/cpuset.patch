@@ -1,0 +1,86 @@
+--- a/service/src/cgtree.rs
++++ b/service/src/cgtree.rs
+@@ -68,1 +68,2 @@
+-    pub noprefix: bool,
++    pub noprefix: bool,
++    pub cpuset_v2_mode: bool,
+@@ -102,1 +103,2 @@
+-                    "clone_children" => opts.clone_children = true,
++                    "clone_children" => opts.clone_children = true,
++                    "cpuset_v2_mode" => opts.cpuset_v2_mode = true,
+@@ -123,1 +125,4 @@
+-            if opts.controllers.is_empty() && opts.name.is_none() {
++            if opts.cpuset_v2_mode && !opts.controllers.contains(&Controller::Cpuset) {
++                return Err(libc::EINVAL);
++            }
++            if opts.controllers.is_empty() && opts.name.is_none() {
+@@ -322,1 +327,2 @@
+-            if let Some(agent) = &self.opts.release_agent {
++            if self.opts.cpuset_v2_mode { options.push_str(",cpuset_v2_mode"); }
++            if let Some(agent) = &self.opts.release_agent {
+@@ -438,1 +444,19 @@
+-    /// The whole text a read from offset 0 returns.
++    // Compute effective masks against the instance's fixed online set.
++    // Unconfigured or entirely offline children inherit from their parent.
++    fn effective_mask(&self, mut cg: CgId, cpus: bool) -> Result<BTreeSet<u32>, i32> {
++        let mut masks = Vec::new();
++        loop {
++            let node = self.node(cg).ok_or(libc::ENOENT)?;
++            masks.push(if cpus { &node.cpus } else { &node.mems });
++            let Some(parent) = node.parent else { break };
++            cg = parent;
++        }
++        let mut effective = if cpus { self.host_cpus.clone() } else { BTreeSet::from([0]) };
++        for mask in masks.into_iter().rev() {
++            if !effective.is_disjoint(mask) {
++                effective.retain(|n| mask.contains(n));
++            }
++        }
++        Ok(effective)
++    }
++    /// The whole text a read from offset 0 returns.
+@@ -488,1 +512,3 @@
+-                "cpus" | "effective_cpus" => format_list(&node.cpus),
++                "effective_cpus" | "effective_mems" if self.opts.cpuset_v2_mode =>
++                    format_list(&self.effective_mask(cg, name == "effective_cpus")?),
++                "cpus" | "effective_cpus" => format_list(&node.cpus),
+@@ -544,1 +570,2 @@
+-                && (node.cpus.is_empty() || node.mems.is_empty())
++                && !self.opts.cpuset_v2_mode
++                && (node.cpus.is_empty() || node.mems.is_empty())
+@@ -576,1 +603,1 @@
+-                    if !set.is_subset(parent_set) { return Err(libc::EINVAL); }
++                    if !self.opts.cpuset_v2_mode && !set.is_subset(parent_set) { return Err(libc::EINVAL); }
+@@ -577,1 +604,1 @@
+-                    if self.children(cg).iter().any(|child| {
++                    if !self.opts.cpuset_v2_mode && self.children(cg).iter().any(|child| {
+@@ -581,1 +608,1 @@
+-                    if set.is_empty() && self.has_tasks(cg, procs) { return Err(libc::ENOSPC); }
++                    if !self.opts.cpuset_v2_mode && set.is_empty() && self.has_tasks(cg, procs) { return Err(libc::ENOSPC); }
+@@ -856,1 +883,2 @@
+-                    return if hierarchy.opts.noprefix == opts.noprefix { Ok(index) } else { Err(libc::EBUSY) };
++                    return if hierarchy.opts.noprefix == opts.noprefix
++                        && hierarchy.opts.cpuset_v2_mode == opts.cpuset_v2_mode { Ok(index) } else { Err(libc::EBUSY) };
+@@ -1460,1 +1488,21 @@
+-    fn cpuset_lists_inheritance_and_validation() {
++    fn android17_cpuset_mode() {
++        let procs = FakeProcs::sample();
++        let mut tree = tree("cgroup", "cpuset,noprefix,cpuset_v2_mode");
++        assert_eq!(tree.super_options(), ",cpuset,noprefix,cpuset_v2_mode");
++        let a = tree.mkdir(ROOT, "test").unwrap();
++        let b = tree.mkdir(a, "sub").unwrap();
++        assert_eq!(read(&tree, b, "cpus", &procs), "\n");
++        assert_eq!(read(&tree, b, "effective_cpus", &procs), "0-3,6\n");
++        assert_eq!(read(&tree, b, "effective_mems", &procs), "0\n");
++        write(&mut tree, b, "tasks", "10", &procs);
++        write(&mut tree, a, "cpus", "1-2", &procs);
++        write(&mut tree, b, "cpus", "2-3", &procs);
++        assert_eq!(read(&tree, b, "effective_cpus", &procs), "2\n");
++        write(&mut tree, a, "cpus", "0", &procs);
++        assert_eq!(read(&tree, b, "effective_cpus", &procs), "0\n");
++        assert_eq!(read(&tree, b, "cpus", &procs), "2-3\n");
++        assert_eq!(parse_mount("cgroup", Some("cpu,cpuset_v2_mode")), Err(libc::EINVAL));
++    }
++
++    #[test]
++    fn cpuset_lists_inheritance_and_validation() {

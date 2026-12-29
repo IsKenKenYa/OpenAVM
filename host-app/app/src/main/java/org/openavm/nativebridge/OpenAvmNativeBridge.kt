@@ -21,6 +21,9 @@ object OpenAvmNativeBridge {
     external fun nativeResolveQuirksJson(capabilitiesJson: String): String
     external fun nativeBuildAvfLaunchSpecJson(requestJson: String, quirksJson: String): String
     external fun nativeInspectImagePathJson(imagePath: String): String
+    external fun nativeInspectGsiFdJson(fd: Int): String
+    external fun nativePrepareGuestJson(imagePath: String, root: String, apexDiagnostics: Boolean): String
+    external fun nativeStageArtJson(root: String): String
     external fun nativeExpandSparseImageJson(srcPath: String, dstPath: String): String
     external fun nativeResolveGpuPolicyJson(gpuVendor: String): String
     external fun nativeEvaluateMemorySlopeJson(

@@ -1,0 +1,32 @@
+--- a/loader/shim/net.c
++++ b/loader/shim/net.c
+@@ -42,1 +42,2 @@
+-#define NETLINK_ROUTE_ 0
++#define NETLINK_ROUTE_ 0
++#define NETLINK_XFRM_ 6
+@@ -259,1 +260,5 @@
++    if(family==AF_NETLINK_ && proto==NETLINK_XFRM_) {
++        *out=shim_view_on()?nl_socket(c,type,proto):-EACCES;
++        return 1;
++    }
+     if(!shim_view_on()) return 0;
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -101,1 +101,2 @@
++        netlink::NETLINK_XFRM => (8, false), // XFRMNLGRP_MAX
+         _ => (9, false),                 // NFNLGRP_MAX, nfnetlink_net_init
+@@ -283,1 +284,1 @@
+-        if protocol != NETLINK_ROUTE && protocol != NETLINK_NETFILTER {
++        if !matches!(protocol, NETLINK_ROUTE | NETLINK_NETFILTER | netlink::NETLINK_XFRM) {
+--- a/ukernel/service/src/netlink.rs
++++ b/ukernel/service/src/netlink.rs
+@@ -14,1 +14,4 @@
+-pub const NETLINK_ROUTE: i32 = 0;
++pub const NETLINK_ROUTE: i32 = 0;
++pub const NETLINK_XFRM: i32 = 6;
++#[path = "openavm_xfrm.rs"]
++mod xfrm;
+@@ -706,1 +709,2 @@
+-                    NETLINK_NETFILTER => self.nf_input(&req, from),
++                    NETLINK_NETFILTER => self.nf_input(&req, from),
++                    NETLINK_XFRM => xfrm::input(&req, from),

@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Pinned Cuttlefish 17174557 graphics and companion Vendor services.
+//! No host DRM node, placeholder device, or synthetic Binder service.
+use super::*;
+include!("composer_pins.rs");
+
+const ALLOCATOR: &str = "android.hardware.graphics.allocator-service.minigbm";
+const V2: &str = "android.hardware.graphics.allocator-V2-ndk.so";
+const V2_HASH: &str = "8292932c31f78c1a65603bf48927a7453b69f4e39d76cb57c74a4fbab4291c0e";
+
+macro_rules! lib {
+    ($name:literal) => {
+        (
+            concat!("lib64/", $name),
+            include_bytes!(concat!("gralloc/", $name)),
+        )
+    };
+}
+
+// Same dependencies as GuestAllocator.kt. The three support libraries
+// shared with pastel must not be published twice.
+const FILES: &[(&str, &[u8])] = &[
+    lib!("android.hardware.graphics.allocator-V3-ndk.so"),
+    lib!("libminigbm_gralloc4_utils.so"),
+    lib!("android.hardware.common-V2-ndk.so"),
+    lib!("android.hardware.graphics.common-V7-ndk.so"),
+    lib!("android.hardware.graphics.common@1.0.so"),
+    lib!("android.hardware.graphics.common@1.1.so"),
+    lib!("android.hardware.graphics.common@1.2.so"),
+    lib!("android.hardware.graphics.mapper@4.0.so"),
+    lib!("libdmabufheap.so"),
+    lib!("libgralloctypes.so"),
+    lib!("libhidlbase.so"),
+    lib!("libutils.so"),
+    lib!("libdrm.so"),
+    lib!("libminigbm_gralloc.so"),
+    ("lib64/hw/mapper.minigbm.so", include_bytes!("gralloc/mapper.minigbm.so")),
+    ("etc/vintf/manifest/mapper.minigbm.xml", include_bytes!("gralloc/mapper.minigbm.xml")),
+    ("etc/vintf/manifest/allocator.minigbm.xml", br#"<manifest version="9.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.graphics.allocator</name>
+        <version>3</version>
+        <fqname>IAllocator/default</fqname>
+    </hal>
+</manifest>
+"#),
+    // Original service lifecycle with the executable on the private Vendor.
+    ("etc/init/openavm-allocator.rc", b"service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.allocator-service.minigbm
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow
+"),
+];
+
+// ProcessBuilder's working directory is the app's private data directory.
+// Only bytes matching the compiled allowlist are staged, never host paths.
+type Pins = &'static [(&'static str, u64, &'static str)];
+type Bundle = Vec<(&'static str, Vec<u8>)>;
+
+fn read_bundle(folder: &str, pins: Pins) -> Result<Option<Bundle>, i32> {
+    let cache = std::path::Path::new(folder);
+    let uid = unsafe { libc::geteuid() };
+    for path in [std::path::Path::new("cache"), cache] {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(meta) if meta.is_dir() && meta.uid() == uid => {}
+            _ => return Err(libc::EACCES),
+        }
+    }
+    if fs::read_dir(cache).map_err(|_| libc::EIO)?.count() != pins.len() {
+        return Err(libc::EINVAL);
+    }
+    let mut files = Vec::with_capacity(pins.len());
+    for &(name, len, digest) in pins {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(cache.join(name))
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        let meta = file.metadata().map_err(|_| libc::EIO)?;
+        if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.len() != len {
+            return Err(libc::EACCES);
+        }
+        let mut data = Vec::with_capacity(len as usize);
+        file.take(len + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| libc::EIO)?;
+        if data.len() as u64 != len || format!("{:x}", Sha256::digest(&data)) != digest {
+            return Err(libc::EACCES);
+        }
+        files.push((name, data));
+    }
+    Ok(Some(files))
+}
+
+// The optional cache is the very same one checked by GuestComposer.kt.
+fn stage_composer(dir: &str) -> Result<Option<Vec<u8>>, i32> {
+    let Some(files) = read_bundle("cache/openavm-composer-17174557", COMPOSER)? else {
+        return Ok(None);
+    };
+    let mut service = None;
+    for (name, data) in files {
+        match name {
+            SERVICE => service = Some(data),
+            FRAGMENT => put(dir, "etc/vintf/manifest/composer.drm.xml", &data)?,
+            NOTICE => (),
+            _ => put(dir, &format!("lib64/{name}"), &data)?,
+        }
+    }
+    put(
+        dir,
+        "etc/init/openavm-composer.rc",
+        b"service vendor.hwcomposer-3 /vendor/bin/hw/android.hardware.composer.hwc3-service.drm
+    class core animation
+    interface aidl android.hardware.graphics.composer3.IComposer/default
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow
+",
+    )?;
+    eprintln!("appos-kernel: Guest Cuttlefish Composer 17174557 verified");
+    service.map(Some).ok_or(libc::EINVAL)
+}
+
+const HEALTH: &str = "android.hardware.health-service.cuttlefish";
+const POWER: &str = "android.hardware.power-service.example";
+
+fn stage_companion(
+    dir: &str,
+    kind: &str,
+    service_name: &str,
+    apex: &str,
+    pins: Pins,
+) -> Result<Option<Vec<u8>>, i32> {
+    let Some(files) = read_bundle(&format!("cache/openavm-{kind}-17174557"), pins)? else {
+        return Ok(None);
+    };
+    let mut service = None;
+    for (name, data) in files {
+        match name {
+            NOTICE => (),
+            n if n == service_name => service = Some(data),
+            n if n.ends_with(".rc") => {
+                let source = std::str::from_utf8(&data).map_err(|_| libc::EINVAL)?;
+                // Only publish the service pinned above. The Power RC also
+                // defines PowerStats, which is not part of this bundle.
+                let primary = source
+                    .split("\nservice ")
+                    .next()
+                    .ok_or(libc::EINVAL)?
+                    .trim_end();
+                let exec = format!("/apex/{apex}/bin/hw/{service_name}");
+                let rc = primary.replacen(&exec, &format!("/vendor/bin/hw/{service_name}"), 1);
+                if rc == primary {
+                    return Err(libc::EINVAL);
+                }
+                put(
+                    dir,
+                    &format!("etc/init/openavm-{kind}.rc"),
+                    format!("{rc}\n").as_bytes(),
+                )?;
+            }
+            n if n.ends_with(".xml") => put(dir, &format!("etc/vintf/manifest/{n}"), &data)?,
+            n if n.ends_with(".so") => put(dir, &format!("lib64/{n}"), &data)?,
+            _ => return Err(libc::EINVAL),
+        }
+    }
+    eprintln!("appos-kernel: Guest Cuttlefish {kind} 17174557 verified");
+    service.map(Some).ok_or(libc::EINVAL)
+}
+
+const AUDIO_CORE: &str = "android.hardware.audio.service-aidl.example";
+const AUDIO_EFFECT: &str = "android.hardware.audio.effect.service-aidl.example";
+
+fn stage_audio(dir: &str, shared_ready: bool) -> Result<Bundle, i32> {
+    let Some(files) = read_bundle("cache/openavm-audio-17174557", AUDIO_PINS)? else {
+        return Ok(Vec::new());
+    };
+    // Power and Composer provide the same verified FMQ and aconfig binaries.
+    if !shared_ready {
+        return Err(libc::ENOENT);
+    }
+    let mut executables = Vec::new();
+    for (name, data) in files {
+        match name {
+            NOTICE | "NOTICE.xml.gz" => (),
+            AUDIO_CORE | AUDIO_EFFECT => executables.push((name, data)),
+            "android.hardware.audio.service-aidl.example.rc" => {
+                let source = std::str::from_utf8(&data).map_err(|_| libc::EINVAL)?;
+                let prefix = "/apex/com.android.hardware.audio/bin/hw/";
+                if source.matches(prefix).count() != 2
+                    || ![AUDIO_CORE, AUDIO_EFFECT]
+                        .iter()
+                        .all(|s| source.contains(&format!("{prefix}{s}\n")))
+                {
+                    return Err(libc::EINVAL);
+                }
+                let rc = source.replace(prefix, "/vendor/bin/hw/");
+                put(dir, "etc/init/openavm-audio.rc", rc.as_bytes())?;
+            }
+            "android.hardware.audio.service-aidl.xml" | "bluetooth_audio.xml" => {
+                put(dir, &format!("etc/vintf/manifest/{name}"), &data)?;
+            }
+            n if n.ends_with(".xml") => put(dir, &format!("etc/{n}"), &data)?,
+            n if n.ends_with(".so") => put(dir, &format!("lib64/{n}"), &data)?,
+            _ => return Err(libc::EINVAL),
+        }
+    }
+    if executables.len() != 2 {
+        return Err(libc::EINVAL);
+    }
+    eprintln!("appos-kernel: Guest Cuttlefish Audio 17174557 verified");
+    Ok(executables)
+}
+
+#[derive(Default)]
+pub(super) struct Services {
+    composer: Option<Vec<u8>>,
+    health: Option<Vec<u8>>,
+    power: Option<Vec<u8>>,
+    audio: Bundle,
+}
+
+pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
+    // The native mapper uses allocator V2, while the service itself uses V3.
+    // Fetch V2 from the validated Guest index only. Never ship a system blob.
+    let v2 = storage
+        .image_file(&format!("/system/lib64/{V2}"))
+        .ok_or(libc::ENOENT)?;
+    if v2.len() != 69_152 || format!("{:x}", Sha256::digest(&v2)) != V2_HASH {
+        return Err(libc::EACCES);
+    }
+    for (name, ty) in [
+        ("bin", "vendor_file"),
+        ("etc/vintf/manifest", "vendor_configs_file"),
+    ] {
+        let path = format!("{dir}/{name}");
+        fs::create_dir(&path).map_err(|_| libc::EIO)?;
+        meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
+        label(&path, ty)?;
+    }
+    put(dir, &format!("lib64/{V2}"), &v2)?;
+    for &(name, bytes) in FILES {
+        put(dir, name, bytes)?;
+    }
+    let composer = stage_composer(dir)?;
+    let power = stage_companion(
+        dir,
+        "power",
+        POWER,
+        "com.android.hardware.power",
+        POWER_PINS,
+    )?;
+    Ok(Services {
+        audio: stage_audio(dir, composer.is_some() && power.is_some())?,
+        composer,
+        health: stage_companion(dir, "health", HEALTH, "com.google.cf.health", HEALTH_PINS)?,
+        power,
+    })
+}
+
+fn executable(hw: &str, name: &str, bytes: &[u8], ty: &str) -> Result<(), i32> {
+    let path = format!("{hw}/{name}");
+    let mut file = fs::File::create_new(&path).map_err(|_| libc::EIO)?;
+    file.write_all(bytes).map_err(|_| libc::EIO)?;
+    drop(file);
+    meta_set(&path, [libc::S_IFREG | 0o755, 0, 0, 0])?;
+    label(&path, ty)
+}
+
+// Keep the parent Vendor mount noexec. Only the pinned service bytes
+// are copied into this read-only submount with their own Guest exec labels.
+pub(super) fn mount_bin(
+    storage: &Arc<Storage>,
+    st: &mut State,
+    ns: NsId,
+    services: Services,
+) -> Result<(), i32> {
+    let (backing, dev) = storage.tmpfs_new(st, Some("mode=0755"))?;
+    let Backing::Host { dir } = &backing else {
+        return Err(libc::EINVAL);
+    };
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        || fs::read_dir(dir).map_err(|_| libc::EIO)?.next().is_some()
+    {
+        return Err(libc::EEXIST);
+    }
+    label(dir, "vendor_file")?;
+    let hw = format!("{dir}/hw");
+    fs::create_dir(&hw).map_err(|_| libc::EIO)?;
+    meta_set(&hw, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
+    label(&hw, "vendor_file")?;
+    executable(
+        &hw,
+        ALLOCATOR,
+        include_bytes!("gralloc/android.hardware.graphics.allocator-service.minigbm"),
+        "hal_graphics_allocator_default_exec",
+    )?;
+    if let Some(bytes) = services.composer.as_deref() {
+        executable(&hw, SERVICE, bytes, "hal_graphics_composer_default_exec")?;
+    }
+    if let Some(bytes) = services.health.as_deref() {
+        executable(&hw, HEALTH, bytes, "hal_health_default_exec")?;
+    }
+    if let Some(bytes) = services.power.as_deref() {
+        executable(&hw, POWER, bytes, "hal_power_default_exec")?;
+    }
+    for (name, bytes) in services.audio {
+        executable(&hw, name, &bytes, "hal_audio_default_exec")?;
+    }
+    let spec = MountSpec {
+        dev,
+        source: "tmpfs".into(),
+        fstype: "tmpfs".into(),
+        flags: MS_RDONLY | MS_NOSUID | MS_NODEV,
+        backing,
+        hidden: false,
+        opts: String::new(),
+    };
+    if storage.mount_row(st, ns, "/vendor/bin", spec) != 0 {
+        return Err(libc::EIO);
+    }
+    Ok(())
+}

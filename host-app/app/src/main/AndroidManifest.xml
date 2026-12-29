@@ -43,6 +43,13 @@
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard|navigation" />
 
+        <!-- 后端 B 的镜像检查进程。仅通过应用内显式绑定获得只读镜像句柄。 -->
+        <service
+            android:name=".userspace.GuestInspectionService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":vproc0" />
+
         <!-- 独立监控与运行时进程：将 VM 生命周期与 Activity 重建彻底解耦 -->
         <service
             android:name=".service.VmSupervisorService"

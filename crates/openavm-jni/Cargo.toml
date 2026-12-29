@@ -12,6 +12,7 @@ jni.workspace = true
 openavm-core.workspace = true
 openavm-protocol.workspace = true
 openavm-storage.workspace = true
+openavm-userspace = { path = "../openavm-userspace" }
 serde.workspace = true
 serde_json.workspace = true
 

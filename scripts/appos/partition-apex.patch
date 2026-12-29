@@ -1,0 +1,21 @@
+--- a/unpack/src/apex.rs
++++ b/unpack/src/apex.rs
+@@ -252,8 +252,17 @@
+ pub fn extract_facts(store: &mut Store) -> Result<Vec<crate::facts::ApexFact>> {
++    extract_selected(store, |path| {
++        path.starts_with("/system/apex/") || path.starts_with("/system/system_ext/apex/")
++    })
++}
++
++pub fn extract_selected(
++    store: &mut Store,
++    include: impl Fn(&str) -> bool,
++) -> Result<Vec<crate::facts::ApexFact>> {
+     let items: Vec<_> = store
+         .entries
+         .values()
+         .filter(|e| {
+             e.t == 'f'
+-                && (e.p.starts_with("/system/apex/") || e.p.starts_with("/system/system_ext/apex/"))
++                && include(&e.p)
+                 && (e.p.ends_with(".apex") || e.p.ends_with(".capex"))

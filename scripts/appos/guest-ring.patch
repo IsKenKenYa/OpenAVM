@@ -1,0 +1,78 @@
+--- a/ukernel/service/src/main.rs
++++ b/ukernel/service/src/main.rs
+@@ -28,1 +28,2 @@
+-mod bpf_io;
++mod bpf_io;
++mod openavm_shared;
+--- a/ukernel/service/src/bpf_io.rs
++++ b/ukernel/service/src/bpf_io.rs
+@@ -39,1 +39,6 @@
+-struct Entry {
++#[path = "openavm_ring.rs"]
++mod ring;
++
++struct Entry {
++    network_ring: bool,
++    ring: Option<ring::Ring>,
+@@ -153,1 +158,1 @@
+-                live.insert(key, Entry { obj, node, opens: 0, pending: 1, pinned: false });
++                live.insert(key, Entry { network_ring: false, ring: None, obj, node, opens: 0, pending: 1, pinned: false });
+@@ -462,1 +467,8 @@
+-        // A program's fd is O_RDWR whatever was asked (bpf_prog_new_fd).
++        // netd.o is pinned under a temporary name and atomically renamed.
++        // Validate the final pin after the normal bpffs object lookup.
++        if ring::supported(&host, &obj) {
++            let mut live = self.live.lock().map_err(|_| err(libc::EIO))?;
++            let entry = live.get_mut(&(kind, id)).ok_or(err(libc::ENOENT))?;
++            entry.network_ring = true;
++        }
++        // A program's fd is O_RDWR whatever was asked (bpf_prog_new_fd).
+@@ -618,1 +630,4 @@
+-impl File for BpfFd {
++impl File for BpfFd {
++    fn mmap(&self, _: &OpenFile, call: &Call, req: &crate::vfs::MmapReq) -> Result<crate::vfs::Mapping, i64> {
++        ring::mmap(self, call, req)
++    }
+--- a/ukernel/service/src/channel.rs
++++ b/ukernel/service/src/channel.rs
+@@ -239,1 +239,5 @@
+-    /// Have the shim apply MADV_DONTFORK to the mapping of `reply_fd`
++    pub fn reply_mirror(&self) {
++        self.reply.borrow_mut().flags |= appos_proto::RESULT_MIRROR;
++    }
++
++    /// Have the shim apply MADV_DONTFORK to the mapping of `reply_fd`
+--- a/ukernel/proto/src/lib.rs
++++ b/ukernel/proto/src/lib.rs
+@@ -71,1 +71,2 @@
+-pub const RESULT_DONTFORK: u32 = 8;
++pub const RESULT_DONTFORK: u32 = 8;
++pub const RESULT_MIRROR: u32 = 16;
+@@ -343,1 +344,2 @@
+-    ("APPOS_RESULT_DONTFORK", RESULT_DONTFORK as i64),
++    ("APPOS_RESULT_DONTFORK", RESULT_DONTFORK as i64),
++    ("APPOS_RESULT_MIRROR", RESULT_MIRROR as i64),
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -269,1 +269,2 @@
+-#define APPOS_RESULT_DONTFORK 8U           /* RESULT: apply MADV_DONTFORK after mmap */
++#define APPOS_RESULT_DONTFORK 8U           /* RESULT: apply MADV_DONTFORK after mmap */
++#define APPOS_RESULT_MIRROR 16U            /* RESULT: read-only ring, map second half at offset zero */
+--- a/loader/shim/vfd.c
++++ b/loader/shim/vfd.c
+@@ -1470,1 +1470,14 @@
+-    r=s6(mmap,c->args[0],c->args[1],reply.args[1],reply.args[2],reply.recv_fd,reply.args[0]);
++    if((reply.flags&APPOS_RESULT_MIRROR) &&
++       (reply.args[0]!=0 || reply.args[1]!=PROT_READ || reply.args[2]!=MAP_SHARED ||
++        (c->args[1]!=8192 && c->args[1]!=16384))) {
++        s1(close,reply.recv_fd);
++        return -EINVAL;
++    }
++    r=s6(mmap,c->args[0],c->args[1],reply.args[1],reply.args[2],reply.recv_fd,reply.args[0]);
++    /* A Guest BPF record can cross the ring boundary. Reuse the same
++     * read-only pages in the second half of this fresh reservation. */
++    if(!bad(r) && (reply.flags&APPOS_RESULT_MIRROR)) {
++        long half=c->args[1]/2;
++        long second=s6(mmap,r+half,half,PROT_READ,MAP_SHARED|MAP_FIXED,reply.recv_fd,0);
++        if(bad(second)) { s2(munmap,r,c->args[1]); r=second; }
++    }

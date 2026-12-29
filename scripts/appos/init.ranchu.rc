@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Only the AppOS guest's private vdc. No formatting or host block devices.
+on late-fs
+    mount_all /vendor/etc/fstab.ranchu --late

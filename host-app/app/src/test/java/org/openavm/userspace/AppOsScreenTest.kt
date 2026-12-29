@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class AppOsScreenTest {
+    @Test fun portraitTouchProjectsIntoThePhysicalViewport() {
+        val phone = AppOsScreen.PHONE
+        assertEquals(304f / 1024, phone.panelX(0f, 640, 1184))
+        assertEquals(719f / 1024, phone.panelX(1f, 640, 1184))
+        assertEquals(451f, phone.panelX(188f / 1260, 640, 1184) * 1260, 1f)
+        assertEquals(0.25f, phone.panelX(0.25f, 1024, 768))
+        for (screen in AppOsScreen.entries) {
+            val mid = screen.panelX(0.5f, screen.width, screen.height)
+            assertEquals(0.5f, mid, 0.001f)
+        }
+    }
+
+    @Test fun widerScreensOnlyProjectTheVerticalAxis() {
+        val wide = AppOsScreen.ULTRAWIDE
+        assertEquals(213f / 768, wide.panelY(0f, 1536, 512))
+        assertEquals(554f / 768, wide.panelY(1f, 1536, 512))
+        assertEquals(0.25f, wide.panelY(0.25f, 1024, 768))
+        assertEquals(0.25f, wide.panelX(0.25f, 1536, 512))
+        for (screen in AppOsScreen.entries) {
+            val mid = screen.panelY(0.5f, screen.width, screen.height)
+            assertEquals(0.5f, mid, 0.001f)
+        }
+    }
+
+    @Test fun layoutCodesAndSizesMatchTheGuest() {
+        assertEquals(
+            listOf(
+                "L1024x768", "P640x1184", "T640x1280", "X640x1376",
+                "H640x1136", "C640x1024", "D768x1024", "S768x768",
+                "W1136x640", "F1376x640", "U1536x512",
+            ),
+            AppOsScreen.entries.map { "${it.code}${it.width}x${it.height}" },
+        )
+        for (screen in AppOsScreen.entries) {
+            assertEquals(screen, AppOsScreen.fit(screen.width * 2, screen.height * 2))
+        }
+    }
+
+    @Test fun fitsTheAvailableGuestAreaRatherThanTheWholePanel() {
+        assertEquals(AppOsScreen.PHONE, AppOsScreen.fit(1260, 2324))
+        assertEquals(AppOsScreen.LONG, AppOsScreen.fit(1260, 2800))
+        assertEquals(AppOsScreen.WIDE, AppOsScreen.fit(2324, 1260))
+        assertEquals(AppOsScreen.ULTRAWIDE, AppOsScreen.fit(2660, 924))
+        assertEquals(AppOsScreen.HD, AppOsScreen.fit(1080, 1920))
+        assertEquals(AppOsScreen.SQUARE, AppOsScreen.fit(Int.MAX_VALUE, Int.MAX_VALUE))
+    }
+
+    @Test fun reservesSafeInsetsAndBothPreviewBarsBeforeChoosingALayout() {
+        assertEquals(AppOsScreen.PHONE, AppOsScreen.fromWindow(1260, 2800, 0, 140, 0, 0, 168))
+        assertEquals(AppOsScreen.HD, AppOsScreen.fromWindow(1260, 2800, 0, 140, 0, 126, 168))
+        assertEquals(AppOsScreen.TABLET, AppOsScreen.fromWindow(920, 1160, 24, 20, 128, 20, 48))
+        assertEquals(AppOsScreen.LEGACY, AppOsScreen.fromWindow(1260, 300, 0, 0, 0, 0, 168))
+        assertEquals(AppOsScreen.LEGACY, AppOsScreen.fromWindow(10, 20, -5, 0, 0, 0, 1))
+        assertEquals(AppOsScreen.LEGACY, AppOsScreen.fromWindow(10, 20, 0, 0, 0, 0, Int.MAX_VALUE))
+    }
+
+    @Test fun noUsableBoundsSelectTheLegacyLayout() {
+        for (edge in listOf(0, -1, Int.MIN_VALUE)) {
+            assertEquals(AppOsScreen.LEGACY, AppOsScreen.fit(edge, 1280))
+            assertEquals(AppOsScreen.LEGACY, AppOsScreen.fit(720, edge))
+        }
+    }
+}

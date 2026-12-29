@@ -1,0 +1,267 @@
+--- a/service/src/selinuxfs.rs
++++ b/service/src/selinuxfs.rs
+@@ -1,26 +1,11 @@
+-//! selinuxfs and the process contexts (M2-07): what libselinux, init and servicemanager
+-//! need from a kernel with SELinux, under one consistent story. The guest sees an
+-//! SELinux that loads its policy, goes enforcing when told, and allows everything.
+-//!
+-//! - One selinuxfs per instance, like the kernel's one superblock. Every mount of it is
+-//!   a row on one host directory (`Storage::mount_pseudo`), with `ROW_F_SELINUXFS` so
+-//!   `statfs` says SELINUX_MAGIC, and the files with behaviour are nodes at the mount's
+-//!   path, shadowing placeholders of the same name that make the directory list right.
+-//!   `null` is a character device file there, 1:3, so it opens the host's /dev/null.
+-//! - `load` keeps the policy as written and `policy` reads it back; nothing parses it.
+-//!   The first load writes `class/` from the image's plat_sepolicy.cil, numbered as the
+-//!   CIL compiler numbers classes and permissions (`crate::sepolicy`): libselinux reads
+-//!   those before any `selinux_check_access`.
+-//! - `status` is one page of shared memory under the kernel's seqlock, mapped read-only.
+-//! - `access` allows everything; `create`, `relabel` and `member` give the kernel's
+-//!   answer for a policy with no transition rules, except that a process created from
+-//!   an `X_exec` file becomes `X`: `sepolicy::compute_context`.
+-//! - A thread's six contexts are in its `Cred` (`crate::cred::SecCtx`). Reading
+-//!   `/proc/<pid>/attr/<name>` is `ID_PROC`; writing goes through a node per open
+-//!   (`SEC_ATTR`), and an exec moves them like `selinux_bprm_creds_for_exec`.
+-
+-use crate::channel::Call;
+-use crate::identity;
+-use crate::sepolicy::{self, ClassTable, Compute, Genfs, StatusPage};
++//! OpenAVM native diagnostics: gate policy publication and libselinux queries
++//! on the pinned Guest policy. This does not implement full kernel mediation.
++
++#[path = "openavm_policy.rs"]
++pub(crate) mod trusted;
++
++use crate::channel::Call;
++use crate::identity;
++use crate::sepolicy::{self, ClassTable, Genfs, StatusPage};
+ use crate::shm::NodeAttrs;
+ use crate::vfs::{File, Mapping, MmapReq, Node, OpenFile, Vfs};
+@@ -37,6 +22,6 @@
+ pub const POLICYDB_VERSION_MAX: u32 = 33;
+ pub const SELINUX_MAGIC: u32 = 0xf97c_ff8c;
+-/// `sel_write_load` refuses more.
+-const MAX_POLICY: usize = 64 << 20;
++/// The policy adapter accepts only inputs strictly below 16 MiB.
++const MAX_POLICY: usize = (1 << 24) - 1;
+ /// SIMPLE_TRANSACTION_LIMIT: a page less the size word.
+ const TRANSACTION_LIMIT: usize = 4096 - 8;
+@@ -88,5 +73,5 @@
+     ("checkreqprot", 0o644, Kind::CheckReqProt),
+     ("reject_unknown", 0o444, Kind::Text("0")),
+-    ("deny_unknown", 0o444, Kind::Text("0")),
++    ("deny_unknown", 0o444, Kind::Text("1")),
+     ("status", 0o444, Kind::Status),
+     ("policy", 0o444, Kind::Policy),
+@@ -99,5 +84,5 @@
+     policy: Arc<Vec<u8>>,
+     loads: u32,
+-    classes: Arc<ClassTable>,
++    verified: Option<trusted::Policy>,
+     /// The image's `genfscon bpf` rules, read with the classes (M3-04).
+     genfs_bpf: Arc<Genfs>,
+@@ -107,5 +92,4 @@
+     /// Mount targets that have the nodes, and each one's `policy` node.
+     targets: HashMap<String, u32>,
+-    classes_written: bool,
+ }
+
+@@ -158,6 +142,5 @@
+     pub fn new(vfs: Arc<Vfs>, status_path: Option<&Path>) -> io::Result<Arc<SeLinux>> {
+         let (status_fd, status_path, page) = status_memory(status_path)?;
+-        // The kernel boots permissive, deny_unknown off until a policy says.
+-        StatusPage::new(page).init(false, false);
++        StatusPage::new(page).init(false, true);
+         Ok(Arc::new(SeLinux {
+             vfs,
+@@ -170,5 +153,5 @@
+                 policy: Arc::new(Vec::new()),
+                 loads: 0,
+-                classes: Arc::new(ClassTable::default()),
++                verified: None,
+                 genfs_bpf: Arc::new(Genfs::default()),
+                 dir: None,
+@@ -175,5 +158,4 @@
+                 dev: None,
+                 targets: HashMap::new(),
+-                classes_written: false,
+             }),
+             cil: OnceLock::new(),
+@@ -291,68 +273,48 @@
+     }
+
+-    /// The whole of one write to `load`.
+-    fn load(&self, policy: Vec<u8>) -> i64 {
+-        if policy.len() < 4 || u32::from_le_bytes(policy[..4].try_into().expect("4 bytes")) != SELINUX_MAGIC {
+-            return err(libc::EINVAL);
+-        }
+-        let len = policy.len();
+-        let mut st = self.lock();
+-        st.policy = Arc::new(policy);
+-        st.loads += 1;
+-        self.status().policy_loaded(false);
+-        if !st.classes_written {
+-            if let Some(source) = self.cil.get() {
+-                let cil = source().unwrap_or_default();
+-                let text = String::from_utf8_lossy(&cil);
+-                st.classes = Arc::new(ClassTable::from_cil(&[&text]));
+-                st.genfs_bpf = Arc::new(Genfs::from_cil(&text, "bpf"));
+-            }
+-            if let Some(dir) = st.dir.clone() {
+-                if let Err(error) = write_classes(&dir.join("class"), &st.classes) {
+-                    eprintln!("appos-kernel: selinuxfs classes: {error}");
+-                }
+-            }
+-            st.classes_written = true;
+-        }
+-        for &node in st.targets.values() {
+-            self.vfs.set_size(node, len as u64);
+-        }
+-        len as i64
+-    }
+-
+-    fn set_enforcing(&self, on: bool) {
+-        let mut st = self.lock();
+-        if st.enforcing != on {
+-            st.enforcing = on;
+-            self.status().set_enforcing(on);
+-        }
+-    }
+-
+-    fn transaction(&self, txn: Txn, data: &[u8]) -> Result<Vec<u8>, i32> {
+-        let text = |s: String| {
+-            let mut v = s.into_bytes();
+-            v.push(0);
+-            v
+-        };
+-        match txn {
+-            Txn::Context => sepolicy::context_answer(data),
+-            Txn::User => sepolicy::user_answer(data),
+-            Txn::Access => {
+-                sepolicy::parse_access(data)?;
+-                Ok(sepolicy::access_answer(self.lock().loads).into_bytes())
+-            }
+-            Txn::Create | Txn::Relabel | Txn::Member => {
+-                let req = sepolicy::parse_compute(data)?;
+-                let classes = self.lock().classes.clone();
+-                let class = classes.by_index(req.tclass).map_or("", |c| c.name.as_str());
+-                let kind = match txn {
+-                    Txn::Create => Compute::Create,
+-                    Txn::Relabel => Compute::Relabel,
+-                    _ => Compute::Member,
+-                };
+-                Ok(text(sepolicy::compute_context(kind, &req.scon, &req.tcon, class)))
+-            }
+-        }
+-    }
++    /// The adapter is process-local and immutable. A failed load never
++    /// publishes the policy, the status page update or a transaction handle.
++    fn load(&self, policy: Vec<u8>) -> i64 {
++        let Some(cil) = self.cil.get().and_then(|source| source()) else {
++            eprintln!("appos-kernel: selinux: missing platform CIL");
++            return err(libc::ENOENT);
++        };
++        let Ok(text) = std::str::from_utf8(&cil) else { return err(libc::EINVAL) };
++        let classes = ClassTable::from_cil(&[text]);
++        let mut st = self.lock();
++        if st.loads != 0 {
++            return err(libc::EBUSY);
++        }
++        let Some(dir) = st.dir.as_ref() else { return err(libc::ENODEV) };
++        let verified = match trusted::Policy::load(&policy, &classes) {
++            Ok(value) => value,
++            Err(errno) => {
++                eprintln!("appos-kernel: selinux: policy validation failed errno={errno}");
++                return err(errno);
++            }
++        };
++        if let Err(error) = write_classes(&dir.join("class"), &classes) {
++            eprintln!("appos-kernel: selinuxfs classes: {error}");
++            return err(libc::EIO);
++        }
++        let len = policy.len();
++        st.genfs_bpf = Arc::new(Genfs::from_cil(text, "bpf"));
++        st.policy = Arc::new(policy);
++        st.verified = Some(verified);
++        st.loads = 1;
++        st.enforcing = true;
++        for &node in st.targets.values() {
++            self.vfs.set_size(node, len as u64);
++        }
++        self.status().set_enforcing(true);
++        self.status().policy_loaded(true);
++        eprintln!("appos-kernel: selinux: verified v33 MLS bytes={len} allow=1 deny=1");
++        len as i64
++    }
++
++    fn transaction(&self, txn: Txn, data: &[u8]) -> Result<Vec<u8>, i32> {
++        let st = self.lock();
++        st.verified.as_ref().ok_or(libc::EACCES)?.answer(txn, data, st.loads)
++    }
+
+     /// A fd for a read-only mapping of the status page: the guest cannot make it
+@@ -432,5 +394,10 @@
+ }
+
+-impl File for SeFile {
++fn instance_init(call: &Call) -> bool {
++    let host = call.proc().host_pid;
++    host != 0 && host == call.inst().identity.init_host()
++}
++
++impl File for SeFile {
+     fn read(&self, _of: &OpenFile, _call: &Call, pos: u64, out: &mut [u8]) -> Result<usize, i64> {
+         let body: Vec<u8> = match self.kind {
+@@ -450,5 +417,8 @@
+     }
+
+-    fn write(&self, _of: &OpenFile, _call: &Call, pos: u64, data: &[u8]) -> Result<usize, i64> {
++    fn write(&self, _of: &OpenFile, call: &Call, pos: u64, data: &[u8]) -> Result<usize, i64> {
++        if matches!(self.kind, Kind::Load | Kind::Enforce | Kind::CheckReqProt) && !instance_init(call) {
++            return Err(err(libc::EACCES));
++        }
+         if matches!(self.kind, Kind::Status | Kind::Policy | Kind::PolicyVers | Kind::Text(_)) {
+             return Err(err(libc::EINVAL));
+@@ -468,18 +438,22 @@
+     }
+
+-    fn write_done(&self, _of: &OpenFile, _call: &Call, result: i64) -> i64 {
+-        let data = std::mem::take(&mut *self.pending.lock().expect("pending"));
+-        if result < 0 {
+-            return result;
+-        }
+-        match self.kind {
+-            Kind::Load => self.se.load(data),
+-            Kind::Enforce => match sepolicy::parse_int(&data) {
+-                Ok(value) => {
+-                    self.se.set_enforcing(value != 0);
+-                    result
+-                }
+-                Err(errno) => err(errno),
+-            },
++    fn write_done(&self, _of: &OpenFile, call: &Call, result: i64) -> i64 {
++        let Ok(mut pending) = self.pending.lock() else { return err(libc::EIO) };
++        let data = std::mem::take(&mut *pending);
++        drop(pending);
++        if result < 0 {
++            return result;
++        }
++        if matches!(self.kind, Kind::Load | Kind::Enforce | Kind::CheckReqProt) && !instance_init(call) {
++            return err(libc::EACCES);
++        }
++        match self.kind {
++            Kind::Load if usize::try_from(result).ok() == Some(data.len()) => self.se.load(data),
++            Kind::Load => err(libc::EINVAL),
++            Kind::Enforce => match sepolicy::parse_int(&data) {
++                Ok(1) if self.se.loaded() => result,
++                Ok(_) => err(libc::EACCES),
++                Err(errno) => err(errno),
++            },
+             Kind::CheckReqProt => match sepolicy::parse_int(&data) {
+                 Ok(value) => {
+@@ -762,5 +736,5 @@
+         assert_eq!(POLICYDB_VERSION_MAX, 33);
+         assert_eq!(text("mls"), Some(Kind::Text("1")));
+-        assert_eq!(text("deny_unknown"), Some(Kind::Text("0")));
++        assert_eq!(text("deny_unknown"), Some(Kind::Text("1")));
+         let modes: HashMap<&str, u32> = FILES.iter().map(|f| (f.0, f.1)).collect();
+         assert_eq!((modes["load"], modes["enforce"], modes["status"], modes["access"]), (0o600, 0o644, 0o444, 0o666));

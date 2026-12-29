@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Software only. Join init's regular early HAL lifecycle, including restarts.
+service openavm-keymint /system/bin/openavm-keymint --serve
+    class early_hal
+    user nobody
+    group nobody
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/default

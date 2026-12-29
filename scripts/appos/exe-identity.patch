@@ -1,0 +1,90 @@
+--- a/loader/shim/shim.h
++++ b/loader/shim/shim.h
+@@ -282,1 +282,1 @@
+-    uint32_t flags, pad;
++    uint32_t flags, image_entry;       /* 1-based immutable index, 0 for non-image */
+@@ -288,1 +288,1 @@
+-    uint32_t umask, pad2;
++    uint32_t umask, image_dev, image_row;         /* executable's original mount across exec */
+--- a/loader/shim/internal.h
++++ b/loader/shim/internal.h
+@@ -299,1 +299,2 @@
+-    uint32_t mode, uid, gid;
++    uint32_t mode, uid, gid;
++    uint32_t image_entry, image_dev, image_row;
+@@ -313,1 +314,4 @@
+-const char *shim_exec_host_exe(void);
++const char *shim_exec_host_exe(void);
++uint32_t shim_image_id(const struct appos_ientry *e);
++const struct appos_ientry *shim_image_entry(uint32_t id);
++const struct appos_ientry *shim_exec_image(uint32_t *dev, uint32_t *row);
+--- a/loader/shim/view.c
++++ b/loader/shim/view.c
+@@ -137,1 +137,15 @@
+-const struct appos_ientry *shim_index_find(const char *key, size_t len) {
++/* Stable for the instance, even when the path is unmounted or rebound. */
++uint32_t shim_image_id(const struct appos_ientry *e) {
++    const struct appos_index_header *h=index_header();
++    if(!h || !e) return 0;
++    const struct appos_ientry *entries=(const void *)index_at(h->entries_off);
++    return 1U+(uint32_t)(e-entries);
++}
++const struct appos_ientry *shim_image_entry(uint32_t id) {
++    const struct appos_index_header *h=index_header();
++    if(!h || !id || id>h->entries) return 0;
++    const struct appos_ientry *entries=(const void *)index_at(h->entries_off);
++    return &entries[id-1];
++}
++
++const struct appos_ientry *shim_index_find(const char *key, size_t len) {
+--- a/loader/shim/exec.c
++++ b/loader/shim/exec.c
+@@ -101,1 +101,6 @@
+-const char *shim_exec_host_exe(void) { return host_exe; }
++const char *shim_exec_host_exe(void) { return host_exe; }
++const struct appos_ientry *shim_exec_image(uint32_t *dev, uint32_t *row) {
++    *dev=arrived.image_dev;
++    if(row) *row=arrived.image_row;
++    return shim_image_entry(arrived.image_entry);
++}
+@@ -212,1 +217,4 @@
+-        f->mode=e->mode; f->uid=e->uid; f->gid=e->gid;
++        f->mode=e->mode; f->uid=e->uid; f->gid=e->gid;
++        f->image_entry=shim_image_id(e);
++        f->image_dev=v.row.dev;
++        f->image_row=v.row.id;
+@@ -457,1 +465,4 @@
+-    if(j->seen.viewed) return text_put(j->st.guest_exe,guest);
++    j->st.image_entry=j->seen.image_entry;
++    j->st.image_dev=j->seen.image_dev;
++    j->st.image_row=j->seen.image_row;
++    if(j->seen.viewed) return text_put(j->st.guest_exe,guest);
+--- a/loader/shim/vfd.c
++++ b/loader/shim/vfd.c
+@@ -628,1 +628,12 @@
+-static long pass_open(struct shim_call *c, int arg, struct view_path *v, long flags) {
++static int is_exe(const char *path);
++static long pass_open(struct shim_call *c, int arg, struct view_path *v, long flags) {
++    /* Bionic resolves /proc/self/exe via an fd. Preserve the mount of the
++     * original exec rather than guessing an alias by content digest. */
++    if(!(flags&O_NOFOLLOW) && is_exe(v->guest)) {
++        uint32_t dev, row;
++        const struct appos_ientry *e=shim_exec_image(&dev,&row);
++        if(e && S_ISREG(e->mode)) {
++            v->entry=e; v->row.dev=dev; v->row.id=row;
++            return tree_open(c,v,flags);
++        }
++    }
+@@ -726,1 +737,11 @@
+-static long view_stat(struct shim_call *c, struct view_path *v, struct stat *st, int nofollow) {
++static long view_stat(struct shim_call *c, struct view_path *v, struct stat *st, int nofollow) {
++    /* stat and statx must report the Guest executable's original inode and
++     * superblock, never the filesystem storing the deduplicated blob. */
++    if(!nofollow && shim_view_kind(v)==VP_PASS && is_exe(v->guest)) {
++        uint32_t dev;
++        const struct appos_ientry *e=shim_exec_image(&dev,0);
++        if(e && S_ISREG(e->mode)) {
++            entry_stat(st,e,dev);
++            return 0;
++        }
++    }

@@ -1,0 +1,42 @@
+--- a/ukernel/service/src/openavm_vendor.rs
++++ b/ukernel/service/src/openavm_vendor.rs
+@@ -18,1 +18,14 @@
+-const FILES: &[(&str, &[u8])] = &[
++#[path = "openavm_vendor/openavm_egl.rs"]
++mod gralloc;
++
++// Packed in the signed AppOS Debug kernel. The fixed HAL set is verified at
++// build time. No graphics device or driver is obtained from the host.
++const EGL: &[(&str, &[u8])] = &[
++    ("lib64/hw/vulkan.pastel.so", include_bytes!("openavm_vendor/egl/vulkan.pastel.so")),
++    ("lib64/libbase.so", include_bytes!("openavm_vendor/egl/libbase.so")),
++    ("lib64/libc++.so", include_bytes!("openavm_vendor/egl/libc++.so")),
++    ("lib64/libcutils.so", include_bytes!("openavm_vendor/egl/libcutils.so")),
++    ("lib64/libhardware.so", include_bytes!("openavm_vendor/egl/libhardware.so")),
++];
++
++const FILES: &[(&str, &[u8])] = &[
+@@ -78,1 +91,2 @@
+-    let ty = match name {
++    let ty = match name {
++        name if name.starts_with("lib64/") && name.ends_with(".so") => "same_process_hal_file",
+@@ -166,1 +180,12 @@
+-        if boot {
++        let mut services = gralloc::Services::default();
++        if boot {
++            for (name, ty) in [("lib64", "vendor_file"), ("lib64/hw", "vendor_hal_file")] {
++                let path = format!("{dir}/{name}");
++                fs::create_dir(&path).map_err(|_| libc::EIO)?;
++                meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
++                label(&path, ty)?;
++            }
++            for &(name, bytes) in EGL {
++                put(dir, name, bytes)?;
++            }
++            services = gralloc::stage(self, dir)?;
+@@ -182,1 +207,4 @@
+-        Ok(())
++        if boot {
++            gralloc::mount_bin(self, st, ns, services)?;
++        }
++        Ok(())

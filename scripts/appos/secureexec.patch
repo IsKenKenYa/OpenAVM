@@ -1,0 +1,45 @@
+--- a/ukernel/service/src/cred.rs
++++ b/ukernel/service/src/cred.rs
+@@ -68,1 +68,3 @@
+-    pub no_new_privs: bool,
++    pub no_new_privs: bool,
++    /// SELinux secure-exec result for this image, recomputed at each exec.
++    pub secure_exec: bool,
+@@ -134,1 +136,2 @@
+-            no_new_privs: false,
++            no_new_privs: false,
++            secure_exec: false,
+--- a/ukernel/service/src/identity.rs
++++ b/ukernel/service/src/identity.rs
+@@ -172,2 +172,3 @@
+         next.exec(file);
++        next.secure_exec = crate::selinuxfs::trusted::secure_exec(&next.sec.prev, &next.sec.current);
+         self.intern(next)
+@@ -351,1 +352,2 @@
+-        flags: if cred.no_new_privs { CRED_F_NNP } else { 0 },
++        flags: (if cred.no_new_privs { CRED_F_NNP } else { 0 })
++            | (if cred.secure_exec { CRED_F_SECUREEXEC } else { 0 }),
+--- a/ukernel/proto/src/lib.rs
++++ b/ukernel/proto/src/lib.rs
+@@ -303,1 +303,2 @@
+-pub const CRED_F_NNP: u32 = 1;
++pub const CRED_F_NNP: u32 = 1;
++pub const CRED_F_SECUREEXEC: u32 = 2;
+@@ -452,1 +453,2 @@
+-    ("APPOS_CRED_F_NNP", CRED_F_NNP as i64),
++    ("APPOS_CRED_F_NNP", CRED_F_NNP as i64),
++    ("APPOS_CRED_F_SECUREEXEC", CRED_F_SECUREEXEC as i64),
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -444,1 +444,2 @@
+-#define APPOS_CRED_F_NNP 1U                /* no_new_privs, the guest's own */
++#define APPOS_CRED_F_NNP 1U                /* no_new_privs, the guest's own */
++#define APPOS_CRED_F_SECUREEXEC 2U         /* SELinux transition requires AT_SECURE */
+--- a/loader/shim/exec.c
++++ b/loader/shim/exec.c
+@@ -657,1 +657,4 @@
+-        case AT_SECURE: w[1]=me->euid!=me->uid || me->egid!=me->gid; break;
++        case AT_SECURE:
++            w[1]=me->euid!=me->uid || me->egid!=me->gid ||
++                 (me->flags&APPOS_CRED_F_SECUREEXEC);
++            break;

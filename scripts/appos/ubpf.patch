@@ -1,0 +1,45 @@
+--- a/ukernel/service/src/bpf.rs
++++ b/ukernel/service/src/bpf.rs
+@@ -813,1 +813,5 @@
+-pub struct Prog {
++#[path = "openavm_ubpf.rs"]
++pub(crate) mod openavm_ubpf;
++
++pub struct Prog {
++    pub(crate) image: std::sync::OnceLock<openavm_ubpf::Image>,
+@@ -829,1 +833,5 @@
+-        out[8..16].copy_from_slice(&self.tag);
++        out[8..16].copy_from_slice(&self.tag);
++        if let Some(image) = self.image.get() {
++            put32(&mut out, 16, image.arm64.len() as u32);
++            put32(&mut out, 20, image.translated.len() as u32);
++        }
+@@ -1049,1 +1057,2 @@
+-        let prog = Arc::new(Prog {
++        let prog = Arc::new(Prog {
++            image: Default::default(),
+--- a/ukernel/service/src/bpf_io.rs
++++ b/ukernel/service/src/bpf_io.rs
+@@ -355,1 +355,7 @@
+-        let prog = self
++        let image = if privileged && cred.euid == 0 && matches!(&*cred.sec.current,
++            "u:r:bpfloader:s0" | "u:r:bpfloader_platform:s0") {
++            Some(bpf::openavm_ubpf::compile(&insns, |fd| self.map(call, fd).map(|(map, _)| map))?)
++        } else {
++            None
++        };
++        let prog = self
+@@ -361,1 +367,4 @@
+-        // The verifier said nothing: an empty log.
++        if let Some(image) = image {
++            prog.image.set(image).map_err(|_| err(libc::EIO))?;
++        }
++        // The verifier said nothing: an empty log.
+@@ -618,1 +627,6 @@
+-    call.inst().bpf.call(call)
++    let result = call.inst().bpf.call(call);
++    if result < 0 && matches!(&*identity::caller(call).sec.current,
++        "u:r:bpfloader:s0" | "u:r:bpfloader_platform:s0") {
++        eprintln!("appos-kernel: bpf cmd={} errno={}", call.args[0], -result);
++    }
++    result

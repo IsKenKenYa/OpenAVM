@@ -1,0 +1,19 @@
+--- a/ukernel/service/src/openavm_vendor.rs
++++ b/ukernel/service/src/openavm_vendor.rs
+@@ -17,6 +17,8 @@
+ 
+ #[path = "openavm_vendor/openavm_egl.rs"]
+ mod gralloc;
++#[path = "openavm_preview.rs"]
++mod preview;
+ 
+ // Packed in the signed AppOS Debug kernel. The fixed HAL set is verified at
+ // build time. No graphics device or driver is obtained from the host.
+@@ -189,6 +191,7 @@
+                 put(dir, name, bytes)?;
+             }
+             services = gralloc::stage(self, dir)?;
++            preview::stage(self, dir);
+             // The pinned GSI ships CompanionDeviceManager, Launcher3QuickStep
+             // and LatinIME. Only opt into the corresponding framework
+             // services. Do not inherit physical Cuttlefish hardware claims.

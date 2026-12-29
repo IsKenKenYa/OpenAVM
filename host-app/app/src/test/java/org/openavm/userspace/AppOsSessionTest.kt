@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Test
+import org.openavm.userspace.AppOsSession.End
+
+class AppOsSessionTest {
+    @Test fun liveDisplayCanRemainIdleWithoutAFrameDeadline() {
+        val session = AppOsSession()
+        assertNull(session.check(59_999, false))
+        assertEquals(End.NO_DISPLAY, session.check(60_000, false))
+        session.streamFrame()
+        assertNull(session.check(120_000, false))
+        assertNull(session.check(86_400_000, false))
+        session.requestStop()
+        assertEquals(End.USER, session.check(86_400_001, false))
+    }
+
+    @Test fun fallbackRemainsBoundedAndCannotLiftTheLimit() {
+        val session = AppOsSession()
+        session.fallbackFrame()
+        assertNull(session.check(119_999, false))
+        assertEquals(End.FALLBACK_LIMIT, session.check(120_000, false))
+    }
+
+    @Test fun thermalAndTransportFailureStopEvenALiveSession() {
+        val session = AppOsSession()
+        session.streamFrame()
+        assertEquals(End.THERMAL, session.check(90_000, true))
+        session.disconnect()
+        assertEquals(End.DISCONNECTED, session.check(91_000, false))
+    }
+
+    @Test fun trimIsOffUnlessExplicitlyRequestedForThisBoot() {
+        val token = "e".repeat(32)
+        assertEquals(token, previewRequestBytes(token, false).decodeToString())
+        assertEquals(token + "T", previewRequestBytes(token, true).decodeToString())
+        assertThrows(IllegalArgumentException::class.java) { previewRequestBytes(token + "T", false) }
+    }
+
+    @Test fun frameCapsUseAnExplicitLayoutAndPreserveDefaultRequests() {
+        val token = "0123456789abcdef".repeat(2)
+        assertEquals(listOf(0, 10, 20, 30, 60, 90, 120, 144, 165), AppOsFrameCap.entries.map { it.fps })
+        val codes = mapOf(0 to "M", 10 to "1", 30 to "3", 60 to "6", 90 to "9", 120 to "A", 144 to "B", 165 to "C")
+        for (screen in AppOsScreen.entries) for (trim in listOf(false, true)) {
+            val mode = if (trim) "T" else "N"
+            val default = previewRequestBytes(token, trim, screen, AppOsFrameCap.DEFAULT)
+            assertEquals(previewRequestBytes(token, trim, screen).decodeToString(), default.decodeToString())
+            for (cap in AppOsFrameCap.entries.filterNot { it == AppOsFrameCap.DEFAULT }) {
+                val code = codes.getValue(cap.fps)
+                val marker = previewRequestBytes(token, trim, screen, cap)
+                assertEquals(35, marker.size)
+                assertEquals(token + mode + screen.code + code, marker.decodeToString())
+            }
+        }
+    }
+
+    @Test fun autoRequestsExactPanelRateWithoutRoundingOrAssumingTheDevice() {
+        for (rate in listOf(59.94f, 120.00001f, 144.00002f, 165f, 240f)) {
+            assertEquals(rate, AppOsFrameCap.DISPLAY.windowRate(rate), 0f)
+        }
+        assertEquals("跟随屏幕 · 144 Hz", AppOsFrameCap.DISPLAY.label(144.00002f))
+        assertEquals(0f, AppOsFrameCap.DISPLAY.windowRate(Float.NaN), 0f)
+        assertEquals(0f, AppOsFrameCap.HIGH.windowRate(144f), 0f)
+        assertEquals(120f, AppOsFrameCap.FPS120.windowRate(165f), 0f)
+        assertEquals(90f, AppOsFrameCap.FPS165.windowRate(90f), 0f)
+    }
+
+    @Test fun adaptiveScreenCodeAndTrimFlagAreIndependent() {
+        val token = "0123456789abcdef".repeat(2)
+        for (screen in AppOsScreen.entries.filterNot { it == AppOsScreen.LEGACY }) {
+            val standard = previewRequestBytes(token, false, screen)
+            val trimmed = previewRequestBytes(token, true, screen)
+            assertEquals(34, standard.size)
+            assertEquals(34, trimmed.size)
+            assertEquals(token + "N" + screen.code, standard.decodeToString())
+            assertEquals(token + "T" + screen.code, trimmed.decodeToString())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            previewRequestBytes(token + "NP", true, AppOsScreen.PHONE)
+        }
+    }
+}

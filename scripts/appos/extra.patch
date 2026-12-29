@@ -1,0 +1,57 @@
+--- a/ukernel/service/src/apexstore.rs
++++ b/ukernel/service/src/apexstore.rs
+@@ -76,2 +76,6 @@
++#[path = "openavm_extra.rs"]
++mod openavm_extra;
++
+ #[derive(Default)]
+ pub struct Store {
++    extra: std::collections::BTreeSet<&'static str>,
+@@ -279,1 +283,1 @@
+-        Ok(Store { dir: dir.to_owned(), apexes, entries, by_blob: Default::default() })
++        Ok(Store { dir: dir.to_owned(), apexes, entries, ..Default::default() })
+@@ -317,1 +321,2 @@
+-        let tail = host_path.strip_prefix(&prefix)?;
++        let tail = host_path.strip_prefix(&prefix)
++            .or_else(|| host_path.strip_prefix(&format!("{}/extra/", self.dir.display())))?;
+@@ -407,1 +412,2 @@
+-            let flags = u32::from(entry.payload) * IENTRY_F_PAYLOAD;
++            let flags = u32::from(entry.payload) * IENTRY_F_PAYLOAD
++                | u32::from(self.extra.contains(path.as_str())) * appos_proto::IENTRY_F_EXTRA;
+--- a/ukernel/service/src/storage.rs
++++ b/ukernel/service/src/storage.rs
+@@ -854,2 +854,8 @@
+-            .get_or_init(|| match Store::load(dir) {
++            .get_or_init(|| match Store::load(dir).and_then(|mut store| {
++                if self.layout_facts.as_ref().is_some_and(|facts| facts.ramdisk.format == "absent") {
++                    store.add_openavm_files()?;
++                }
++                Ok(store)
++            }) {
+                 Ok(store) => {
++                    // Publish the merged view only after verifying every supplement.
+--- a/ukernel/proto/src/lib.rs
++++ b/ukernel/proto/src/lib.rs
+@@ -283,1 +283,2 @@
+-pub const IENTRY_F_PAYLOAD: u32 = 1;
++pub const IENTRY_F_PAYLOAD: u32 = 1;
++pub const IENTRY_F_EXTRA: u32 = 2;
+@@ -529,1 +530,2 @@
+-    ("APPOS_IENTRY_F_PAYLOAD", IENTRY_F_PAYLOAD as i64),
++    ("APPOS_IENTRY_F_PAYLOAD", IENTRY_F_PAYLOAD as i64),
++    ("APPOS_IENTRY_F_EXTRA", IENTRY_F_EXTRA as i64),
+--- a/loader/shim/proto.h
++++ b/loader/shim/proto.h
+@@ -401,1 +401,2 @@
+-#define APPOS_IENTRY_F_PAYLOAD 1U
++#define APPOS_IENTRY_F_PAYLOAD 1U
++#define APPOS_IENTRY_F_EXTRA 2U
+--- a/loader/shim/view.c
++++ b/loader/shim/view.c
+@@ -190,1 +190,2 @@
+-    for(const char *s="/blobs/";*s;) *o++=*s++;
++    const char *base=(e->flags&APPOS_IENTRY_F_EXTRA)?"/extra/":"/blobs/";
++    for(const char *s=base;*s;) *o++=*s++;
+@@ -782,1 +783,1 @@
+-    if(!prefix_is(s,"/blobs/")) return 0;
++    if(!prefix_is(s,"/blobs/") && !prefix_is(s,"/extra/")) return 0;

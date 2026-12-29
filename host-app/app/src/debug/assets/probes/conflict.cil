@@ -1,0 +1,2 @@
+; Must be rejected when compiled alongside lookup.cil.
+(allow probe_client probe_service (service_manager (add)))

@@ -1,0 +1,18 @@
+--- a/service/src/gfxhost.rs
++++ b/service/src/gfxhost.rs
+@@ -32 +32,4 @@
+-use std::time::Duration;
++use std::time::Duration;
++
++#[path = "openavm_input.rs"]
++pub(crate) mod input_only;
+--- a/service/src/main.rs
++++ b/service/src/main.rs
+@@ -283 +283,6 @@
+-    if let Some(name) = &options.gfx_host {
++    if let Some(name) = options.gfx_host.as_ref().filter(|n| n.starts_with(gfxhost::input_only::PREFIX)) {
++        if let Err(error) = gfxhost::input_only::attach(&instance.storage.input, name) {
++            eprintln!("appos-kernel: touch channel: {error}");
++            return ExitCode::FAILURE;
++        }
++    } else if let Some(name) = &options.gfx_host {

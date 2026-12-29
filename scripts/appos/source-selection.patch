@@ -1,0 +1,41 @@
+--- a/ukernel/service/src/netlink.rs
++++ b/ukernel/service/src/netlink.rs
+@@ -1219,1 +1219,10 @@
++    // Select only an address configured on the live virtual link.
++    pub(crate) fn ethernet_source(&self) -> Option<[u8; 4]> {
++        let link = self.links.iter().find(|l| l.name == "eth0" && l.flags & UP != 0)?;
++        let addr = self.addrs.iter().find(|a| {
++            a.family == INET && a.index == link.index as u32 && a.scope == 0 && a.flags & 1 == 0
++        })?;
++        Some([addr.local[0], addr.local[1], addr.local[2], addr.local[3]])
++    }
++
+     pub(crate) fn drain_ipv4_events(&mut self) -> impl Iterator<Item = Vec<u8>> + '_ {
+--- a/ukernel/service/src/netns.rs
++++ b/ukernel/service/src/netns.rs
+@@ -583,1 +583,25 @@
++        // DnsResolver uses a fresh UDP socket and a destination with port
++        // zero to select a source. No relay, no packets, no host connection.
++        if gate && rec.protocol == sockrec::IPPROTO_UDP && rec.local.is_none()
++            && rec.state == State::Fresh && rec.family == sockrec::AF_INET
++            && raw.starts_with(&[sockrec::AF_INET as u8, 0, 0, 0])
++        {
++            let dest = rec_addr(&rec, &raw, true)?;
++            let cred = identity::caller(call);
++            if v4_of(&dest).is_some_and(|v4| crate::openavm_outbound::source_lookup(v4, cred.euid, &cred.groups)) {
++                let ip = self.net.lock().map_err(|_| libc::EIO)?
++                    .ethernet_source().ok_or(libc::ENETUNREACH)?;
++                let fd = standin.as_ref().ok_or(libc::EBADF)?;
++                let mut ports = self.ports.lock().map_err(|_| libc::EIO)?;
++                let (_, port, _) = self.dgram_name(&recs, &mut ports, key, fd, &mut rec)?;
++                rec.local = Some(InetAddr::V4 { ip, port });
++                rec.peer = Some(dest);
++                rec.state = State::Connected;
++                *recs.get_mut(key).ok_or(libc::ENOTSOCK)? = rec;
++                call.reply_args([0, 0, 0]);
++                static FIRST: std::sync::Once = std::sync::Once::new();
++                FIRST.call_once(|| eprintln!("appos-kernel: openavm-ethernet: source-selected"));
++                return Ok(0);
++            }
++        }
+         let Some(dest) = connect_rec_gated(&mut rec, &raw, gate, crate::dns::available(gate))? else {

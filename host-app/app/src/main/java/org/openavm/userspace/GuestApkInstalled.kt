@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.nio.channels.Channels
+import java.nio.file.DirectoryIteratorException
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+
+private const val MAX_PACKAGE_LIST = 2 * 1024 * 1024L
+private const val MAX_APP_ENTRIES = 4096
+private val pathToken = Regex("""[a-zA-Z0-9_-]+={0,2}""")
+private val apkDigest = Regex("""[0-9a-fA-F]{64}""")
+
+/**
+ * Read a stopped Guest's rw/data tree on an IO thread. A matching package may
+ * predate this boot. The caller must check this run's install receipt separately.
+ */
+internal fun verifyGuestApkInstalled(dataRoot: File, packageName: String, size: Long, sha256: String): Boolean {
+    if (size !in 1L..APK_LIMIT || !apkDigest.matches(sha256) ||
+        packageName.length !in 3..223 || !apkName.matches(packageName)
+    ) return false
+
+    return try {
+        val root = dataRoot.toPath()
+        if (!root.isAbsolute || root != root.normalize()) return false
+        // NOFOLLOW_LINKS on a leaf alone doesn't protect its parent directories.
+        var current = root.root ?: return false
+        for (part in root) {
+            current = current.resolve(part)
+            if (!Files.isDirectory(current, NOFOLLOW_LINKS)) return false
+        }
+        val system = root.resolve("system")
+        val app = root.resolve("app")
+        if (!Files.isDirectory(system, NOFOLLOW_LINKS) || !Files.isDirectory(app, NOFOLLOW_LINKS)) return false
+        val registered = regularFileMatches(system.resolve("packages.list"), 1L..MAX_PACKAGE_LIST) { input, bytes ->
+            val raw = input.readNBytes(bytes.toInt())
+            if (raw.size.toLong() != bytes || raw.last() != '\n'.code.toByte() ||
+                raw.any { it.toInt() !in 32..126 && it != '\n'.code.toByte() }
+            ) {
+                return@regularFileMatches false
+            }
+            val record = raw.toString(Charsets.US_ASCII).lineSequence().singleOrNull {
+                it.substringBefore(' ') == packageName
+            } ?: return@regularFileMatches false
+            val uid = record.substringAfter(' ', "").substringBefore(' ')
+            uid.all { it in '0'..'9' } && uid.toIntOrNull() != null
+        }
+        if (!registered) return false
+        val apk = installedBase(app, packageName) ?: return false
+        regularFileMatches(apk, size..size) { input, bytes ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            var remaining = bytes
+            while (remaining > 0) {
+                val read = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                if (read <= 0) return@regularFileMatches false
+                digest.update(buffer, 0, read)
+                remaining -= read
+            }
+            digest.digest().toHexString().equals(sha256, ignoreCase = true)
+        }
+    } catch (_: IOException) {
+        false
+    } catch (_: InvalidPathException) {
+        false
+    } catch (_: DirectoryIteratorException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+}
+
+// Only the two levels Android 17 uses. Reject ambiguous old/new copies, even
+// when one of them still matches the requested digest.
+private fun installedBase(app: Path, packageName: String): Path? {
+    var budget = MAX_APP_ENTRIES
+    var selected: Path? = null
+    val prefix = "$packageName-"
+    Files.newDirectoryStream(app).use { groups ->
+        for (group in groups) {
+            if (--budget < 0) return null
+            val name = group.fileName.toString()
+            if (!name.startsWith("~~")) continue
+            if (!pathToken.matches(name.drop(2)) || !Files.isDirectory(group, NOFOLLOW_LINKS)) return null
+            Files.newDirectoryStream(group).use { packages ->
+                for (dir in packages) {
+                    if (--budget < 0) return null
+                    val candidate = dir.fileName.toString()
+                    if (!candidate.startsWith(prefix)) continue
+                    if (selected != null || !pathToken.matches(candidate.removePrefix(prefix)) ||
+                        !Files.isDirectory(dir, NOFOLLOW_LINKS)
+                    ) return null
+                    selected = dir.resolve("base.apk")
+                }
+            }
+        }
+    }
+    return selected
+}
+
+private inline fun regularFileMatches(path: Path, sizes: LongRange, verify: (InputStream, Long) -> Boolean): Boolean {
+    val before = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    if (!before.isRegularFile || before.size() !in sizes) return false
+    return Files.newByteChannel(path, READ, NOFOLLOW_LINKS).use { file ->
+        if (file.size() != before.size()) return false
+        val input = Channels.newInputStream(file)
+        if (!verify(input, before.size()) || input.read() != -1) return false
+        val after = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        after.isRegularFile && after.size() == before.size() && after.fileKey() == before.fileKey() &&
+            after.lastModifiedTime() == before.lastModifiedTime()
+    }
+}

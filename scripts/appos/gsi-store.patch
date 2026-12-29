@@ -1,0 +1,40 @@
+--- a/unpack/src/main.rs
++++ b/unpack/src/main.rs
+@@ -1,1 +1,4 @@
++mod openavm_gsi;
++mod openavm_audit;
++
+ use appos_unpack::{budget, descriptor, facts, install, layout::Layout, *};
+@@ -62,2 +65,4 @@
+     match all.first().map(String::as_str) {
++        Some("openavm-gsi") if rest.is_empty() => openavm_gsi::run(),
++        Some("openavm-audit") if rest.is_empty() => openavm_audit::run(),
+         Some("extract") => {
+--- a/unpack/src/facts.rs
++++ b/unpack/src/facts.rs
+@@ -18,1 +18,5 @@
++// Exact canonical LayoutFacts for the pinned raw Android 17 system.img.
++// Only these bytes may omit kernel facts and the first-stage ramdisk.
++pub const OPENAVM_LAYOUT: &str =
++    "51fcddbfe2b1b4e515c941668a8cc257796a98f5a93b692a50d1fb0a6c4560c8";
+ pub const MAX_BYTES: usize = 256 * 1024;
+@@ -180,1 +184,3 @@
+-        validate_root(value)
++        use sha2::{Digest, Sha256};
++        let raw_gsi = crate::store::hex(&Sha256::digest(text.as_bytes())) == OPENAVM_LAYOUT;
++        validate_root(value, raw_gsi)
+@@ -990,1 +996,1 @@
+-fn validate_root(val: Json) -> Result<LayoutFacts> {
++fn validate_root(val: Json, raw_gsi: bool) -> Result<LayoutFacts> {
+@@ -1149,1 +1155,1 @@
+-    if !(1..=64).contains(&kernel_release.len())
++    if (!raw_gsi && !(1..=64).contains(&kernel_release.len()))
+@@ -1155,1 +1161,1 @@
+-    if !(1..=512).contains(&kernel_banner.len())
++    if (!raw_gsi && !(1..=512).contains(&kernel_banner.len()))
+@@ -1161,1 +1167,1 @@
+-    if !(1..=64).contains(&kernel_config_release.len())
++    if (!raw_gsi && !(1..=64).contains(&kernel_config_release.len()))
+@@ -1181,1 +1187,1 @@
+-    if !matches!(ramdisk_format.as_str(), "lz4-legacy" | "gzip") || ramdisk_entries == 0 {
++    if !raw_gsi && (!matches!(ramdisk_format.as_str(), "lz4-legacy" | "gzip") || ramdisk_entries == 0) {

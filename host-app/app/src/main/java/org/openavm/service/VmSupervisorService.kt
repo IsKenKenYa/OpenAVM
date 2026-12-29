@@ -6,16 +6,20 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
+import android.util.Log
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.openavm.avf.AvfVmController
 import org.openavm.nativebridge.NativeEnvelopeParser
@@ -23,28 +27,34 @@ import org.openavm.nativebridge.OpenAvmNativeBridge
 
 /**
  * 运行于独立进程 `:vm_supervisor` 的前台监控服务：
- * - 通过 `lifecycleMutex` 严格串行化启动、单核降级重试、热切分辨率与停止操作；
- * - 周期采样 `/proc/meminfo` 并通过 Rust 计算可用内存一阶导数斜率，仅在真实经 Vsock 控制通道
- *   发送 LMK 裁剪帧成功后才汇报已执行主动回收。
+ * - 通过 `lifecycleMutex` 串行化启动、单核降级重试与停止，控制会话单独串行化写入；
+ * - 周期采样 `/proc/meminfo` 并通过 Rust 计算可用内存一阶导数斜率。心跳只确认连接，
+ *   发送裁剪帧后不推断 Guest 已实际回收内存。
  */
 class VmSupervisorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nativeReady = serviceScope.async { OpenAvmNativeBridge.ensureLoaded() }
     private val lifecycleMutex = Mutex()
     private lateinit var avfController: AvfVmController
 
+    // 在主线程收到启停请求时更新，避免较早的异步加载或单核重试覆盖后来的操作。
     @Volatile
-    private var currentLaunchSpecJson: String? = null
-
-    @Volatile
-    private var singleCpuRetried: Boolean = false
+    private var latestLifecycleId = 0
 
     override fun onCreate() {
         super.onCreate()
-        OpenAvmNativeBridge.ensureLoaded()
-        avfController = AvfVmController(applicationContext)
+        avfController = AvfVmController(applicationContext, serviceScope)
         ensureNotificationChannel()
         startForeground(NOTIFICATION_ID, buildStatusNotification("虚拟机监控进程运行中"))
-        startMemPressureMonitorLoop()
+        serviceScope.launch {
+            nativeReady.await().onFailure { err ->
+                Log.e("OpenAVM", "无法加载原生控制协议", err)
+                updateNotification("无法加载原生控制协议：${err.message}")
+                stopSelf()
+                return@launch
+            }
+            startMemPressureMonitorLoop()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -52,11 +62,11 @@ class VmSupervisorService : Service() {
             ACTION_START_AVF -> {
                 val launchSpecJson = intent.getStringExtra(EXTRA_LAUNCH_SPEC_JSON)
                 if (!launchSpecJson.isNullOrBlank()) {
+                    latestLifecycleId = startId
                     serviceScope.launch {
+                        if (nativeReady.await().isFailure) return@launch
                         lifecycleMutex.withLock {
-                            singleCpuRetried = false
-                            currentLaunchSpecJson = launchSpecJson
-                            launchAvfLocked(launchSpecJson)
+                            if (latestLifecycleId == startId) launchAvfLocked(launchSpecJson, startId)
                         }
                     }
                 }
@@ -73,43 +83,46 @@ class VmSupervisorService : Service() {
             }
 
             ACTION_STOP_AVF -> {
+                latestLifecycleId = startId
                 serviceScope.launch {
                     lifecycleMutex.withLock {
-                        currentLaunchSpecJson = null
+                        if (latestLifecycleId != startId) return@launch
                         avfController.stop()
                     }
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    withContext(Dispatchers.Main.immediate) {
+                        if (latestLifecycleId == startId) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
+                    }
                 }
             }
         }
         return START_STICKY
     }
 
-    private fun launchAvfLocked(specJson: String) {
+    private fun launchAvfLocked(specJson: String, startId: Int, singleCpuRetried: Boolean = false) {
         avfController.startFromLaunchSpecJson(
             launchSpecJson = specJson,
-            onEvent = { msg -> updateNotification(msg) },
+            onEvent = { msg -> if (latestLifecycleId == startId) updateNotification(msg) },
             onRequireSingleCpuRetry = {
                 serviceScope.launch {
                     lifecycleMutex.withLock {
-                        val baseSpec = currentLaunchSpecJson ?: return@withLock
+                        if (latestLifecycleId != startId) return@withLock
                         if (singleCpuRetried) {
                             updateNotification("单核重试后仍异常退出，已停止自动重试")
                             return@withLock
                         }
-                        singleCpuRetried = true
-                        val downgraded = JSONObject(baseSpec).apply {
+                        val downgraded = JSONObject(specJson).apply {
                             put("cpu_topology", "one_cpu")
                         }.toString()
-                        currentLaunchSpecJson = downgraded
                         updateNotification("正在以单核拓扑自动重试启动 AVF 实例...")
-                        launchAvfLocked(downgraded)
+                        launchAvfLocked(downgraded, startId, singleCpuRetried = true)
                     }
                 }
             },
         ).onFailure { err ->
-            updateNotification("启动失败: ${err.message ?: "未知错误"}")
+            if (latestLifecycleId == startId) updateNotification("启动失败: ${err.message ?: "未知错误"}")
         }
     }
 
@@ -121,13 +134,17 @@ class VmSupervisorService : Service() {
             0,
             avfController.nextFrameSeq(),
             payload,
-        ) ?: return
-        avfController.sendControlFrame(encoded)
+        ) ?: return updateNotification("显示调整指令编码失败")
+        avfController.sendControlFrame(encoded).onFailure { err ->
+            updateNotification("显示调整指令发送失败：${err.message}")
+        }
     }
 
     override fun onDestroy() {
-        avfController.stop()
+        latestLifecycleId = 0
         serviceScope.cancel()
+        // AVF 的 stop 可能等待进行中的 connectVsock，避免阻塞服务主线程。
+        Dispatchers.IO.asExecutor().execute { avfController.stop() }
         super.onDestroy()
     }
 
@@ -160,9 +177,11 @@ class VmSupervisorService : Service() {
                                 avfController.nextFrameSeq(),
                                 targetAdj,
                             )
-                            if (trimFrame != null) {
+                            if (trimFrame == null) {
+                                updateNotification("内存裁剪指令编码失败")
+                            } else {
                                 avfController.sendControlFrame(trimFrame).onSuccess {
-                                    updateNotification("内存压力 ${decision.level}，已下发 LMK 裁剪 (oom_adj>=$targetAdj)")
+                                    updateNotification("内存压力 ${decision.level}，已发送裁剪请求，Guest 未确认执行")
                                 }.onFailure { err ->
                                     updateNotification("内存压力 ${decision.level}，裁剪指令发送失败：${err.message}")
                                 }

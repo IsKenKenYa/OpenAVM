@@ -1,0 +1,15 @@
+# OpenAVM ARM64 Guest. Same AOSP 2 GiB ART profile as the interpreter.
+ro.zygote=zygote64
+ro.vendor.product.cpu.abilist=arm64-v8a
+ro.vendor.product.cpu.abilist64=arm64-v8a
+ro.vendor.product.cpu.abilist32=
+ro.vendor.build.security_patch=
+ro.hardware.egl=angle
+# This Guest profile has no camera provider and must not use host cameras.
+config.disable_cameraservice=true
+dalvik.vm.heapstartsize=8m
+dalvik.vm.heapgrowthlimit=192m
+dalvik.vm.heapsize=512m
+dalvik.vm.heaptargetutilization=0.75
+dalvik.vm.heapminfree=512k
+dalvik.vm.heapmaxfree=8m

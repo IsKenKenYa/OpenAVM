@@ -1,0 +1,30 @@
+[package]
+name = "openavm-policy-query"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+members = ["src/policy/derive_macros"]
+
+[lib]
+name = "openavm_policy"
+crate-type = ["rlib", "staticlib"]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[[bin]]
+name = "openavm-policy-query"
+path = "main.rs"
+
+[dependencies]
+bstr = { version = "1", default-features = false, features = ["alloc"] }
+hashbrown = { version = "0.17", default-features = false }
+rapidhash = "4"
+selinux_policy_derive = { path = "src/policy/derive_macros" }
+strum = "0.28"
+strum_macros = "0.28"
+thiserror = "2"
+zerocopy = { version = "0.8", features = ["derive"] }
