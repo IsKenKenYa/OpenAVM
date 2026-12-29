@@ -33,15 +33,31 @@ OpenAVM 在临时目录调整构建工具发现、固定源码取用、并发数
 
 ## 合成与提交
 
-[合成补丁](../../scripts/appos/gfx-compose-post.patch)启用 gfxstream 的主屏合成后提交逻辑。等待 GPU 完成后由 `FrameBuffer::Impl::compose` 根据 `needPost` 提交，取消 AppOS 对命令流的提前计时和末帧重发。扫描器只用于统计。保留原生窗口路径，不注册读取像素的 post 回调。
+[合成补丁](../../scripts/appos/gfx-compose-post.patch)启用 gfxstream 的主屏合成后提交逻辑。`FrameBuffer::Impl::compose` 收到合成回调后按 `needPost` 提交。[GL 合成器](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/compositor_gl.cpp)仅在该回调中确认 CPU 命令已提交，显示路径仍需等待图像栅栏。补丁取消 AppOS 对命令流的提前计时和末帧重发。扫描器只用于统计。保留原生窗口路径，不注册读取像素的 post 回调。
 
 `composes` 是扫描到的主屏合成指令数，`compose_posts` 和 `compose_post_fails` 记录合成后调用 `post` 的结果。直接提交的帧不在这组计数中。验证实际呈现仍需按同一时间窗采集宿主 SurfaceFlinger 的图层时间戳并核对画面内容。
+
+### Guest 帧率与同步
+
+[Goldfish HWC3](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/DisplayFinder.cpp) 从 `ro.boot.qemu.vsync` 取得固定显示时钟。主屏使用[端口 0](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/Display.cpp)。GPU 启动复用同一协商频率，生成 Vendor 的 [display_port_0.xml](../../scripts/appos/display_port_0.xml)，同时设置默认和峰值刷新率。它不写用户设置，不新增显示模式。宿主窗口和 Surface 另向手机请求刷新率，最终模式由手机系统决定。
+
+Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/display/mode/DisplayModeDirector.java#1295) 使用默认渲染上限。缺少显示配置时，[RefreshRateData](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/display/config/RefreshRateData.java) 回退到[框架资源](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/core/res/res/values/config.xml)，AOSP 默认 60 Hz。在允许按整数分频渲染的固定 144 Hz 模式下，[SurfaceFlinger](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/Scheduler/RefreshRateSelector.cpp#206) 可选的最高不超过 60 的频率是 48 Hz。该解释与[旧样本](reuse-and-refresh.md#旧采样复核与复测标准)吻合。还需核对目标 GSI 实际加载的策略。
+
+[Ranchu](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/HostFrameComposer.cpp) 发送异步合成命令后仍要取得同步栅栏。固定版 gfxstream 在同步与异步命令中都调用 `FrameBuffer::compose`。参照[上游句柄处理](https://github.com/google/gfxstream/blob/main/host/render_control.cpp)，按返回的 `*outSync` 查找栅栏，避免将输出参数地址当成栅栏对象。仅对直连窗口的桌面会话省去额外的 `scheduleVsyncTask` 软件时钟等待，保留 Goldfish 时间线、SyncThread 和图像同步。旧版是否实际触发该额外等待没有计数证据。
 
 ### 共享缓冲和读回边界
 
 Ranchu 的 [Mapper 5](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/gralloc/mapper.cpp#601) 在 CPU 读取非 YUV 图形缓冲时要求 `ANDROID_EMU_read_color_buffer_dma`。例如从应用回到主页时，系统可能为最近任务生成缩略图。AppOS 已提供通过文件描述符共享的地址空间、块分配、映射和 DMA 地址转换。此版本未实现完整的共享槽分配协议。只在会话映射可用时通过 gfxstream 的直接内存路径提供上述能力，校验 DMA 目标区间，不启用共享槽分配器。
 
-会话结束后，调试包的 `cache/appos.log` 记录本轮 `buffer_reads` 和 `display_reads`。前者统计经过 gfxstream FrameBuffer 的 RGB 和 YUV 读请求，后者只统计宽高与虚拟屏幕相同的请求。它们不覆盖应用自己调用的全部 GL 读像素指令或驱动内部复制。CPU 主动要求像素与每帧抓取屏幕是两种不同的负载。没有对应计数时报告 `unknown`。
+GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差值，缺失或倒退记作 `unknown`。跟踪开启时沿用 250 ms 状态轮询，将差值写入 [Perfetto](https://perfetto.dev/docs/data-sources/atrace) 的 `OpenAVM.*` 计数器。无需逐帧 Binder 调用。
+
+| 计数 | 解释 |
+| --- | --- |
+| `buffer_reads`、`display_reads`、`read_pixels` | gfxstream FrameBuffer 的 RGB/YUV 读取请求数、其中与虚拟屏幕同尺寸或宽高对调的请求数、所有请求的累计像素面积。面积不等于传输字节数。应用的其他 GL 读像素指令和驱动内部复制可能未统计。 |
+| `surface_fences`、`triggers`、`incs`、`unanswered` | 直连窗口路径处理的合成栅栏、触发等待、时间线推进和未响应请求。各计数涉及的操作范围不同。 |
+| `egl_swaps`、`egl_swap_fails` | GLES 显示路径调用 `eglSwapBuffers` 的成功和失败次数。首次提交还要核对新会话和渲染器状态，不能仅依赖进程内保留的 `posted`。 |
+
+切换应用时，Android 可能为最近任务保存快照。[任务快照配置](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/TaskSnapshotController.java#92)决定[截取图层](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/AbsAppSnapshotController.java#332)的比例。[持久化](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/SnapshotPersistQueue.java)可能需要先取得软件位图。仅 GPU 会话在临时 Vendor 加入[资源覆盖包](../../scripts/appos/snapshot-overlay/)。高、低分辨率比例从 AOSP 的 1.0、0.5 改为 0.5、0.25。若配置生效，高分辨率快照在捕获时只保留原像素面积的四分之一，预览细节也会减少。保留 CPU 锁定读取和最近任务功能。需核对资源值、缩略图内容及三项读取计数，不能据此认定旧版两次整帧读取已消失。
 
 ## 构建验证
 

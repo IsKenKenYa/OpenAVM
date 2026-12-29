@@ -4,10 +4,10 @@
 
 | 项目与参考版本 | 可复用的现有实现 | OpenAVM 的使用位置或缺口 |
 | --- | --- | --- |
-| Google gfxstream · `f2a035a` | Guest EGL、GLES 编码和宿主 stream renderer | [现有构建](appos-graphics.md)用的是另一固定版本 `b09afb6`。已经有宿主库，当前桌面未接通此硬件路径。Guest Vulkan ICD 还要核对 Mesa。 |
+| Google gfxstream · `f2a035a` | Guest EGL、GLES 编码和宿主 stream renderer | [现有构建](appos-graphics.md)用的是另一固定版本 `b09afb6`。Goldfish 实验桌面已通过 GLES 输出到宿主 SurfaceView。Guest Vulkan ICD 还要核对 Mesa。 |
 | rutabaga_gfx · `481477d` | Kumquat 的资源与 fence 传递、Broccolini 的渲染进程隔离 | 优先验证同一缓冲区能否在 ARM64 Android 两端导入、等栅栏和释放。只有传输链和 Guest 驱动一起可用，才有条件替换整帧复制。 |
 | AEmulator · `3b97ed5` | `native/glbridge` 与 `native/gralloc5` | 比较 GLES 与分配器接口。默认整帧回读仍可能受内存带宽限制，不能用其接口存在证明 Vulkan 或高刷。 |
-| VineOS · `f72a8cc` | `framebuffer_bridge.cpp` 的显示时序 | 本轮采用同一平台的按帧调度能力。现有宿主是 ImageView，直接使用 Android 的按帧重绘，避免增加 NDK 渲染线程。特权容器启动方式不适用。 |
+| VineOS · `f72a8cc` | `framebuffer_bridge.cpp` 的显示时序 | 普通预览使用 SurfaceView，位图回退使用 ImageView 按帧重绘。特权容器启动方式不适用。 |
 | 两仪旧版 · `dd052a0` | SurfaceView 的窗口生命周期和输入桥 | 可比对旋转、离开后重连与坐标映射。旧版中的预编译渲染部分无法作为可维护的源代码接入。 |
 | Android Cuttlefish · `2eb3942` | `ReadGuestConfig`、显示配置、Composer HAL 及设备声明 | 当前使用同体系的 Composer 等输入。检查新 ROM 时先确认 VINTF、可选 HAL、显示模式和 GPU 缓冲格式。 |
 | gVisor · `88a10c9` | `pkg/tcpip`、TCP/UDP forwarder、`adapters/gonet` | 作为扩展网络候选，需量化 Go 运行时内存和包转发开销。Sentry、systrap 与现有 ARM64 运行时重叠，不另造内核。 |
@@ -20,12 +20,14 @@
 
 ## 当前路径与测量边界
 
+[实验性 GPU 桌面](appos-graphics.md#goldfish-桌面实验)使用 Ranchu 和 gfxstream 直接向 SurfaceView 提交，跳过捕获服务。以下共享缓冲说明适用于普通软件预览。
+
 Android 17 DP11 的 `screenrecord` 从非安全虚拟显示读取 RGB。[宿主接收器](../../host-app/app/src/main/java/org/openavm/userspace/AppOsDisplay.kt)从 ImageWriter 借出 RGBA 缓冲区并等待 acquire fence。沿用 AppOS 同 UID 握手，使用 SCM_RIGHTS 传递独立的数据报套接字，再通过 Android NDK 的 [AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer) 接口传递句柄。[发送端](../../scripts/appos/openavm_stream.rs)检查格式、尺寸、步幅和 CPU 写权限后把 RGB 展开到这个缓冲区，同步解锁才允许宿主排队。Surface 尚未就绪、句柄缺失或导入被拒绝时保留原来的像素传输。此优化只省去共享帧的 RGBA 套接字传输，Guest 捕获和颜色转换仍在。
 
 - [当前分辨率的可用模式](https://developer.android.com/reference/android/view/Display#getSupportedModes())决定「跟随屏幕」的请求值。用 [preferredRefreshRate](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#preferredRefreshRate) 在实际显示 Guest 的 Dialog 上请求精确频率。系统保留最终选择权。关闭时恢复原窗口属性，不改全局设置。
 - 跟随模式沿用现有的 35 字节启动标志，选择 `M` 时由原来的虚拟显示生产者和阻塞写入控制节奏，不再额外休眠。10、20、30 FPS 兼容原标记。新增 60、90、120、144、165 FPS 的定时上限。高于屏幕能力的固定档不显示。固定档也不会让 Guest 生成更多画面。
 - 按实例将选择写入 Android SharedPreferences。SurfaceView 就绪后向 BufferQueue 交帧。仅位图回退路径调用 [View.postInvalidateOnAnimation](https://developer.android.com/reference/android/view/View#postInvalidateOnAnimation())。
-- 根据[Android 帧率指南](https://developer.android.com/media/optimize/performance/frame-rate)区分窗口请求和显示模式。当前没有调整 Guest 硬件合成器的真实 VSync 或注入插值帧。
+- 根据[Android 帧率指南](https://developer.android.com/media/optimize/performance/frame-rate)区分窗口请求和显示模式。GPU 会话将协商频率传给 Guest HWC3 和显示配置，手机上的实际呈现仍受宿主调度限制。没有注入插值帧。
 
 ## V2417A 对照记录
 
@@ -96,3 +98,35 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 滚动窗口按上文方法对 SurfaceFlinger 呈现时间去重。两轮都请求 144 Hz，各 34 次显示采样均为 120 Hz。呈现间隔 P50 / P95 / P99 从 24.994 / 25.003 / 41.664 ms 变为 24.992 / 25.002 / 25.005 ms。每种配置仅一个样本，尚不足以判断异步提交的收益。呈现频率低于前述普通路径的 56.64 次/秒，且计数无法证明内容逐帧不同。尚未达到 144 FPS，未完成同机同负载原生吞吐对照。
 
 最后一轮测试 APK 的 SHA-256 为 `ff7a94cd511ecab97d90d5d57c8767610a7f70e21ef81a9d38d4f4614e9d4e2a`。后续加入的手机原分辨率选项、直接向 SurfaceView 请求帧率、无位图触控定位和联网设置持久化均待真机复测。
+
+## 旧采样复核与复测标准
+
+按[图层帧时间记录](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/FrameTracker.cpp#165)复算。相邻两份滚动历史缺少共同的有效呈现时间时，无法排除历史已被覆盖。旧版每次滑动才取一次，间隔约 0.88 秒。该机每次只返回 63 条记录，144 Hz 下约 0.44 秒就可能写满。下表的就绪时间来自宿主图层，不能直接作为 Guest 应用帧时间。
+
+| 同机设置页滚动 | 记录数 / 秒 | 就绪间隔 P50 | 未重叠次数 |
+| --- | ---: | ---: | ---: |
+| 软件共享缓冲 | ≥ 56.64 | 16.737 ms | 1 |
+| GPU 独立进程 | ≥ 47.09 | 20.885 ms | 2 |
+| GPU 异步合成 | 47.74 | 20.837 ms | 0 |
+
+异步合成样本的 1,428 个呈现间隔中，699 个约 16.67 ms，719 个约 25 ms，分别约为 120 Hz 下的两次和三次扫描。就绪间隔接近 144 Hz 三分频的 20.833 ms，整轮没有记录到 FrameBuffer 读取。优先验证 [Guest 渲染上限和栅栏](appos-graphics.md#guest-帧率与同步)，暂不能归因于 GPU 算力或缩略图回读。
+
+### 复测步骤
+
+1. 选定同一设备、GSI、亮度、温控状态、网络、屏幕尺寸和密度。先在 640 × 1136 复现旧负载，再分别测手机原分辨率下的宿主和 Guest。每档至少三轮，交替先后顺序。固定 120 Hz 与 144 Hz 分开测，记录宿主实际模式。不要修改手机全局设置。
+2. 用[同一个无权限 APK](../../scripts/guest-smoke/build.ps1)运行 `Measure UI frames`。Guest 通过系统文件选择器安装。1 秒预热后统计 30 秒内不同的 [FrameMetrics 预期 VSync](https://developer.android.com/reference/android/view/FrameMetrics#INTENDED_VSYNC_TIMESTAMP)，同时记录窗口模式、应用可见刷新率和快照比例。失焦中断、回调丢失、动画关闭或测量条件不同都要单独标注。此项只反映应用绘制。
+3. 另测连续滚动和应用切换。使用下方命令采集**实际输出图层**，不要选中宿主控制栏或背景窗口。保持连续运动覆盖整个采样窗口。图层重建后重新选择。若采样不重叠，缩短间隔再测。另跑一轮 Perfetto 对照 `OpenAVM.*` 计数器，核对采样本身的开销。
+4. 单独检查最近任务与从主页恢复。检查缩略图是否正确、有无黑图，核对 `display_reads`、`buffer_reads`、`read_pixels` 的变化。还需覆盖二次启动、触控、窗口重绑、安装和联网。
+
+以下命令使用 Bash，先选定并核对 `serial`。将 `layer` 设为列表中完整的目标图层名，保留编号。含单引号的名称需要另行转义。原始采样和跟踪仅存本地。
+
+```bash
+adb -s "$serial" shell getprop ro.product.model
+adb -s "$serial" shell dumpsys SurfaceFlinger --list | grep org.openavm
+mkdir -p target/timing
+adb -s "$serial" shell -T "sh -s -- '$layer' 150" < scripts/appos/sample-layer.sh > target/timing/layer.txt
+python3 scripts/appos/layer-timing.py target/timing/layer.txt
+adb -s "$serial" shell -T perfetto -t 35s -b 16mb --app org.openavm -o - gfx > target/timing/gfx.pftrace
+```
+
+[采样脚本](../../scripts/appos/sample-layer.sh)先排除旧记录，再每隔约 180 ms 取样。用第二列实际呈现时间去重，排除 0 和待定值。分母按手机端经过时间计算，间隔分位数取最近秩。首行刷新周期仅供核对，采样不验证每次内容都不同。[Perfetto](https://developer.android.com/tools/perfetto) 可查看各阶段累计计数，比较同一稳定区间的增量。144 FPS 要求屏幕实际运行在足够高的模式，并持续呈现对应数量的独立新帧。同负载吞吐损失按 `1 − Guest 吞吐 / 宿主吞吐` 计算，必须严格低于 30%。受刷新率封顶的单个 UI 负载不能代表整机损失。
