@@ -34,6 +34,22 @@ class StageTests(unittest.TestCase):
         self.assertFalse((gralloc / "android.hardware.graphics.allocator-V2-ndk.so").exists())
         config = gzip.decompress((self.root / "v2417a.config.gz").read_bytes())
         self.assertEqual(config.splitlines(), [b"CONFIG_ARM64_4K_PAGES=y", b"CONFIG_VMAP_STACK=y"])
+
+    def test_goldfish_is_a_separate_gles_profile(self):
+        egl.stage(self.root)
+        props = (self.root / "goldfish.prop").read_bytes().splitlines()
+        self.assertIn(b"ro.hardware.gralloc=ranchu", props)
+        self.assertIn(b"ro.hardware.egl=emulation", props)
+        self.assertFalse(any(b"pastel" in p or b"angle" in p for p in props))
+        pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
+        self.assertEqual(pins.count('    ("'), 47)
+        self.assertIn('mapper.ranchu.so', pins)
+        self.assertNotIn('minigbm.so', pins.replace('libminigbm.so', ''))
+        self.assertNotIn('screenrecord', (self.root / "goldfish.rc").read_text(encoding="utf-8"))
+        raw = (HERE / "goldfish-17096306.txt").read_bytes()
+        self.assertEqual(pins, egl.companion_pins(raw, goldfish=True))
+        with self.assertRaises(ValueError):
+            egl.companion_pins(raw.replace(b"mapper.ranchu", b"mapper.other"), goldfish=True)
         with self.assertRaises(ValueError):
             egl.stage(self.root)
 

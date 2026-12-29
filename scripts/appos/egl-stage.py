@@ -43,20 +43,24 @@ def composer_pins(source: str) -> str:
     return "\n".join(out + ["];",""])
 
 
-def companion_pins(raw: bytes, audio: bool = False) -> str:
+def companion_pins(raw: bytes, audio: bool = False, *, goldfish: bool = False) -> str:
     """Only generate digests. Companion APK/APEX payloads stay outside the build."""
     raw = raw.replace(b"\r\n", b"\n").rstrip(b"\n")
     expected = ("e0b473132e80883cfa48e4c8525aa77b87cfa2d6e911e8a0e324cee8e76e38bd" if audio else
                 "31be08332d05e5e2f0b1074ed00f5e9489c436a9bde0321681f685598c69d860")
+    if goldfish:
+        expected = "8660dae507dd0f108c2410927b04a371c974a18db59d9d54bf6a501654f5c18d"
     if hashlib.sha256(raw).hexdigest() != expected:
-        raise ValueError("unexpected Cuttlefish companion manifest")
+        raise ValueError("unexpected graphics or companion manifest")
     rows = [line.split("  ") for line in raw.decode("ascii").splitlines()]
     out = []
     kinds = ("audio",) if audio else ("health", "power")
+    if goldfish:
+        kinds = ("goldfish",)
     for kind in kinds:
         out.append(f"const {kind.upper()}_PINS: Pins = &[")
         for sha, size, relative in rows:
-            if relative.startswith(kind + "/"):
+            if goldfish or relative.startswith(kind + "/"):
                 out.append(f'    ("{Path(relative).name}", {int(size)}, "{sha}"),')
         out.append("];")
     return "\n".join(out + [""])
@@ -102,6 +106,18 @@ def gralloc(vendor: Path, assets: Path) -> None:
         output.write(companion_pins((src / "audio-17174557.txt").read_bytes(), audio=True))
 
 
+def stage_goldfish(vendor: Path, original: bytes) -> None:
+    src = Path(__file__).resolve().parent
+    pins = companion_pins((src / "goldfish-17096306.txt").read_bytes(), goldfish=True)
+    with (vendor / "goldfish_pins.rs").open("x", encoding="ascii", newline="\n") as output:
+        output.write(pins)
+    with (vendor / "goldfish.rc").open("xb") as output:
+        output.write((src / "goldfish.rc").read_bytes().replace(b"\r\n", b"\n"))
+    with (vendor / "goldfish.prop").open("xb") as output:
+        output.write(original.replace(b"ro.hardware.egl=angle\n", b"ro.hardware.egl=emulation\n"))
+        output.write(b"ro.hardware.gralloc=ranchu\n")
+
+
 def stage(vendor: Path, assets: Path = ASSETS) -> None:
     prop = vendor / "build.prop"
     if not stat.S_ISDIR(vendor.lstat().st_mode) or not stat.S_ISREG(prop.lstat().st_mode):
@@ -132,6 +148,7 @@ def stage(vendor: Path, assets: Path = ASSETS) -> None:
         with (destination / name).open("xb") as output:
             output.write(data)
     gralloc(vendor, assets)
+    stage_goldfish(vendor, original)
     # Publish the property only after every dependency has been checked.
     updated = vendor / "egl.prop"
     with updated.open("xb") as output:

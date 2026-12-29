@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# Derived from AOSP device/generic/goldfish (Android 17, ARM64 37.2):
+# init.ranchu.rc, android.hardware.graphics.allocator-service.ranchu.rc and hwc3.rc.
+# OpenAVM keeps the existing service names, starts Composer with core and
+# declares both AIDL endpoints. Only the GLES settings are needed here.
+on early-init
+    setprop ro.sf.lcd_density ${ro.boot.qemu.lcd_density:-240}
+    setprop ro.opengles.version ${ro.boot.opengles.version:-196609}
+    setprop debug.hwui.renderer skiagl
+    setprop debug.renderengine.backend skiaglthreaded
+    setprop ro.surface_flinger.renderengine_graphite_vulkan false
+
+service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.allocator-service.ranchu
+    class hal animation
+    interface aidl android.hardware.graphics.allocator.IAllocator/default
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow
+
+service vendor.hwcomposer-3 /vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu
+    class core animation
+    interface aidl android.hardware.graphics.composer3.IComposer/default
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow

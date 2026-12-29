@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Pinned Cuttlefish 17174557 graphics and companion Vendor services.
+//! Pinned Cuttlefish 17174557 and Goldfish 17096306 graphics and Vendor services.
 //! No host DRM node, placeholder device, or synthetic Binder service.
 use super::*;
 include!("composer_pins.rs");
+include!("goldfish_pins.rs");
 
 const ALLOCATOR: &str = "android.hardware.graphics.allocator-service.minigbm";
+const GOLDFISH_ALLOCATOR: &str = "android.hardware.graphics.allocator-service.ranchu";
+const GOLDFISH_COMPOSER: &str = "android.hardware.graphics.composer3-service.ranchu";
+const GOLDFISH_HOST: &str = "openavm.desktop.";
+const PROBE_HOST: &str = "openavm.gfxprobe.";
 const V2: &str = "android.hardware.graphics.allocator-V2-ndk.so";
 const V2_HASH: &str = "8292932c31f78c1a65603bf48927a7453b69f4e39d76cb57c74a4fbab4291c0e";
 
@@ -113,14 +118,21 @@ const GFX_PINS: Pins = &[
 ];
 
 // The loader converts APPOS_GFX_HOST to a kernel argument and drops the
-// environment variable. Never stage probe files for a regular input session.
-fn gfx_probe_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
+// environment variable. Input, probe and desktop sessions are mutually exclusive.
+fn gfx_host_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: &str) -> bool {
     let mut found = false;
     for arg in args {
         let Some(name) = arg.as_ref().strip_prefix("--gfx-host=") else {
             continue;
         };
-        if found || !name.strip_prefix("openavm.gfxprobe.").is_some_and(|nonce| {
+        if found || !name.strip_prefix(prefix).is_some_and(|nonce| {
+            let nonce = if prefix == GOLDFISH_HOST {
+                let Some((hz, id)) = nonce.split_once('.') else { return false };
+                if !matches!(hz.parse::<u32>(), Ok(10..=240)) { return false; }
+                id
+            } else {
+                nonce
+            };
             nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         }) {
             return false;
@@ -130,6 +142,10 @@ fn gfx_probe_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool
     found
 }
 
+pub(super) fn goldfish_requested() -> bool {
+    gfx_host_requested(std::env::args().skip(1), GOLDFISH_HOST)
+}
+
 fn stage_dir(dir: &str, name: &str, ty: &str) -> Result<(), i32> {
     let path = format!("{dir}/{name}");
     fs::create_dir(&path).map_err(|_| libc::EIO)?;
@@ -137,8 +153,17 @@ fn stage_dir(dir: &str, name: &str, ty: &str) -> Result<(), i32> {
     label(&path, ty)
 }
 
+fn emulation_lib(dir: &str, name: &str, data: &[u8]) -> Result<(), i32> {
+    let folder = match name {
+        "libEGL_emulation.so" | "libGLESv1_CM_emulation.so" | "libGLESv2_emulation.so" => "lib64/egl",
+        n if n.ends_with(".so") => "lib64",
+        _ => return Err(libc::EINVAL),
+    };
+    put(dir, &format!("{folder}/{name}"), data)
+}
+
 fn stage_gfx_probe(dir: &str) -> Result<Option<Vec<u8>>, i32> {
-    if !gfx_probe_requested(std::env::args().skip(1)) {
+    if !gfx_host_requested(std::env::args().skip(1), PROBE_HOST) {
         return Ok(None);
     }
     let files = read_bundle("cache/openavm-gfxstream-17174557", GFX_PINS)?.ok_or(libc::ENOENT)?;
@@ -148,11 +173,7 @@ fn stage_gfx_probe(dir: &str) -> Result<Option<Vec<u8>>, i32> {
         match name {
             GFX_PROBE => probe = Some(data),
             "NOTICE.xml.gz" => (),
-            "libEGL_emulation.so" | "libGLESv1_CM_emulation.so" | "libGLESv2_emulation.so" => {
-                put(dir, &format!("lib64/egl/{name}"), &data)?;
-            }
-            n if n.ends_with(".so") => put(dir, &format!("lib64/{n}"), &data)?,
-            _ => return Err(libc::EINVAL),
+            _ => emulation_lib(dir, name, &data)?,
         }
     }
     eprintln!("appos-kernel: Guest gfxstream 17174557 probe verified");
@@ -160,18 +181,25 @@ fn stage_gfx_probe(dir: &str) -> Result<Option<Vec<u8>>, i32> {
 }
 
 #[test]
-fn gfx_probe_needs_one_dedicated_host() {
-    let valid = "--gfx-host=openavm.gfxprobe.1234567890abcdef1234567890abcdef";
+fn gfx_modes_need_one_dedicated_host() {
+    let probe = "--gfx-host=openavm.gfxprobe.1234567890abcdef1234567890abcdef";
+    let desktop = "--gfx-host=openavm.desktop.144.1234567890abcdef1234567890abcdef";
+    assert!(!gfx_host_requested([desktop.replace("144.", "0.")], GOLDFISH_HOST));
+    assert!(!gfx_host_requested([desktop.replace("144.", "241.")], GOLDFISH_HOST));
     let input = "--gfx-host=openavm.input.1234567890abcdef1234567890abcdef";
-    assert!(gfx_probe_requested(["--instance-fd=3", valid]));
-    assert!(!gfx_probe_requested(["--instance-fd=3"]));
-    assert!(!gfx_probe_requested([input]));
-    assert!(!gfx_probe_requested([input, valid]));
-    assert!(!gfx_probe_requested([valid, valid]));
-    assert!(!gfx_probe_requested([&valid[..valid.len() - 1]]));
-    assert!(!gfx_probe_requested([format!("{valid}0")]));
-    assert!(!gfx_probe_requested([valid.replace("abcdef", "ABCDEF")]));
-    assert!(!gfx_probe_requested([valid.replace("abcdef", "abcdeg")]));
+    for (prefix, valid, other) in [(PROBE_HOST, probe, desktop), (GOLDFISH_HOST, desktop, probe)] {
+        assert!(gfx_host_requested(["--instance-fd=3", valid], prefix));
+        assert!(!gfx_host_requested(["--instance-fd=3"], prefix));
+        assert!(!gfx_host_requested([input], prefix));
+        assert!(!gfx_host_requested([other], prefix));
+        assert!(!gfx_host_requested([input, valid], prefix));
+        assert!(!gfx_host_requested([valid, other], prefix));
+        assert!(!gfx_host_requested([valid, valid], prefix));
+        assert!(!gfx_host_requested([&valid[..valid.len() - 1]], prefix));
+        assert!(!gfx_host_requested([format!("{valid}0")], prefix));
+        assert!(!gfx_host_requested([valid.replace("abcdef", "ABCDEF")], prefix));
+        assert!(!gfx_host_requested([valid.replace("abcdef", "abcdeg")], prefix));
+    }
 }
 
 // The optional cache is the very same one checked by GuestComposer.kt.
@@ -298,6 +326,7 @@ fn stage_audio(dir: &str, shared_ready: bool) -> Result<Bundle, i32> {
 
 #[derive(Default)]
 pub(super) struct Services {
+    goldfish_allocator: Option<Vec<u8>>,
     composer: Option<Vec<u8>>,
     gfx_probe: Option<Vec<u8>>,
     health: Option<Vec<u8>>,
@@ -305,7 +334,34 @@ pub(super) struct Services {
     audio: Bundle,
 }
 
-pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
+// The Ranchu services and mapper must use the same gralloc handles as the
+// emulation drivers. Do not mix in the Cuttlefish V2, minigbm or DRM HALs.
+fn stage_goldfish(dir: &str) -> Result<Services, i32> {
+    let files = read_bundle("cache/openavm-goldfish-17096306", GOLDFISH_PINS)?
+        .ok_or(libc::ENOENT)?;
+    stage_dir(dir, "lib64/egl", "vendor_hal_file")?;
+    let mut services = Services::default();
+    for (name, data) in files {
+        match name {
+            GOLDFISH_ALLOCATOR => services.goldfish_allocator = Some(data),
+            GOLDFISH_COMPOSER => services.composer = Some(data),
+            "NOTICE.xml.gz" => (),
+            "mapper.ranchu.so" => put(dir, "lib64/hw/mapper.ranchu.so", &data)?,
+            "allocator.xml" | "mapper.ranchu.xml" | "hwc3.xml" => {
+                put(dir, &format!("etc/vintf/manifest/{name}"), &data)?;
+            }
+            _ => emulation_lib(dir, name, &data)?,
+        }
+    }
+    if services.goldfish_allocator.is_none() || services.composer.is_none() {
+        return Err(libc::EINVAL);
+    }
+    put(dir, "etc/init/openavm-goldfish.rc", include_bytes!("goldfish.rc"))?;
+    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified");
+    Ok(services)
+}
+
+fn stage_cuttlefish(storage: &Storage, dir: &str) -> Result<Services, i32> {
     // The native mapper uses allocator V2, while the service itself uses V3.
     // Fetch V2 from the validated Guest index only. Never ship a system blob.
     let v2 = storage
@@ -314,27 +370,35 @@ pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     if v2.len() != 69_152 || format!("{:x}", Sha256::digest(&v2)) != V2_HASH {
         return Err(libc::EACCES);
     }
-    stage_dir(dir, "bin", "vendor_file")?;
-    stage_dir(dir, "etc/vintf/manifest", "vendor_configs_file")?;
     put(dir, &format!("lib64/{V2}"), &v2)?;
     for &(name, bytes) in FILES {
         put(dir, name, bytes)?;
     }
-    let composer = stage_composer(dir)?;
-    let power = stage_companion(
+    Ok(Services {
+        composer: stage_composer(dir)?,
+        gfx_probe: stage_gfx_probe(dir)?,
+        ..Services::default()
+    })
+}
+
+pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
+    stage_dir(dir, "bin", "vendor_file")?;
+    stage_dir(dir, "etc/vintf/manifest", "vendor_configs_file")?;
+    let mut services = if goldfish_requested() {
+        stage_goldfish(dir)?
+    } else {
+        stage_cuttlefish(storage, dir)?
+    };
+    services.power = stage_companion(
         dir,
         "power",
         POWER,
         "com.android.hardware.power",
         POWER_PINS,
     )?;
-    Ok(Services {
-        audio: stage_audio(dir, composer.is_some() && power.is_some())?,
-        gfx_probe: stage_gfx_probe(dir)?,
-        composer,
-        health: stage_companion(dir, "health", HEALTH, "com.google.cf.health", HEALTH_PINS)?,
-        power,
-    })
+    services.audio = stage_audio(dir, services.composer.is_some() && services.power.is_some())?;
+    services.health = stage_companion(dir, "health", HEALTH, "com.google.cf.health", HEALTH_PINS)?;
+    Ok(services)
 }
 
 fn executable(hw: &str, name: &str, bytes: &[u8], ty: &str) -> Result<(), i32> {
@@ -368,14 +432,17 @@ pub(super) fn mount_bin(
     fs::create_dir(&hw).map_err(|_| libc::EIO)?;
     meta_set(&hw, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
     label(&hw, "vendor_file")?;
-    executable(
-        &hw,
-        ALLOCATOR,
-        include_bytes!("gralloc/android.hardware.graphics.allocator-service.minigbm"),
-        "hal_graphics_allocator_default_exec",
-    )?;
+    let (allocator, bytes, composer): (&str, &[u8], &str) = match services.goldfish_allocator.as_deref() {
+        Some(bytes) => (GOLDFISH_ALLOCATOR, bytes, GOLDFISH_COMPOSER),
+        None => (
+            ALLOCATOR,
+            include_bytes!("gralloc/android.hardware.graphics.allocator-service.minigbm"),
+            SERVICE,
+        ),
+    };
+    executable(&hw, allocator, bytes, "hal_graphics_allocator_default_exec")?;
     if let Some(bytes) = services.composer.as_deref() {
-        executable(&hw, SERVICE, bytes, "hal_graphics_composer_default_exec")?;
+        executable(&hw, composer, bytes, "hal_graphics_composer_default_exec")?;
     }
     if let Some(bytes) = services.health.as_deref() {
         executable(&hw, HEALTH, bytes, "hal_health_default_exec")?;

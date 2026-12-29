@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Build the private ARM64 Goldfish graphics cache from an extracted Vendor.
+
+Usage: python goldfish-stage.py VENDOR_ROOT LLVM_READELF
+Input: sdk_phone64_arm64 CE4A.260930.018 / 17096306. No downloads or APK assets.
+"""
+
+import gzip
+import hashlib
+import io
+import re
+import runpy
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CHECKED = runpy.run_path(str(HERE / "stage-vendor.py"))["checked"]
+PINS = "8660dae507dd0f108c2410927b04a371c974a18db59d9d54bf6a501654f5c18d"
+BUNDLE = "openavm-goldfish-17096306"
+NOTICE = "NOTICE.xml.gz"
+SERVICES = {"android.hardware.graphics.allocator-service.ranchu",
+            "android.hardware.graphics.composer3-service.ranchu"}
+EGL = {"libEGL_emulation.so", "libGLESv1_CM_emulation.so", "libGLESv2_emulation.so"}
+SYSTEM = {"libbinder_ndk.so", "libc.so", "libdl.so", "liblog.so", "libm.so",
+          "libnativewindow.so", "libsync.so", "libvndksupport.so"}
+
+
+def source(name: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9_+@.-]+", name) or name.startswith("."):
+        raise ValueError("invalid Goldfish filename")
+    if name == NOTICE:
+        return f"etc/{name}"
+    if name in SERVICES:
+        return f"bin/hw/{name}"
+    if name in EGL:
+        return f"lib64/egl/{name}"
+    if name == "mapper.ranchu.so":
+        return f"lib64/hw/{name}"
+    if name in {"allocator.xml", "mapper.ranchu.xml", "hwc3.xml"}:
+        return f"etc/vintf/manifest/{name}"
+    if name.endswith(".so") and name not in SYSTEM:
+        return f"lib64/{name}"
+    raise ValueError(f"unexpected Goldfish input: {name}")
+
+
+def closure(root: Path, readelf: str) -> set[str]:
+    # EGL loads both interfaces via dlopen. The mapper is selected by suffix.
+    pending = SERVICES | EGL | {"mapper.ranchu.so"}
+    seen = set()
+    while pending:
+        name = pending.pop()
+        path = root / source(name)
+        elf = subprocess.check_output([readelf, "-W", "-h", "-d", "-l", str(path)], text=True)
+        loads = re.findall(r"^\s*LOAD\s+.*\s(0x[0-9a-fA-F]+)\s*$", elf, re.MULTILINE)
+        if not re.search(r"Machine:\s+AArch64", elf) or not loads or any(int(a, 16) < 16384 for a in loads):
+            raise ValueError(f"unexpected ARM64 ELF or LOAD alignment: {name}")
+        seen.add(name)
+        pending.update(set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf)) - SYSTEM - seen)
+    return seen
+
+
+def stage(root: Path, readelf: str) -> Path:
+    raw = (HERE / "goldfish-17096306.txt").read_bytes().replace(b"\r\n", b"\n").rstrip(b"\n")
+    if hashlib.sha256(raw).hexdigest() != PINS:
+        raise ValueError("unexpected Goldfish manifest")
+    files = {}
+    for row in raw.decode("ascii").splitlines():
+        digest, length, name = row.split("  ")
+        files[name] = CHECKED(root / source(name), int(length), digest)
+    if closure(root, readelf) != files.keys() - {NOTICE, "allocator.xml", "mapper.ranchu.xml", "hwc3.xml"}:
+        raise ValueError("incomplete or unused Goldfish libraries")
+    # Keep the pinned aggregate intact. It contains unrelated malformed XML.
+    notices = gzip.decompress(files[NOTICE])
+    for name in files.keys() - {NOTICE}:
+        if f">/vendor/{source(name)}</file-name>".encode("ascii") not in notices:
+            raise ValueError(f"missing Goldfish notice: {name}")
+    out = HERE.parents[1] / "target/goldfish-37.2" / f"{BUNDLE}.tar"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out, "w", format=tarfile.USTAR_FORMAT) as archive:
+        folder = tarfile.TarInfo(BUNDLE)
+        folder.type = tarfile.DIRTYPE
+        folder.mode = 0o700
+        archive.addfile(folder)
+        for name, data in files.items():
+            info = tarfile.TarInfo(f"{BUNDLE}/{name}")
+            info.mode = 0o600
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return out
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    try:
+        print(stage(Path(sys.argv[1]), sys.argv[2]))
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"goldfish-stage: {exc}")
