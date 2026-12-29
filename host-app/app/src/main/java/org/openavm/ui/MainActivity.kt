@@ -18,13 +18,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -32,8 +29,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,17 +42,15 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,13 +59,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.clickable
-import androidx.compose.runtime.key
 import org.openavm.BuildConfig
 import org.openavm.R
 import org.openavm.userspace.GuestNetworkSettings
-import org.openavm.userspace.RunOptions
 import org.openavm.userspace.UserspaceGuest
 import org.openavm.userspace.inspectGsiInfo
 import androidx.compose.ui.platform.LocalContext
@@ -84,6 +73,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -193,6 +185,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     var page by rememberSaveable { mutableStateOf(HomePage.HOME) }
+    var returnPage by rememberSaveable { mutableStateOf(HomePage.HOME) }
+    var restoring by remember { mutableStateOf(true) }
 
     var host by remember { mutableStateOf<HostProbe?>(null) }
     val coreVersion = host?.coreVersion.orEmpty()
@@ -208,7 +202,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var pendingSlotName by rememberSaveable { mutableStateOf(ImageSlot.SYSTEM_GSI.name) }
     val importedPaths = remember { mutableStateMapOf<ImageSlot, String>() }
     var importMessage by rememberSaveable { mutableStateOf("") }
-    var revision by remember { mutableStateOf(0) }
+    var revision by remember { mutableIntStateOf(0) }
     val hasGsi = ImageSlot.SYSTEM_GSI in importedPaths
     val prepared = rom.prepared?.takeIf { !rom.storageError && it.pinnedDp11 }
     var selectedOta by rememberSaveable { mutableStateOf<String?>(null) }
@@ -248,8 +242,17 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         }
     }
     fun navigate(next: HomePage) {
-        if (page == HomePage.DIAGNOSTICS && next != page) stopMicrodroid?.complete(Unit)
+        if (page == next) return
+        if (page == HomePage.DIAGNOSTICS) stopMicrodroid?.complete(Unit)
+        if (next == HomePage.DIAGNOSTICS) returnPage = page
         page = next
+    }
+    fun selectSystem(otaId: String?) {
+        if (selectedOta != otaId) {
+            selectedOta = otaId
+            userspace = UserspaceState()
+        }
+        navigate(HomePage.HOME)
     }
     var pendingApk by remember { mutableStateOf<GuestApk?>(null) }
     var installStatus by remember { mutableStateOf<GuestInstallStatus?>(null) }
@@ -273,7 +276,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var displaySettings by remember { mutableStateOf<SharedPreferences?>(null) }
     val frameCaps = remember { mutableStateMapOf<String, AppOsFrameCap>() }
     val chosenCap = frameCaps[destination] ?: AppOsFrameCap.DISPLAY
-    val frameCap = if (chosenCap.fps <= peakHz + 0.5f) chosenCap else AppOsFrameCap.DISPLAY
+    val frameCap = if (chosenCap.availableAt(peakHz)) chosenCap else AppOsFrameCap.DISPLAY
     fun selectRate(cap: AppOsFrameCap) {
         frameCaps[destination] = cap
         displaySettings?.edit { putString(destination, cap.name) }
@@ -523,6 +526,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         }
         importedPaths.putAll(existing)
         rom.restore()
+        restoring = false
         refreshCapabilities()
     }
 
@@ -573,24 +577,29 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     // The full-screen dialog owns the preview. Do not animate a loading
     // indicator or draw the dashboard underneath it for the whole session.
     if (guestFrame != null) return
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        topBar = { HomeBar(page, ::navigate) },
-    ) { innerPadding ->
-        LazyColumn(
-            state = key(page) { rememberLazyListState() },
-            modifier = Modifier
-                .fillMaxSize()
-                .consumeWindowInsets(innerPadding),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = innerPadding.calculateTopPadding() + 8.dp,
-                bottom = innerPadding.calculateBottomPadding() + 24.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+
+    @Composable fun ImportSlot(slot: ImageSlot) {
+        val ready = slot in importedPaths
+        val isGsi = slot == ImageSlot.SYSTEM_GSI
+        ImageSource(
+            title = if (isGsi && ready) gsiName else stringResource(slot.titleRes),
+            isGsi = isGsi, ready = ready, busy = isBusy, useGsi = { selectSystem(null) },
         ) {
+            pendingSlotName = slot.name
+            safPicker.launch(arrayOf("*/*"))
+        }
+    }
+
+    HomeScaffold(page, ::navigate, back = {
+        navigate(if (page == HomePage.DIAGNOSTICS && BuildConfig.APPOS_RUNTIME) returnPage else HomePage.HOME)
+    }) {
+        if (restoring) {
+            item(key = "loading") {
+                Row(Modifier.fillMaxWidth().padding(24.dp), horizontalArrangement = Arrangement.Center) {
+                    ContainedLoadingIndicator()
+                }
+            }
+        } else {
             if (page == HomePage.HOME) {
                 val imported = hasGsi || ota != null
                 if (BuildConfig.APPOS_RUNTIME && hasGsi && prepared != null) {
@@ -601,48 +610,36 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                     shape = SegmentedButtonDefaults.itemShape(index, 2),
                                     selected = (ota != null) == (index == 1),
                                     enabled = !isBusy,
-                                    onClick = {
-                                        val next = if (index == 1) prepared.id else null
-                                        if (selectedOta != next) {
-                                            selectedOta = next
-                                            userspace = UserspaceState()
-                                        }
-                                    },
+                                    onClick = { selectSystem(if (index == 1) prepared.id else null) },
                                 ) { Text(stringResource(label)) }
                             }
                         }
                     }
                 }
                 item(key = "system") {
-                    val title = when {
-                        ota != null -> "Android 17"
-                        hasGsi -> gsiName
-                        else -> stringResource(R.string.flow_system_add)
-                    }
-                    SystemCard(title, imported, ota != null, isBusy, userspace,
-                        onLaunch = {
-                            startUserspace(false, false, native = true, trimCached = trimCached, gpuMode = desktop,
-                                network = internet.enabled, regionalProbe = internet.useRegionalProbe)
-                        },
-                        onCancel = { activeSession?.requestStop() ?: guestCheck?.cancel() },
-                        navigate = ::navigate,
-                    )
-                }
-                if (userspace.homeMessage.isNotBlank()) {
-                    item(key = "result") {
-                        val failed = userspace.error.isNotBlank()
-                        Text(
-                            text = if (isBusy) userspace.homeMessage.take(120)
-                            else stringResource(R.string.flow_system_details, userspace.homeMessage.take(120)),
-                            modifier = Modifier.fillMaxWidth().clickable(enabled = !isBusy) { navigate(HomePage.DIAGNOSTICS) }.padding(8.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    HomePanels(system = {
+                        val title = when {
+                            ota != null -> stringResource(R.string.start_android)
+                            hasGsi -> gsiName
+                            else -> stringResource(R.string.flow_system_add)
+                        }
+                        SystemCard(title, imported, ota != null, isBusy, userspace,
+                            onLaunch = {
+                                startUserspace(false, false, native = true, trimCached = trimCached, gpuMode = desktop,
+                                    network = internet.enabled, regionalProbe = internet.useRegionalProbe)
+                            },
+                            onCancel = { activeSession?.requestStop() ?: guestCheck?.cancel() },
+                            navigate = ::navigate,
                         )
-                    }
-                }
-                if (BuildConfig.APPOS_RUNTIME && imported) {
-                    item(key = "tools") {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (userspace.homeMessage.isNotBlank()) {
+                            HomeNotice(userspace.homeMessage, userspace.error.isNotBlank(), isBusy) {
+                                navigate(HomePage.DIAGNOSTICS)
+                            }
+                        }
+                    }, details = {
+                        if (!imported) {
+                            SetupGuide()
+                        } else if (BuildConfig.APPOS_RUNTIME) {
                             HomeActions(isBusy, desktop?.width ?: screen.width, desktop?.height ?: screen.height, frameCap, peakHz,
                                 onSelectApk = {
                                     apkDestination = destination
@@ -657,16 +654,19 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 modifier = Modifier.padding(horizontal = 8.dp),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        } else {
+                            OutlinedButton(onClick = { navigate(HomePage.IMAGES) }, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.flow_system_manage))
+                            }
                         }
-                    }
-                } else if (imported) {
-                    item { OutlinedButton(onClick = { navigate(HomePage.IMAGES) }) { Text(stringResource(R.string.flow_system_manage)) } }
+                    })
                 }
             }
             if (page == HomePage.OPTIONS) {
                 item {
                     RunOptions(isBusy, screen, fitScreen, { fitScreen = it }, frameCap, ::selectRate, peakHz,
-                        trimCached, { trimCached = it }, internet.enabled, internet.regionalProbe,
+                        trimCached, { trimCached = it }, internet.enabled,
+                        { saveNetwork(internet.copy(enabled = it)) }, internet.regionalProbe,
                         { saveNetwork(internet.copy(regionalProbe = it)) },
                         gpuDesktop, { gpuDesktop = it }, phone?.let { android.util.Size(it.width, it.height) },
                         nativeGpu, { nativeGpu = it })
@@ -766,7 +766,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                             modifier = Modifier.fillMaxWidth(),
                             shape = MaterialTheme.shapes.extraLarge,
                             colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                             ),
                         ) {
                             Column(
@@ -919,68 +919,28 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 }
             }
             if (page == HomePage.IMAGES || page == HomePage.DIAGNOSTICS) {
-                if (page == HomePage.DIAGNOSTICS) item { Text(stringResource(R.string.flow_avf_files), style = MaterialTheme.typography.titleLarge) }
+                if (page == HomePage.DIAGNOSTICS) item { SectionHeading(R.string.flow_avf_files) }
                 if (importMessage.isNotEmpty()) item {
-                    Text(importMessage, Modifier.padding(8.dp), style = MaterialTheme.typography.bodyMedium)
+                    Text(importMessage, Modifier.padding(8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodyMedium)
                 }
-                items(ImageSlot.entries.filter { (it == ImageSlot.SYSTEM_GSI) == (page == HomePage.IMAGES) }, key = { it.name }) { slot ->
-                    val isReady = importedPaths[slot] != null
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.large,
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                        ),
-                    ) {
-                        ListItem(
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            supportingContent = {
-                                Text(
-                                    text = stringResource(if (isReady) R.string.flow_image_ready else R.string.flow_image_missing),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (isReady) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                )
-                            },
-                            trailingContent = {
-                                FilledTonalButton(
-                                    enabled = !isBusy,
-                                    onClick = {
-                                        pendingSlotName = slot.name
-                                        safPicker.launch(arrayOf("*/*"))
-                                    },
-                                    shapes = ButtonDefaults.shapes(),
-                                ) {
-                                    Text(stringResource(if (isReady) R.string.flow_image_replace else R.string.flow_image_select))
-                                }
-                            },
-                        ) {
-                            Text(
-                                text = stringResource(slot.titleRes),
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                        }
-                    }
-                }
-
+            }
+            if (page == HomePage.DIAGNOSTICS) {
+                items(ImageSlot.entries.filterNot { it == ImageSlot.SYSTEM_GSI }, key = { it.name }) { ImportSlot(it) }
             }
             if (page == HomePage.IMAGES) {
-                item(key = "rom_inspect") {
-                    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLowest) {
-                        Column(Modifier.fillMaxWidth().padding(20.dp)) {
-                            RomPackagePanel(rom, isBusy, verifyRom, onVerify = { verifyRom = it }, onUse = {
-                                selectedOta = prepared?.id
-                                userspace = UserspaceState()
-                                navigate(HomePage.HOME)
-                            }) {
-                                rom.clearSelection()
-                                romPicker.launch(arrayOf("*/*"))
+                item(key = "images") {
+                    HomePanels(system = { ImportSlot(ImageSlot.SYSTEM_GSI) }, details = {
+                        Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLowest) {
+                            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                                RomPackagePanel(rom, isBusy, verifyRom, onVerify = { verifyRom = it },
+                                    onUse = { selectSystem(prepared?.id) }) {
+                                    rom.clearSelection()
+                                    romPicker.launch(arrayOf("*/*"))
+                                }
                             }
                         }
-                    }
+                    })
                 }
             }
         }
@@ -991,16 +951,16 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
 private fun PolicyRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = label,
+            text = label, modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = value,
+            text = value, modifier = Modifier.weight(1f, fill = false),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface,
         )

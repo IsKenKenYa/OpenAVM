@@ -40,7 +40,6 @@
     <string name="flow_segment_gsi">GSI image</string>
     <string name="flow_segment_rom">ROM package</string>
     <string name="flow_system_add">Add a system</string>
-    <string name="flow_system_details">%1$s  ·  View details</string>
     <string name="flow_system_ota">Apps and data are stored separately from the GSI. The VM stops when OpenAVM moves to the background.</string>
     <string name="flow_system_gsi">Only Android 17 DP11 is supported. The VM stops when OpenAVM moves to the background.</string>
     <string name="flow_system_manage">Manage system images</string>

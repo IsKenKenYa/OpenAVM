@@ -40,7 +40,6 @@
     <string name="flow_segment_gsi">GSI 镜像</string>
     <string name="flow_segment_rom">卡刷包</string>
     <string name="flow_system_add">添加系统</string>
-    <string name="flow_system_details">%1$s  ·  查看详情</string>
     <string name="flow_system_ota">应用和数据与 GSI 分开保存。切到后台将停止运行。</string>
     <string name="flow_system_gsi">仅支持 Android 17 DP11。切到后台将停止运行。</string>
     <string name="flow_system_manage">管理系统镜像</string>

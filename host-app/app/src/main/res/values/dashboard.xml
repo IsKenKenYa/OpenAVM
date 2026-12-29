@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="nav_home">Home</string>
+    <string name="nav_systems">Systems</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_checks">Checks</string>
+    <string name="home_pick_apk">Choose an APK for this system</string>
+    <string name="home_online">Data charges may apply</string>
+    <string name="home_offline">This system is offline</string>
+    <string name="settings_connectivity">Network</string>
+    <string name="settings_resources">Memory and storage</string>
+    <string name="settings_fit_native">Full resolution is in use</string>
+    <string name="settings_gpu_help">Experimental · For this launch only</string>
+    <string name="settings_gpu_blocked">Turn off cache cleanup first</string>
+    <string name="settings_trim_blocked">Unavailable in GPU mode</string>
+    <string name="images_gsi_help">Choose a system.img file. Only Android 17 DP11 can start in the experimental engine.</string>
+    <string name="images_gsi_ready">GSI image imported</string>
+    <string name="images_gsi_pick">Choose GSI image</string>
+    <string name="images_gsi_use">Use GSI on Home</string>
+    <string name="images_gsi_replace">Replace GSI image</string>
+    <string name="images_rom_title">ROM update package</string>
+    <string name="setup_heading">Before you start</string>
+    <string name="setup_source">System image</string>
+    <string name="setup_compatible">Choose an ARM64 GSI or a matching ROM package for Android 17 DP11.</string>
+    <string name="setup_files">Select a system.img, an OTA ZIP or a payload.bin file.</string>
+    <string name="setup_space">Storage space</string>
+    <string name="setup_free">Leave at least 5 GiB free after importing the image.</string>
+    <string name="setup_session">Keep OpenAVM open</string>
+    <string name="setup_background">Switching to another phone app stops the virtual system.</string>
+    <string name="setup_checks">Device checks</string>
+    <string name="setup_diagnostics">Open Checks to review AVF support and permissions.</string>
+    <string name="settings_region_hint" translatable="false">gstatic.cn</string>
+</resources>

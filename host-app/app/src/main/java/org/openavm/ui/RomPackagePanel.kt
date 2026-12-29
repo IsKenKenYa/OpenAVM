@@ -16,8 +16,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,6 +35,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -184,20 +190,78 @@ internal class RomPanelState(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
+internal fun ImageSource(
+    title: String, isGsi: Boolean, ready: Boolean, busy: Boolean, useGsi: () -> Unit, pick: () -> Unit,
+) {
+    val type = MaterialTheme.typography
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ActionIcon(if (isGsi) R.drawable.ic_layers else R.drawable.ic_import)
+                Column(Modifier.weight(1f)) {
+                    Text(title, Modifier.semantics { heading() }, style = type.titleMediumEmphasized)
+                    Text(
+                        stringResource(when {
+                            isGsi && ready -> R.string.images_gsi_ready
+                            ready -> R.string.flow_image_ready
+                            isGsi -> R.string.images_gsi_help
+                            else -> R.string.flow_image_missing
+                        }),
+                        style = type.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (isGsi && ready && BuildConfig.APPOS_RUNTIME) {
+                Button(onClick = useGsi, enabled = !busy, shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.images_gsi_use), textAlign = TextAlign.Center)
+                }
+            }
+            Button(
+                onClick = pick, enabled = !busy, shapes = ButtonDefaults.shapes(),
+                colors = if (isGsi && !ready) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(when {
+                    isGsi && ready -> R.string.images_gsi_replace
+                    isGsi -> R.string.images_gsi_pick
+                    ready -> R.string.flow_image_replace
+                    else -> R.string.flow_image_select
+                }), textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
 internal fun RomPackagePanel(
     state: RomPanelState, busy: Boolean, verify: Boolean, onVerify: (Boolean) -> Unit,
     onUse: () -> Unit, onPick: () -> Unit,
 ) {
     val context = LocalContext.current
     val type = MaterialTheme.typography
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedButton(enabled = !busy, onClick = onPick, shapes = ButtonDefaults.shapes()) {
-            Text(stringResource(R.string.rom_pick))
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ActionIcon(R.drawable.ic_folder_zip)
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.images_rom_title), Modifier.semantics { heading() },
+                    style = type.titleMediumEmphasized)
+                Text(stringResource(R.string.rom_help), style = type.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        FilledTonalButton(enabled = !busy, onClick = onPick, shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.rom_pick), textAlign = TextAlign.Center)
         }
         Row(
             modifier = Modifier.fillMaxWidth().toggleable(
                 value = verify, enabled = !busy, role = Role.Checkbox, onValueChange = onVerify,
-            ),
+            ).minimumInteractiveComponentSize(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Checkbox(checked = verify, onCheckedChange = null, enabled = !busy)
@@ -249,8 +313,6 @@ internal fun RomPackagePanel(
                     }
                 } else Text(stringResource(R.string.rom_remove_first), style = type.bodyMedium)
             }
-        } else if (state.status.isBlank() && state.prepared == null) {
-            Text(stringResource(R.string.rom_help), style = type.bodyMedium)
         }
     }
 }

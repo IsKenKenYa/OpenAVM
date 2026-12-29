@@ -1,24 +1,19 @@
 package org.openavm.userspace
 
 import android.content.pm.ApplicationInfo
-import android.util.Size
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -58,117 +53,6 @@ internal fun AppOsFrameCap.displayLabel(peakHz: Float): String = when {
     this != AppOsFrameCap.DISPLAY -> stringResource(R.string.start_rate_fps, fps)
     peakHz.isFinite() && peakHz > 0f -> stringResource(R.string.start_rate_hz, round(peakHz).toInt())
     else -> stringResource(R.string.start_rate_auto)
-}
-
-@Composable
-internal fun RunOptions(
-    busy: Boolean,
-    screen: AppOsScreen,
-    fitScreen: Boolean,
-    onFitScreen: (Boolean) -> Unit,
-    frameCap: AppOsFrameCap,
-    onFrameCap: (AppOsFrameCap) -> Unit,
-    peakHz: Float,
-    trimCached: Boolean, onTrim: (Boolean) -> Unit,
-    network: Boolean, regionalProbe: Boolean, onRegional: (Boolean) -> Unit,
-    gpuDesktop: Boolean, onGpu: (Boolean) -> Unit,
-    nativeSize: Size?, nativeGpu: Boolean, onNativeGpu: (Boolean) -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val type = MaterialTheme.typography
-    val phone = nativeSize?.takeIf { it.width > 0 && it.height > 0 }
-    val native = phone?.takeIf { gpuDesktop && nativeGpu }
-    Surface(color = colors.surfaceContainerLowest, shape = MaterialTheme.shapes.extraLarge) {
-        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.start_phone_screen), style = type.labelMedium, color = colors.onSurfaceVariant)
-                    Text(
-                        if (phone == null) stringResource(R.string.start_size_unknown)
-                        else stringResource(R.string.start_resolution, phone.width, phone.height),
-                        style = type.titleMedium,
-                    )
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.start_guest_render), style = type.labelMedium, color = colors.onSurfaceVariant)
-                    Text(
-                        stringResource(R.string.start_resolution, native?.width ?: screen.width, native?.height ?: screen.height),
-                        style = type.titleMedium,
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().toggleable(
-                    value = fitScreen, enabled = !busy && native == null, role = Role.Switch,
-                    onValueChange = onFitScreen,
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Switch(checked = fitScreen, onCheckedChange = null, enabled = !busy && native == null)
-                Text(stringResource(R.string.start_fit), modifier = Modifier.weight(1f).padding(start = 10.dp))
-            }
-            Column {
-                Text(stringResource(R.string.start_rate), style = type.titleSmall)
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (cap in AppOsFrameCap.entries.filter { it.fps <= peakHz + 0.5f }) {
-                        FilterChip(
-                            selected = frameCap == cap,
-                            onClick = { onFrameCap(cap) },
-                            enabled = !busy,
-                            label = { Text(cap.displayLabel(peakHz)) },
-                        )
-                    }
-                }
-                Text(stringResource(R.string.start_rate_help), style = type.bodySmall, color = colors.onSurfaceVariant)
-            }
-            if (org.openavm.BuildConfig.GFX_DESKTOP) Row(
-                modifier = Modifier.fillMaxWidth().toggleable(
-                    value = gpuDesktop, enabled = !busy && !trimCached, role = Role.Switch,
-                    onValueChange = onGpu,
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Switch(checked = gpuDesktop, onCheckedChange = null, enabled = !busy && !trimCached)
-                Text(stringResource(R.string.start_gpu), modifier = Modifier.padding(start = 10.dp))
-            }
-            if (gpuDesktop && phone != null) Row(
-                modifier = Modifier.fillMaxWidth().toggleable(
-                    value = nativeGpu, enabled = !busy, role = Role.Switch,
-                    onValueChange = onNativeGpu,
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Switch(checked = nativeGpu, onCheckedChange = null, enabled = !busy)
-                Text(stringResource(R.string.start_native_gpu), modifier = Modifier.padding(start = 10.dp))
-            }
-            if (network) Row(
-                modifier = Modifier.fillMaxWidth().toggleable(
-                    value = regionalProbe, enabled = !busy, role = Role.Switch,
-                    onValueChange = onRegional,
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Switch(checked = regionalProbe, onCheckedChange = null, enabled = !busy)
-                Text(stringResource(R.string.start_region), modifier = Modifier.padding(start = 10.dp))
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().toggleable(
-                    value = trimCached, enabled = !busy && !gpuDesktop, role = Role.Switch,
-                    onValueChange = onTrim,
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Switch(checked = trimCached, onCheckedChange = null, enabled = !busy && !gpuDesktop)
-                Text(stringResource(R.string.start_trim), modifier = Modifier.padding(start = 10.dp))
-            }
-            if (trimCached) Text(
-                stringResource(R.string.start_trim_help),
-                style = type.bodySmall,
-            )
-            Text(stringResource(R.string.start_limits), style = type.bodySmall, color = colors.onSurfaceVariant)
-            GuestStorageDetails(busy)
-        }
-    }
 }
 
 @Composable

@@ -7,6 +7,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -19,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -42,7 +46,12 @@ private val GuestArea.labelRes: Int
 internal fun GuestStorageDetails(busy: Boolean) {
     var request by remember(busy) { mutableIntStateOf(0) }
     if (request == 0) {
-        TextButton(onClick = { request++ }, enabled = !busy) { Text(stringResource(R.string.start_storage_show)) }
+        SegmentedListItem(
+            onClick = { request++ }, enabled = !busy,
+            shapes = ListItemDefaults.segmentedShapes(1, 2),
+            leadingContent = { Icon(painterResource(R.drawable.ic_storage), null) },
+            trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), null) },
+        ) { Text(stringResource(R.string.start_storage_show)) }
         return
     }
     val context = LocalContext.current

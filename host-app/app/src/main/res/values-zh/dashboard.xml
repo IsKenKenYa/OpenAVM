@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="nav_home">首页</string>
+    <string name="nav_systems">系统</string>
+    <string name="nav_settings">设置</string>
+    <string name="nav_checks">诊断</string>
+    <string name="home_pick_apk">为当前系统选择 APK 文件</string>
+    <string name="home_online">联网可能产生流量费用</string>
+    <string name="home_offline">当前系统已离线</string>
+    <string name="settings_connectivity">网络</string>
+    <string name="settings_resources">内存与存储</string>
+    <string name="settings_fit_native">已使用手机分辨率</string>
+    <string name="settings_gpu_help">实验功能，仅本次启动生效</string>
+    <string name="settings_gpu_blocked">请先关闭缓存进程清理</string>
+    <string name="settings_trim_blocked">GPU 桌面开启时不可用</string>
+    <string name="images_gsi_help">选择 system.img 文件。实验引擎目前仅可启动 Android 17 DP11。</string>
+    <string name="images_gsi_ready">已导入 GSI 系统镜像</string>
+    <string name="images_gsi_pick">选择 GSI 镜像</string>
+    <string name="images_gsi_use">在首页使用此 GSI</string>
+    <string name="images_gsi_replace">替换 GSI 镜像</string>
+    <string name="images_rom_title">ROM 卡刷包</string>
+    <string name="setup_heading">导入前准备</string>
+    <string name="setup_source">系统镜像</string>
+    <string name="setup_compatible">选择 ARM64 版 Android 17 DP11 GSI，或与其匹配的 ROM 卡刷包。</string>
+    <string name="setup_files">可选择 system.img、OTA ZIP 或 payload.bin 文件。</string>
+    <string name="setup_space">存储空间</string>
+    <string name="setup_free">导入镜像后，请留出至少 5 GiB 可用空间。</string>
+    <string name="setup_session">运行时保持前台</string>
+    <string name="setup_background">切换到手机上的其他应用会停止虚拟系统。</string>
+    <string name="setup_checks">设备检查</string>
+    <string name="setup_diagnostics">在「诊断」中查看 AVF 支持情况和所需权限。</string>
+</resources>

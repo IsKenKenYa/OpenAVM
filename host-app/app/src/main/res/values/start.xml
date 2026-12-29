@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
-    <string name="start_gpu">GPU desktop for this session (experimental)</string>
+    <string name="start_gpu">GPU desktop</string>
     <string name="start_gpu_posted">The GPU submitted frames to the display.</string>
     <string name="start_gpu_no_frame">The GPU did not submit a frame.</string>
     <string name="start_gpu_missing">Prepare the matching Goldfish graphics components before using GPU mode.</string>
@@ -10,7 +10,6 @@
     <string name="start_page_images">System images</string>
     <string name="start_page_options">Display and performance</string>
     <string name="start_page_diagnostics">Diagnostics</string>
-    <string name="start_back_home">Back to home</string>
     <string name="start_running">Running</string>
     <string name="start_no_image">No image yet</string>
     <string name="start_ota">ROM instance</string>
@@ -23,14 +22,14 @@
     <string name="start_diagnostics">Open diagnostics</string>
     <string name="start_launch">Start system</string>
     <string name="start_install">Install app</string>
-    <string name="start_options">Startup options</string>
+    <string name="start_options">Quick controls</string>
     <string name="start_resolution">%1$d × %2$d</string>
-    <string name="start_display_summary">Guest %1$s · %2$s</string>
+    <string name="start_display_summary">%1$s · %2$s</string>
     <string name="start_phone_screen">Phone display</string>
     <string name="start_guest_render">Guest rendering</string>
     <string name="start_size_unknown">Unavailable</string>
     <string name="start_native_gpu">Use phone resolution</string>
-    <string name="start_network_on">Public web access on ports 80 and 443. Saved for this system. Data charges may apply.</string>
+    <string name="start_network_on">Web access on ports 80 and 443. Saved per system. Data charges may apply.</string>
     <string name="start_network_off">This system stays offline until you enable Internet access.</string>
     <string name="start_network">Internet access</string>
 
@@ -49,14 +48,14 @@
     <string name="start_mismatch">Install command succeeded. Unable to verify installed files.</string>
 
     <string name="start_fit">Fit phone screen</string>
-    <string name="start_rate">Frame rate for this instance</string>
+    <string name="start_rate">Frame rate limit</string>
     <string name="start_rate_help">Match display requests the highest refresh rate at the current resolution. A fixed setting caps frame delivery. Actual rates depend on the system and apps.</string>
     <string name="start_rate_auto">Match display</string>
-    <string name="start_rate_hz">Match display · %1$d Hz</string>
-    <string name="start_rate_fps">%1$d FPS</string>
-    <string name="start_region">Use the mainland China connectivity check (gstatic.cn)</string>
-    <string name="start_trim">Clear cached guest processes after startup</string>
-    <string name="start_trim_help">Applies only to a regular start. Background apps in the virtual machine may reload.</string>
+    <string name="start_rate_hz">Match display · %1$d\u00A0Hz</string>
+    <string name="start_rate_fps">%1$d\u00A0FPS</string>
+    <string name="start_region">Mainland China connectivity check</string>
+    <string name="start_trim">Clear cached processes</string>
+    <string name="start_trim_help">For this launch only. Background apps may reload.</string>
     <string name="start_limits">Initial setup requires 5 GiB of free space. The system stops if OpenAVM goes into the background, the device overheats or the connection drops. The low frame rate fallback lasts up to 120 seconds.</string>
 
     <string name="start_check">System boot check</string>

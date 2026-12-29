@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.openavm.userspace.AppOsFrameCap
+
+class HomeNavigationTest {
+    @Test fun checksOnlyBuildKeepsDiagnosticsReachableAndOmitsRuntimeControls() {
+        assertEquals(listOf(HomePage.HOME, HomePage.IMAGES, HomePage.DIAGNOSTICS), homeDestinations(false))
+    }
+
+    @Test fun runtimeHasOneDestinationForEachDailyTask() {
+        assertEquals(listOf(HomePage.HOME, HomePage.IMAGES, HomePage.OPTIONS), homeDestinations(true))
+    }
+
+    @Test fun invalidModeStillOffersAutomaticRefreshOnly() {
+        for (peak in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(listOf(AppOsFrameCap.DISPLAY), AppOsFrameCap.entries.filter { it.availableAt(peak) })
+        }
+    }
+
+    @Test fun fractionalPanelIncludesItsNominalRateWithoutInventingFasterModes() {
+        assertEquals(AppOsFrameCap.FPS120, AppOsFrameCap.entries.last { it.availableAt(119.88f) })
+        assertEquals(AppOsFrameCap.FPS144, AppOsFrameCap.entries.last { it.availableAt(143.94f) })
+        assertEquals(AppOsFrameCap.FPS165, AppOsFrameCap.entries.last { it.availableAt(165f) })
+    }
+}

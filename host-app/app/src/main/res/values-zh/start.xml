@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
-    <string name="start_gpu">本次使用 GPU 桌面（实验）</string>
+    <string name="start_gpu">GPU 桌面</string>
     <string name="start_gpu_posted">GPU 已提交画面</string>
     <string name="start_gpu_no_frame">GPU 未提交画面</string>
     <string name="start_gpu_missing">请先准备与此版本匹配的 Goldfish 图形组件。</string>
@@ -10,7 +10,6 @@
     <string name="start_page_images">系统镜像</string>
     <string name="start_page_options">显示与性能</string>
     <string name="start_page_diagnostics">运行诊断</string>
-    <string name="start_back_home">返回首页</string>
     <string name="start_running">运行中</string>
     <string name="start_no_image">尚未导入</string>
     <string name="start_ota">卡刷包实例</string>
@@ -23,14 +22,14 @@
     <string name="start_diagnostics">打开运行诊断</string>
     <string name="start_launch">启动系统</string>
     <string name="start_install">安装应用</string>
-    <string name="start_options">启动选项</string>
+    <string name="start_options">常用操作</string>
     <string name="start_resolution">%1$d × %2$d</string>
-    <string name="start_display_summary">虚拟系统 %1$s · %2$s</string>
+    <string name="start_display_summary">%1$s · %2$s</string>
     <string name="start_phone_screen">手机屏幕</string>
     <string name="start_guest_render">虚拟系统渲染</string>
     <string name="start_size_unknown">不可用</string>
     <string name="start_native_gpu">使用手机分辨率</string>
-    <string name="start_network_on">允许访问公网 80、443 端口。此系统会记住设置，可能产生流量费用。</string>
+    <string name="start_network_on">可访问公网 80、443 端口。按系统保存，可能产生流量费用。</string>
     <string name="start_network_off">此系统保持离线，直到你重新开启联网。</string>
     <string name="start_network">虚拟机联网</string>
 
@@ -49,14 +48,14 @@
     <string name="start_mismatch">安装命令成功，未能核对安装文件</string>
 
     <string name="start_fit">适应手机屏幕</string>
-    <string name="start_rate">当前实例的画面帧率</string>
+    <string name="start_rate">帧率上限</string>
     <string name="start_rate_help">跟随屏幕会请求当前分辨率的最高刷新率。固定档限制传输帧率。实际帧率取决于系统和应用。</string>
     <string name="start_rate_auto">跟随屏幕</string>
-    <string name="start_rate_hz">跟随屏幕 · %1$d Hz</string>
-    <string name="start_rate_fps">%1$d FPS</string>
-    <string name="start_region">使用中国大陆网络检测地址（gstatic.cn）</string>
-    <string name="start_trim">本次启动后释放虚拟机缓存进程</string>
-    <string name="start_trim_help">仅普通启动生效。清理后，虚拟机里的后台应用可能重新加载。</string>
+    <string name="start_rate_hz">跟随屏幕 · %1$d\u00A0Hz</string>
+    <string name="start_rate_fps">%1$d\u00A0FPS</string>
+    <string name="start_region">中国大陆网络检测</string>
+    <string name="start_trim">清理缓存进程</string>
+    <string name="start_trim_help">仅本次普通启动生效，后台应用可能重新加载。</string>
     <string name="start_limits">首次准备需要 5 GiB 可用空间。切到后台、设备过热或连接中断会停止系统。低帧率回退最长 120 秒。</string>
 
     <string name="start_check">系统启动检查</string>
