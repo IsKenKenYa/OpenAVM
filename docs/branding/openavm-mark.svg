@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -32 1536 1024" width="1536" height="1024" role="img" aria-labelledby="title">
+  <title id="title">OpenAVM</title>
+  <defs>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="46" y1="920" x2="1082" y2="652">
+      <stop stop-color="#005AFC"/>
+      <stop offset=".1" stop-color="#005CFC"/>
+      <stop offset=".3" stop-color="#0171FB"/>
+      <stop offset=".5" stop-color="#028BFA"/>
+      <stop offset=".6" stop-color="#029BFB"/>
+      <stop offset=".8" stop-color="#04C9FC"/>
+      <stop offset=".9" stop-color="#03DAFD"/>
+      <stop offset="1" stop-color="#03E0FC"/>
+    </linearGradient>
+    <linearGradient id="jade" gradientUnits="userSpaceOnUse" x1="742" y1="190" x2="1377" y2="934">
+      <stop stop-color="#0293C8"/>
+      <stop offset=".2" stop-color="#0CC9C5"/>
+      <stop offset=".3" stop-color="#16DCC0"/>
+      <stop offset=".4" stop-color="#1FE9B9"/>
+      <stop offset=".5" stop-color="#27EEAD"/>
+      <stop offset=".7" stop-color="#23EA9E"/>
+      <stop offset=".9" stop-color="#16E08A"/>
+      <stop offset="1" stop-color="#11DF86"/>
+    </linearGradient>
+  </defs>
+  <path id="back" fill="url(#jade)" d="M720 36
+    C861 36 986 107 1048 226 L1412 924 H1160 L788 300
+    C757 248 683 248 652 300 Z"/>
+  <path id="fold" fill="url(#blue)" d="M28 924 L392 226
+    C454 107 579 36 720 36 C806.2 36 886.5 62.6 950 110.4
+    C789 94 716 226 666 282.4 C660.7 287.4 656 293.3 652 300
+    L280 924 Z"/>
+  <path id="core" fill="#3EF8AF" d="M569 571 H871
+    C902 571 921 605 905 631 L755 874 C739 900 701 900 685 874
+    L535 631 C519 605 538 571 569 571 Z"/>
+</svg>

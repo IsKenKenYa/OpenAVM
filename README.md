@@ -1,4 +1,4 @@
-# OpenAVM
+# <img src="docs/branding/openavm-mark.svg" width="54" height="36" align="center" alt=""> OpenAVM
 
 OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手机上运行独立的 Android 系统。项目自有代码采用 [AGPL-3.0-only](LICENSE)，依赖项保留[各自的许可和署名](THIRD_PARTY.md)。
 
@@ -64,3 +64,5 @@ cd host-app && ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
 架构规范详见 [RFC-0001-architecture.md](docs/architecture/RFC-0001-architecture.md)。
+
+[品牌素材](docs/branding/)包含图标、横幅和设计原稿。[Android 自适应图标](host-app/app/src/main/res/mipmap-anydpi/ic_launcher.xml)使用宿主应用资源目录中的彩色与单色图层。

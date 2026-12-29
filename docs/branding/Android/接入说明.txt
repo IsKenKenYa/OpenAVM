@@ -1,0 +1,10 @@
+OpenAVM · Android 自适应图标
+
+将 res 目录中的资源合并到 host-app/app/src/main/res/。
+在 host-app/app/src/main/AndroidManifest.xml 的 <application> 元素中设置以下属性。
+
+    android:icon="@mipmap/ic_launcher"
+    android:roundIcon="@mipmap/ic_launcher"
+
+彩色与单色前景共用 108 dp 画布。系统启动器负责外形裁切，并根据桌面主题为单色图层着色。
+应用商店图标使用素材包根目录的 openavm-icon-512.png。
