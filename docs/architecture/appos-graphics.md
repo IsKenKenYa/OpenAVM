@@ -45,6 +45,10 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 [Ranchu](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/HostFrameComposer.cpp) 发送异步合成命令后仍要取得同步栅栏。固定版 gfxstream 在同步与异步命令中都调用 `FrameBuffer::compose`。参照[上游句柄处理](https://github.com/google/gfxstream/blob/main/host/render_control.cpp)，按返回的 `*outSync` 查找栅栏，避免将输出参数地址当成栅栏对象。仅对直连窗口的桌面会话省去额外的 `scheduleVsyncTask` 软件时钟等待，保留 Goldfish 时间线、SyncThread 和图像同步。旧版是否实际触发该额外等待没有计数证据。
 
+[同步补丁](../../scripts/appos/goldfish-sync.patch)在同一次打开的 `/dev/goldfish_sync` 上按提交顺序分配栅栏。安装文件描述符和写回 Guest 结果都成功后才提交时间点并请求宿主等待。失败时没有宿主回调，提前消耗时间点会让下一次成功提交多等一次回调。写回期间不持有时间线锁，先前的栅栏仍可完成。合并栅栏同样在写回成功后登记等待。
+
+用 AppOS 的测试构建运行 `m3_05_sync` 和 `m3_05_sync_merge`。前者向只读结果缓冲区提交，检查 `EFAULT` 后的时间点和工作计数不变，随后重试并用一次推进唤醒。后者检查跨时间线合并和同一时间线上的先后关系。这两项使用模拟宿主，实际 GPU 回调和呈现仍需单独验证。
+
 ### 共享缓冲和读回边界
 
 Ranchu 的 [Mapper 5](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/gralloc/mapper.cpp#601) 在 CPU 读取非 YUV 图形缓冲时要求 `ANDROID_EMU_read_color_buffer_dma`。例如从应用回到主页时，系统可能为最近任务生成缩略图。AppOS 已提供通过文件描述符共享的地址空间、块分配、映射和 DMA 地址转换。此版本未实现完整的共享槽分配协议。只在会话映射可用时通过 gfxstream 的直接内存路径提供上述能力，校验 DMA 目标区间，不启用共享槽分配器。

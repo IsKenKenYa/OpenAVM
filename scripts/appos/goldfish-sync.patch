@@ -1,0 +1,79 @@
+--- a/ukernel/service/src/gfxdev.rs
++++ b/ukernel/service/src/gfxdev.rs
+@@ -803,2 +803,3 @@
+     tl: Arc<TimelineObj>,
++    submit: Mutex<()>,
+ }
+@@ -815,9 +816,10 @@
+             Err(errno) => return errno,
+         };
+-        let seqno = {
+-            let mut st = self.tl.st.lock().expect("timeline");
+-            st.works += 1;
+-            st.last_work = (info.glsync, info.syncthread);
+-            st.tl.point()
++        // Serialize submissions on this open file. Older fences must still be able
++        // to signal while the guest installs the fd and receives the result.
++        let Ok(_submit) = self.submit.lock() else { return err(libc::EIO) };
++        let seqno = match self.tl.st.lock() {
++            Ok(st) => st.tl.last_point().saturating_add(1),
++            Err(_) => return err(libc::EIO),
+         };
+         let file = SyncFile::new(vec![(self.tl.clone(), seqno)], [0; 32]);
+@@ -831,4 +833,16 @@
+             return errno;
+         }
++        // A failed ioctl gets no host callback. Only commit a point on success.
++        {
++            let Ok(mut st) = self.tl.st.lock() else {
++                let _ = call.close_guest_fd(fd);
++                return err(libc::EIO);
++            };
++            let point = st.tl.point();
++            debug_assert_eq!(point, seqno);
++            st.works += 1;
++            st.last_work = (info.glsync, info.syncthread);
++        }
++        file.arm();
+         let host = self.gfx.host.lock().expect("sync host").clone();
+         host.trigger_wait(info.glsync, info.syncthread, TimelineRef(Arc::downgrade(&self.tl)));
+@@ -958,4 +972,5 @@
+             return errno;
+         }
++        file.arm();
+         0
+     }
+@@ -1082,5 +1097,9 @@
+             let context = me.contexts.fetch_add(1, Ordering::Relaxed);
+             let st = TlState { tl: Timeline::new(), waiters: Vec::new(), works: 0, last_work: (0, 0) };
+-            Ok(Arc::new(SyncDevFile { gfx: me.clone(), tl: Arc::new(TimelineObj { context, st: Mutex::new(st) }) }))
++            Ok(Arc::new(SyncDevFile {
++                gfx: me.clone(),
++                tl: Arc::new(TimelineObj { context, st: Mutex::new(st) }),
++                submit: Mutex::new(()),
++            }))
+         };
+         self.vfs.register(&misc_node("goldfish_pipe_dprctd", PIPE_MINOR), Arc::new(pipe)).expect("pipe node");
+@@ -1169,2 +1188,3 @@
++    // Callers arm the file only after publishing the result to guest memory.
+     fn install_sync(&self, call: &Call, file: &Arc<SyncFile>) -> Result<i32, i64> {
+         let gfx = self.me.upgrade().expect("gfx");
+@@ -1172,5 +1192,4 @@
+         let fd = SyncFd { gfx, file: file.clone() };
+         let (guest_fd, _) = self.vfs.install(call, node, libc::O_RDONLY as u32, Arc::new(fd))?;
+-        file.arm();
+         Ok(guest_fd)
+     }
+--- a/loader/tests/cases/m3_05_gfxdev.c
++++ b/loader/tests/cases/m3_05_gfxdev.c
+@@ -364,4 +364,10 @@
+     CHECK(19,child_ok(pid));
+     CHECK(20,!gclose(fence));
++    /* The input is readable, but publishing the fd fails. No host work was sent.
++     * The successful retry below must still be point 2 and need only one inc. */
++    static const struct queue_work ro={0xabcd,0xdcba,-1,0};
++    CHECK(24,ctl(dev,cmd,(void *)&ro)==-EFAULT);
++    CHECK(25,gfx(APPOS_GFX_SYNC_STAT,ref,1,0)==1 && gfx(APPOS_GFX_SYNC_STAT,ref,2,0)==1);
++    CHECK(26,gfx(APPOS_GFX_SYNC_STAT,ref,3,0)==0x1234 && gfx(APPOS_GFX_SYNC_STAT,ref,4,0)==0x5678);
+     /* The next work is the next point: the old inc does not cover it. */
+     CHECK(21,!ctl(dev,cmd,&w) && w.fence>=0 && readable(w.fence,50)==0);
