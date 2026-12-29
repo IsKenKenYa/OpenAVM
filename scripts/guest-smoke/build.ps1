@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Build a Guest-only fixture. No device access or signing material shared with the host.
+# Build the same UI fixture for native and Guest runs. No device access or signing material shared with the host.
 param([string]$Sdk = $env:ANDROID_HOME)
 $ErrorActionPreference = 'Stop'
 if (!$Sdk) { $Sdk = $env:ANDROID_SDK_ROOT }

@@ -72,6 +72,9 @@ keystore.properties
 
 # Local scratch, indexes, traces & OS metadata
 /local-research/
+__pycache__/
+*.pftrace
+*.perfetto-trace
 .scratch/
 .codegraph/
 .agent/rules/
