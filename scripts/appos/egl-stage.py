@@ -113,6 +113,8 @@ def stage_goldfish(vendor: Path, original: bytes) -> None:
         output.write(pins)
     with (vendor / "goldfish.rc").open("xb") as output:
         output.write((src / "goldfish.rc").read_bytes().replace(b"\r\n", b"\n"))
+    with (vendor / "display_port_0.xml").open("xb") as output:
+        output.write((src / "display_port_0.xml").read_bytes().replace(b"\r\n", b"\n"))
     with (vendor / "goldfish.prop").open("xb") as output:
         output.write(original.replace(b"ro.hardware.egl=angle\n", b"ro.hardware.egl=emulation\n"))
         output.write(b"ro.hardware.gralloc=ranchu\n")

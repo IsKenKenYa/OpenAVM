@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Goldfish primary display. Use the HWC rate for the framework's render vote. -->
+<displayConfiguration>
+    <refreshRate>
+        <defaultRefreshRate>{hz}</defaultRefreshRate>
+        <defaultPeakRefreshRate>{hz}</defaultPeakRefreshRate>
+    </refreshRate>
+</displayConfiguration>

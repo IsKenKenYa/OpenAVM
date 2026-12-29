@@ -39,7 +39,7 @@ AppOS 依据已缓存的上游归档核对，SHA-256 与[登记值](../../THIRD_
 
 ## AppOS 运行环境构建
 
-网络区域资源覆盖包使用本机 JDK 的 keytool、Android SDK 37/37.2 及 Build Tools 37.0.0 离线构建。仅为 Guest 测试生成独立签名，保存在忽略的 `target/appos/guest-network-overlay.p12`，不使用宿主签名或平台密钥。构建时只把无代码 APK 嵌入调试内核。
+网络区域和 GPU 任务快照的[资源覆盖包](../../scripts/appos/build-overlay.sh)使用本机 JDK 的 keytool、Android SDK 37/37.2 及 Build Tools 37.0.0 离线构建。仅为 Guest 测试生成独立签名，保存在忽略的 `target/appos/guest-network-overlay.p12`，不使用宿主签名或平台密钥。构建时只把无代码 APK 嵌入调试内核。
 
 在缓存有固定 AppOS 归档、Rust Android 目标和 NDK r30 的 Windows 环境运行 [`bash scripts/build-appos-runtime.sh`](../../scripts/build-appos-runtime.sh)。脚本核对归档 SHA-256，应用[单分区 GSI 适配](../../scripts/appos/apply-gsi.sh)，复用上游两个 release 构建脚本、Cargo.lock 与 ELF 检查。加载器、执行包装器、内核服务和解包器均通过格式和 16 KiB 段对齐检查。运行时仍只支持 4 KiB 页。
 

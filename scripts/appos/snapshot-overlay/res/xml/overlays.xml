@@ -1,0 +1,5 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<overlay>
+    <item target="dimen/config_highResTaskSnapshotScale" value="@dimen/snapshot_high" />
+    <item target="dimen/config_lowResTaskSnapshotScale" value="@dimen/snapshot_low" />
+</overlay>

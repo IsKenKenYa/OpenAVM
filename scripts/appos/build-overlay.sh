@@ -4,7 +4,8 @@
 # the runtime package. Never use a host application or platform signing key.
 set -euo pipefail
 umask 077
-here=$(cd "$(dirname "$0")" && pwd)
+[[ $# == 4 ]] || { echo "usage: $0 SDK WORK OUTPUT OVERLAY_DIR" >&2; exit 2; }
+here=$4
 sdk=$1
 work=$2
 output=$3
@@ -17,7 +18,7 @@ if [[ ! -f "$key" ]]; then
     keytool -genkeypair -alias overlay -keyalg RSA -keysize 2048 -validity 3650 \
         -dname "CN=OpenAVM Guest Test Overlay" -keystore "$work/local.p12" \
         -storetype PKCS12 -storepass android -noprompt
-    # Parallel initial builds must agree on the same signing identity.
+    # Parallel initial builds must agree on the same Guest-only signing identity.
     ln "$work/local.p12" "$key" || [[ -f "$key" ]]
 fi
 "$tools/aapt2" compile --dir "$here/res" -o "$work/resources.zip"

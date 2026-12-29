@@ -24,14 +24,22 @@ export APPOS_LLVM="${TOOLCHAIN%/bin}"
 export APPOS_CLANG="$TOOLCHAIN/clang" APPOS_READELF="$TOOLCHAIN/llvm-readelf"
 if [[ "$HOST_TAG" == windows-x86_64 ]]; then
     export APPOS_CLANG="$APPOS_CLANG.exe" APPOS_READELF="$APPOS_READELF.exe"
+    # A Windows drive letter would split Git Bash's colon-separated PATH.
+    APPOS_LLVM="$(cygpath -u "$APPOS_LLVM")"
     export PATH="$APPOS_LLVM/python3:$PATH"
+    if [[ -x "$APPOS_LLVM/python3/python.exe" ]]; then
+        export OPENAVM_PYTHON="${OPENAVM_PYTHON:-$APPOS_LLVM/python3/python.exe}"
+    fi
 fi
 export CARGO_NET_OFFLINE=true RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
 vendor="$src/ukernel/service/src/openavm_vendor"
 notices="$out/package/assets/appos"
 export OPENAVM_UBPF_BUILD="$out/ubpf"
 "${OPENAVM_PYTHON:-python3}" "$ROOT/scripts/appos/stage-vendor.py" "$vendor" "$notices"
-bash "$ROOT/scripts/appos/network-overlay/build.sh" "$SDK" "$out/overlay" "$vendor/OpenAvmNetwork.apk"
+bash "$ROOT/scripts/appos/build-overlay.sh" "$SDK" "$out/overlay" \
+    "$vendor/OpenAvmNetwork.apk" "$ROOT/scripts/appos/network-overlay"
+bash "$ROOT/scripts/appos/build-overlay.sh" "$SDK" "$out/snapshot-overlay" \
+    "$vendor/OpenAvmSnapshots.apk" "$ROOT/scripts/appos/snapshot-overlay"
 bash "$ROOT/scripts/appos/build-ubpf.sh" "$OPENAVM_UBPF_BUILD" "$notices"
 cp "$ROOT/scripts/appos/fstab.ranchu" "$ROOT/scripts/appos/init.ranchu.rc" "$vendor/etc/"
 tr -d '\r' < "$ROOT/scripts/appos/build.prop" > "$vendor/build.prop"

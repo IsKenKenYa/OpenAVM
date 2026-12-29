@@ -96,7 +96,7 @@ fn put(dir: &str, name: &str, bytes: &[u8]) -> Result<(), i32> {
     meta_set(&path, [libc::S_IFREG | 0o644, 0, 0, 0])?;
     let ty = match name {
         "etc/selinux/vendor_service_contexts" => "vendor_service_contexts_file",
-        "overlay/OpenAvmNetwork.apk" => "vendor_overlay_file",
+        "overlay/OpenAvmNetwork.apk" | "overlay/OpenAvmSnapshots.apk" => "vendor_overlay_file",
         _ => "vendor_configs_file",
     };
     label(&path, ty)
@@ -208,7 +208,19 @@ impl Storage {
             self.precompiled_policy(dir)?;
             // The kernel accepts this exact option only on its own command line.
             // Do not advertise Ethernet on offline boots, even with a saved config.
-            if std::env::args_os().skip(1).any(|arg| arg == "--outbound-open") {
+            let online = std::env::args_os().skip(1).any(|arg| arg == "--outbound-open");
+            let regional = online && std::env::var("OPENAVM_REGION_PROBE").as_deref() == Ok("cn");
+            if goldfish || regional {
+                let path = format!("{dir}/overlay");
+                fs::create_dir(&path).map_err(|_| libc::EIO)?;
+                meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
+                label(&path, "vendor_overlay_file")?;
+            }
+            if goldfish {
+                put(dir, "overlay/OpenAvmSnapshots.apk",
+                    include_bytes!("openavm_vendor/OpenAvmSnapshots.apk"))?;
+            }
+            if online {
                 ethernet::provision(&self.guest_dir(), |path, mode| {
                     meta_set(path, [mode, 1000, 1000, 0])
                 }).inspect_err(|errno| {
@@ -222,11 +234,7 @@ impl Storage {
                 eprintln!("appos-kernel: openavm-ethernet: configured");
                 // AOSP's regional 204 probes, selected for this boot only.
                 // Never edit Settings.Global, the GSI, or the host network.
-                if std::env::var("OPENAVM_REGION_PROBE").as_deref() == Ok("cn") {
-                    let path = format!("{dir}/overlay");
-                    fs::create_dir(&path).map_err(|_| libc::EIO)?;
-                    meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
-                    label(&path, "vendor_overlay_file")?;
+                if regional {
                     put(dir, "overlay/OpenAvmNetwork.apk",
                         include_bytes!("openavm_vendor/OpenAvmNetwork.apk"))?;
                     eprintln!("appos-kernel: openavm-ethernet: regional-overlay");

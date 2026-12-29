@@ -6,6 +6,7 @@ import importlib.util
 import shutil
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +53,34 @@ class StageTests(unittest.TestCase):
             egl.companion_pins(raw.replace(b"mapper.ranchu", b"mapper.other"), goldfish=True)
         with self.assertRaises(ValueError):
             egl.stage(self.root)
+
+    def test_primary_display_uses_the_negotiated_hwc_rate(self):
+        egl.stage(self.root)
+        config = (self.root / "display_port_0.xml").read_text(encoding="utf-8")
+        for hz in (10, 60, 90, 120, 144, 165, 240):
+            display = ET.fromstring(config.format(hz=hz))
+            self.assertEqual(display.tag, "displayConfiguration")
+            self.assertEqual([node.tag for node in display], ["refreshRate"])
+            self.assertEqual([(node.tag, node.text) for node in display[0]], [
+                ("defaultRefreshRate", str(hz)), ("defaultPeakRefreshRate", str(hz)),
+            ])
+
+    def test_task_snapshot_overlay_preserves_previews_at_reduced_scale(self):
+        overlay = HERE / "snapshot-overlay"
+        android = "{http://schemas.android.com/apk/res/android}"
+        manifest = ET.parse(overlay / "AndroidManifest.xml")
+        self.assertEqual(manifest.find("overlay").get(android + "targetPackage"), "android")
+        self.assertEqual(manifest.find("application").get(android + "hasCode"), "false")
+        values = {"@dimen/" + item.get("name"): float(item.text)
+                  for item in ET.parse(overlay / "res/values/scales.xml").getroot()
+                  if item.get("type") == "dimen" and item.get("format") == "float"}
+        scales = {item.get("target"): values[item.get("value")]
+                  for item in ET.parse(overlay / "res/xml/overlays.xml").getroot()}
+        # Android's TaskSnapshotController rejects low >= high during system_server startup.
+        self.assertEqual(scales, {
+            "dimen/config_highResTaskSnapshotScale": 0.5,
+            "dimen/config_lowResTaskSnapshotScale": 0.25,
+        })
 
     def test_native_composer_pins_are_the_original_private_cache(self):
         raw = egl.COMPOSER.read_text(encoding="utf-8")

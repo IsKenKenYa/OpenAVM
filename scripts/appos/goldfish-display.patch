@@ -51,7 +51,7 @@
              }
 --- a/ukernel/service/src/bootconfig.rs
 +++ b/ukernel/service/src/bootconfig.rs
-@@ -21,2 +21,9 @@
+@@ -21,2 +21,13 @@
  static DISPLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 +
 +// The renderer handshake completes after the VFS is created and before Guest init.
@@ -60,8 +60,12 @@
 +pub fn set_goldfish(display: &crate::gfxhost::Display, hz: u32) {
 +    GOLDFISH.get_or_init(|| (display.width, display.height, display.density, hz));
 +}
++
++pub fn goldfish_hz() -> Option<u32> {
++    GOLDFISH.get().map(|&(_, _, _, hz)| hz)
++}
 
-@@ -70,3 +77,14 @@
+@@ -70,3 +81,14 @@
                  if DISPLAY.load(std::sync::atomic::Ordering::Relaxed) {
 -                    with_disp.clone()
 +                    if let Some((w, h, dpi, hz)) = GOLDFISH.get() {

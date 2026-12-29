@@ -356,6 +356,12 @@ fn stage_goldfish(dir: &str) -> Result<Services, i32> {
     if services.goldfish_allocator.is_none() || services.composer.is_none() {
         return Err(libc::EINVAL);
     }
+    // Goldfish HWC3 uses port 0. Without DisplayDeviceConfig, DP11's default
+    // render vote is at most 60 Hz, which can divide a fixed 144 Hz mode by 3.
+    let hz = crate::bootconfig::goldfish_hz().ok_or(libc::EINVAL)?;
+    let config = format!(include_str!("display_port_0.xml"), hz = hz);
+    stage_dir(dir, "etc/displayconfig", "vendor_configs_file")?;
+    put(dir, "etc/displayconfig/display_port_0.xml", config.as_bytes())?;
     put(dir, "etc/init/openavm-goldfish.rc", include_bytes!("goldfish.rc"))?;
     eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified");
     Ok(services)
