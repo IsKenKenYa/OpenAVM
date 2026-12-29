@@ -5,7 +5,7 @@
 ## 真机验证范围
 
 - **V2417A**　已通过 SAF 导入 GSI，启动到可交互的 Launcher3 桌面，安装并运行独立 APK。已验证一个应用样例重启后仍保留数据，另测了[合成单分区 OTA 的独立实例](rom-preparation.md#v2417a-独立实例实测)。[启动与持久化记录](native-arm64.md#桌面应用与持久化验收)
-- **PPG-AN00**　已启动同版 Android 17，完成应用安装、触控、联网和[共享缓冲实测](reuse-and-refresh.md#ppg-an00-共享缓冲与联网)。[独立 GLES 测试](appos-graphics.md#ppg-an00-独立-gles-验证)在 Adreno 830 上完成绘制、DMA 校验、同步和窗口重绑。普通启动仍观察到 SwiftShader 与屏幕捕获路径，完整 Android 桌面的 GPU 加速尚未通过验收。
+- **PPG-AN00**　已启动同版 Android 17，完成应用安装、触控、联网和[共享缓冲实测](reuse-and-refresh.md#ppg-an00-共享缓冲与联网)。[独立 GLES 测试](appos-graphics.md#ppg-an00-独立-gles-验证)在 Adreno 830 上完成绘制、DMA 校验、同步和窗口重绑。普通启动使用 SwiftShader 和屏幕捕获。[GPU 桌面实验](reuse-and-refresh.md#ppg-an00-gpu-桌面)已显示 Launcher3 并切换应用，尚有个别整帧读取。
 
 ## 功能验收清单
 

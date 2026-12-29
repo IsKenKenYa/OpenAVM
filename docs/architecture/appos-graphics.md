@@ -31,13 +31,41 @@ OpenAVM 在临时目录调整构建工具发现、固定源码取用、并发数
 3. 仅在脚本成功结束后采用其输出目录。将同轮 `gfx/out/arm64-v8a/libapposgfx.so`、`libgfxstream_backend.so` 置入调试变体生成的 `jniLibs/arm64-v8a`。将同轮生成的 `assets` 目录作为调试变体的 Android assets 源目录，保留 `assets/openavm-licenses/appos-graphics.txt` 和 `assets/openavm-licenses/appos-graphics-bom.tsv` 两个 APK 路径。不得只复制库。通过工程许可页面或随附文档提供这些通知。保持当前主 APK、Release 选择逻辑及其他第三方声明独立。
 4. 核对本次 `SHA256SUMS` 和 APK 中条目解压后的字节。确认 JNI 原生方法名和回调未被混淆。检查 `appos_gfx_start`、`appos_gfx_status`、`appos_gfx_set_window`、`appos_gfx_input` 全部存在。许可证资产不完整或无法验证时停止打包。
 
+## 合成与提交
+
+[合成补丁](../../scripts/appos/gfx-compose-post.patch)启用 gfxstream 的主屏合成后提交逻辑。等待 GPU 完成后由 `FrameBuffer::Impl::compose` 根据 `needPost` 提交，取消 AppOS 对命令流的提前计时和末帧重发。扫描器只用于统计。保留原生窗口路径，不注册读取像素的 post 回调。
+
+`composes` 是扫描到的主屏合成指令数，`compose_posts` 和 `compose_post_fails` 记录合成后调用 `post` 的结果。直接提交的帧不在这组计数中。验证实际呈现仍需按同一时间窗采集宿主 SurfaceFlinger 的图层时间戳并核对画面内容。
+
+### 共享缓冲和读回边界
+
+Ranchu 的 [Mapper 5](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/gralloc/mapper.cpp#601) 在 CPU 读取非 YUV 图形缓冲时要求 `ANDROID_EMU_read_color_buffer_dma`。例如从应用回到主页时，系统可能为最近任务生成缩略图。AppOS 已提供通过文件描述符共享的地址空间、块分配、映射和 DMA 地址转换。此版本未实现完整的共享槽分配协议。只在会话映射可用时通过 gfxstream 的直接内存路径提供上述能力，校验 DMA 目标区间，不启用共享槽分配器。
+
+会话结束后，调试包的 `cache/appos.log` 记录本轮 `buffer_reads` 和 `display_reads`。前者统计经过 gfxstream FrameBuffer 的 RGB 和 YUV 读请求，后者只统计宽高与虚拟屏幕相同的请求。它们不覆盖应用自己调用的全部 GL 读像素指令或驱动内部复制。CPU 主动要求像素与每帧抓取屏幕是两种不同的负载。没有对应计数时报告 `unknown`。
+
 ## 构建验证
 
 使用 Windows 存量工具链与 NDK r30 实测。220 个 Ninja 步骤完成，原版清单记录 1,550 项。上游构建仍报告构建信息宏重定义与 `initLibrary` 的 C 链接返回类型警告。后端只依赖 `libc.so`、`libdl.so`、`liblog.so`、`libm.so` 和 `libnativewindow.so`。两库和两个通知文件的摘要及路径去标识均已复核。未知许可证、未登记第三方依赖、新增或缺失短授权文件、路径替换和摘要变化这六种负例均在生成资产前失败。以上检查不包含安装、渲染或输入。
 
 ## 连接边界
 
-JNI 绑定 `com.jacksonlin.labs.appos.Main` 的静态方法，使用 `readback(int[])` 和 `gesture(int[])` 两个回调。复用上游的 `SurfaceView` 和 `gfxSetWindow` 热重绑逻辑。令 `gfxStart` 的名称与启动加载器的 `APPOS_GFX_HOST` 一致，每轮使用应用私有、不可预测的会话名，保留同 UID 对等方校验。触控与键盘经 `gfxInput` 传给 Guest 的 evdev。真实帧、输入命中和重新绑定仍需在 Android 17 上独立验证。
+[静态 JNI 绑定](../../host-app/app/src/main/java/com/jacksonlin/labs/appos/Main.kt)保留上游要求的类名和签名。两个诊断回调 `readback` 和 `gesture` 均返回失败，不开放像素读取或手势回放。[宿主适配](../../host-app/app/src/main/java/org/openavm/userspace/AppOsGfx.kt)通过 Android AIDL 将窗口及输入交给[应用私有图形服务](../../host-app/app/src/debug/java/org/openavm/userspace/AppOsGraphicsService.kt)，不经 Binder 发送屏幕像素。服务使用 `gfxStart` 绑定窗口，通过 `gfxSetWindow` 重绑窗口，调用 `gfxInput` 传递触控与按键。加载器的 `APPOS_GFX_HOST` 与图形监听端使用相同的随机名称，保留同 UID 对等方校验。
+
+上游没有停止监听的 JNI 接口。复用旧渲染器时曾出现第二次启动黑屏，尽管已收到启动完成事件且合成计数仍有增长。调试版每轮绑定独立的 `:gfx` 进程，解绑销毁服务时只结束该进程。主界面和系统镜像不受影响。验收需要连续启动两次，并逐次核对实际画面。
+
+## Goldfish 桌面实验
+
+使用 [Android 17 ARM64 37.2 r08](https://dl.google.com/android/repository/sys-img/android/arm64-v8a-37.2_r08.zip) 的 `arm64-v8a/vendor.img`，版本 `CE4A.260930.018 / 17096306`。本机按区间读取 ZIP，校验该条目的 CRC32 `8c76627e` 和解压后 SHA-256 `92918387a588717e0f8144e9ca6b0c267436904c9e044c34dc78b47f33a597f1`，未验证整包摘要或 AVB。
+
+1. 从有权使用的本地镜像提取 Vendor。将含 `bin`、`lib64`、`etc` 的目录作为 `VENDOR_ROOT`，用现有 NDK 的 `llvm-readelf` 运行 `python3 scripts/appos/goldfish-stage.py "$VENDOR_ROOT" "$LLVM_READELF"`。脚本离线检查[清单](../../scripts/appos/goldfish-17096306.txt)、43 个 ARM64 ELF 的依赖与 16 KiB LOAD 对齐、3 个 VINTF 片段和原始 NOTICE。检查未覆盖运行时动态加载或 16 KiB 页设备启动。
+2. 使用含[桌面补丁](../../scripts/appos/goldfish-display.patch)的 AppOS 运行时和下文的 `-PopenavmGfxProbe=true` Debug 变体。保留 DP11 及其非图形配套组件。虚拟机停止时，将 `target/goldfish-37.2/openavm-goldfish-17096306.tar` 作为 `BUNDLE`，仅执行下文的 `adb ... exec-in` 解包命令。原始 NOTICE 随缓存保留。46 个 Vendor 路径对应 16 个通知内容 ID，汇总 XML 有格式错误，路径匹配不能替代逐项授权核对。请勿发布此归档或将其加入 APK。
+3. 在「显示与性能」中单次启用 GPU 桌面。启动时[核验缓存](../../scripts/appos/openavm_egl.rs)，选用该版本配套的 Ranchu 分配器、Mapper、[HWC3](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/) 与模拟 GLES 库，跳过普通预览服务。显示配置和请求频率通过 bootconfig 提供。普通启动继续使用原有图形栈。
+
+「手机屏幕」使用当前 Display.Mode 的物理宽高，按屏幕旋转调整轴向。「虚拟系统渲染」显示本次实际选择的 Guest 模式，适配窗口时会预留上下操作栏。启用「使用手机分辨率」后按启动时的宽高和系统配置密度建立图形会话，旋转不重建 Guest 显示模式。触控使用透明 Drawable 提供 FIT_CENTER 变换，GPU 路径无需全尺寸占位 Bitmap。窗口和 SurfaceView 均请求选定的刷新率，实际值由系统决定。参见[实测结果及复测范围](reuse-and-refresh.md#ppg-an00-gpu-桌面)。
+
+该模式在 Guest 的 `vendor_service_contexts` 中按 Goldfish 原配置加入 `mapper/ranchu` 对应的 `hal_graphics_mapper_service` 类型。仅放入 VINTF 和动态库仍会导致 Composer 在获取 Mapper 时退出。无需修改宿主 SELinux。
+
+验收时需核对 Guest 图形服务、宿主 GPU 渲染器、桌面内容、输入命中和窗口重绑。检查捕获进程和实际像素传输，分别测量新帧呈现率与同机同负载吞吐。仅有组件校验成功、窗口创建、合成计数或下方探针结果，均不足以证明桌面无整帧回读或达到性能目标。此实验仅使用 GLES。
 
 ## PPG-AN00 独立 GLES 验证
 
@@ -57,4 +85,4 @@ base=$(adb -s "$SERIAL" shell pm path org.openavm | tr -d '\r' | sed -n 's/^pack
 test -n "$base" && adb -s "$SERIAL" shell run-as org.openavm "$base/lib/arm64/libopenavm_gfx_smoke.so"
 ```
 
-探针的测试缓冲使用上游窗口样例和适配过的 `cb_handle` 布局。普通 Android 系统的 minigbm 与虚拟 DRM 目前只提供 CPU 线性缓冲。完整接入还要为真实窗口建立宿主颜色缓冲、生命周期和同步关系。优先对接 AOSP [Goldfish 分配器与 Mapper](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/main/hals/gralloc/Android.bp) 并核对 Ranchu Composer 的编码器版本。当前 Cuttlefish 缓存内的 Ranchu Composer 与独立 EGL 有多份同名但摘要不同的库，不能混用。未验证完整桌面 GLES、Vulkan 或游戏帧率。
+探针的测试缓冲使用上游窗口样例和适配过的 `cb_handle` 布局。普通 Android 启动的 minigbm 与虚拟 DRM 目前只提供 CPU 线性缓冲。Cuttlefish 缓存内的 Ranchu Composer 与独立 EGL 有多份同名但摘要不同的库，不能混用。独立探针未验证完整桌面 GLES、Vulkan 或游戏帧率。

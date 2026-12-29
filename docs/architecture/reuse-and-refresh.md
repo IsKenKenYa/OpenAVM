@@ -75,8 +75,24 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 | 离线安装 AVM Network | 232 | 230 | 2 | 5,816,320 |
 | 联网、应用检测与滚动 | 2,156 | 2,154 | 2 | 5,816,320 |
 
-第二次启动勾选「本次联网」和中国大陆检测地址。在 Guest 抽屉打开 AVM Network，点 Run checks。Android 默认网络 Internet 和 Validated 均为 true，1 个 DNS 服务器。`example.com` 返回 2 个 IPv4 地址和 0 个 IPv6 地址，HTTPS 状态 200 且页面标题匹配。内核同时记录过其他 DNS 失败事件，未记录域名，不能推断所有请求成功。未验证 IPv6、任意端口、切网或后台重连。
+该版第二次启动勾选「本次联网」和中国大陆检测地址。新版改为按实例保存，启动默认值和恢复行为待复测。在 Guest 抽屉打开 AVM Network，点 Run checks。Android 默认网络 Internet 和 Validated 均为 true，1 个 DNS 服务器。`example.com` 返回 2 个 IPv4 地址和 0 个 IPv6 地址，HTTPS 状态 200 且页面标题匹配。内核同时记录过其他 DNS 失败事件，未记录域名，不能推断所有请求成功。未验证 IPv6、任意端口、切网或后台重连。
 
 在 Guest 设置首页交替滚动 34 次。按前一轮方法排除窗口前已记录的时间戳及无效值，按实际呈现时间去重。30.14 秒得到 1,707 个 SurfaceView 呈现记录，约 56.64 帧/秒，间隔 P50、P95、P99 分别为 16.66、25.00、33.32 ms。窗口请求 144 Hz，34 次显示模式采样均为 120 Hz。该数字不直接测量 Guest 生成的不重复内容。上次为 58.68 帧/秒，本次同时打开了网络，无法据此归因或宣称性能提升。未做同机同负载原生吞吐对照。
 
-普通启动的 Guest SurfaceFlinger 仍有 `vulkan.pastel.so` 和 SwiftShader JIT 映射。独立 [gfxstream 场景](appos-graphics.md#ppg-an00-独立-gles-验证)已调用 Adreno。下一步在完整系统用相互匹配的 allocator、Mapper 和 Composer 验证 Guest Surface 缓冲与同步，随后才能移除持续捕获。
+普通启动的 Guest SurfaceFlinger 仍有 `vulkan.pastel.so` 和 SwiftShader JIT 映射。独立 [gfxstream 场景](appos-graphics.md#ppg-an00-独立-gles-验证)已调用 Adreno。下方为另一个使用配套 Goldfish 组件的完整系统实验。
+
+## PPG-AN00 GPU 桌面
+
+同一 Android 17 DP11 GSI，手机屏幕 1264 × 2800、系统密度 560 dpi，Guest 为 640 × 1136、280 dpi。[实验启动](appos-graphics.md#goldfish-桌面实验)使用 Ranchu HWC3、Mapper 和分配器，经 gfxstream GLES 输出到宿主 SurfaceView。实测宿主渲染器为 Adreno 830，Guest 到达启动完成事件并显示 Launcher3。未启动 screenrecord 或 screencap 预览。
+
+| 会话 | 整轮时长 | 合成提交成功 / 请求 | 颜色缓冲读取 / 其中屏幕尺寸 | 设置页 34 次滚动的呈现记录 |
+| --- | ---: | ---: | ---: | --- |
+| 独立渲染进程 | 70.330 s | 1718 / 1718 | 0 / 0 | 1409 次 / 29.92 s，47.09 次/秒 |
+| 不退出宿主再次启动，切换应用 | 57.562 s | 264 / 264 | 2 / 2 | 未采集 |
+| 启用上游 AsyncComposeSupport | 62.817 s | 1717 / 1717 | 0 / 0 | 1429 次 / 29.93 s，47.74 次/秒 |
+
+头两轮保持宿主主进程不变，每次单独启动渲染进程。第二轮打开已安装的 AVM Notes，点击切换笔记，检查最近任务缩略图并返回桌面。未在该模式重新安装 APK。三轮均由用户停止，未记录提交失败或输入丢弃。计数仅覆盖 gfxstream 的 RGB 和 YUV 读取入口。第二轮仍有两次与屏幕同尺寸的读取，尚未独立定位调用方，不能认定全程零回读。
+
+滚动窗口按上文方法对 SurfaceFlinger 呈现时间去重。两轮都请求 144 Hz，各 34 次显示采样均为 120 Hz。呈现间隔 P50 / P95 / P99 从 24.994 / 25.003 / 41.664 ms 变为 24.992 / 25.002 / 25.005 ms。每种配置仅一个样本，尚不足以判断异步提交的收益。呈现频率低于前述普通路径的 56.64 次/秒，且计数无法证明内容逐帧不同。尚未达到 144 FPS，未完成同机同负载原生吞吐对照。
+
+最后一轮测试 APK 的 SHA-256 为 `ff7a94cd511ecab97d90d5d57c8767610a7f70e21ef81a9d38d4f4614e9d4e2a`。后续加入的手机原分辨率选项、直接向 SurfaceView 请求帧率、无位图触控定位和联网设置持久化均待真机复测。
