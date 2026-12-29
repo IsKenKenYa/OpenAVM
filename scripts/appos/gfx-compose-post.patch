@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM modifications to gfxstream b09afb6 (Copyright 2011-2015 The Android
+# Open Source Project) and AppOS 534fd482 (Copyright 2026 The AppOS Authors).
+# Use gfxstream's own display-0 compose/post sequence. No delayed replay.
+--- a/.deps/gfxstream/host/frame_buffer.cpp
++++ b/.deps/gfxstream/host/frame_buffer.cpp
+@@ -2577,2 +2577,5 @@
+
++// Count RGB and YUV reads at the common gfxstream entry, without reading any pixels here.
++extern "C" __attribute__((visibility("hidden"))) void openavmBufferRead(int width, int height);
++
+ void FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
+@@ -2591,2 +2594,3 @@
+
++    openavmBufferRead(width, height);
+     colorBuffer->readToBytes(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
+@@ -2619,2 +2623,3 @@
+
++    openavmBufferRead(width, height);
+     colorBuffer->readYuvToBytes(x, y, width, height, outPixels, outPixelsSize);
+@@ -3172,2 +3177,5 @@
+
++// OpenAVM counts renderer submissions separately from physical presentation.
++extern "C" __attribute__((visibility("hidden"))) void openavmComposePost(bool success);
++
+ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
+@@ -3188,3 +3196,3 @@
+
+-#ifdef CONFIG_AEMU
++    // OpenAVM enables the emulator post path here after the GPU fence.
+     const auto& multiDisplay = get_gfxstream_multi_display_operations();
+@@ -3197,3 +3205,3 @@
+             case 1: {
+-                post(composeDevice->targetHandle, true);
++                openavmComposePost(post(composeDevice->targetHandle, true));
+                 break;
+@@ -3203,3 +3211,3 @@
+                 if (is_pixel_fold || composeDeviceV2->displayId == 0) {
+-                    post(composeDeviceV2->targetHandle, true);
++                    openavmComposePost(post(composeDeviceV2->targetHandle, true));
+                 }
+@@ -3212,3 +3220,2 @@
+     }
+-#endif
+
+--- a/entry/appos_gfx.cpp
++++ b/entry/appos_gfx.cpp
+@@ -40,3 +40,2 @@
+ #include <chrono>
+-#include <condition_variable>
+ #include <cstdint>
+@@ -104,2 +103,3 @@
+     std::atomic<uint64_t> composes{0}, composePosts{0}, composePostFails{0}, scanBroken{0};
++    std::atomic<uint64_t> bufferReads{0}, displayReads{0};
+     std::atomic<uint64_t> inputs{0}, inputDrops{0}, gestures{0};
+@@ -108,46 +108,4 @@
+
+-// M3-07: the guest's composer (goldfish HostFrameComposer without minigbm) composes the
+-// display into a target ColorBuffer with rcCompose/rcComposeAsync and counts on the host
+-// to post that target for display 0. Upstream does the post only under CONFIG_AEMU, which
+-// this build does not define (G1: patches touch CMake only), so the entry does it: each
+-// pipe's guest->host bytes go through a ComposeScanner too, and a poster thread posts the
+-// newest display-0 target. The scanner sees the bytes before the render thread decodes
+-// them, so the post waits a little; and once composes stop, the target is posted once
+-// more, so the last composition always reaches the Surface.
+-std::mutex sPostLock;
+-std::condition_variable sPostCv;
+-uint32_t sPostTarget = 0;
+-uint64_t sPostSeq = 0;
+-std::once_flag sPosterOnce;
+-constexpr auto kPostDelay = std::chrono::milliseconds(8);
+-constexpr auto kPostSettle = std::chrono::milliseconds(100);
+-
+-void postTarget(uint32_t target) {
+-    FrameBuffer* fb = FrameBuffer::getFB();
+-    if (!fb) return;
+-    if (fb->post(target, true)) sStats.composePosts++;
+-    else sStats.composePostFails++;
+-}
+-
+-void posterLoop() {
+-    uint64_t seen = 0;
+-    for (;;) {
+-        uint32_t target;
+-        {
+-            std::unique_lock<std::mutex> hold(sPostLock);
+-            sPostCv.wait(hold, [&] { return sPostSeq != seen; });
+-            seen = sPostSeq;
+-            target = sPostTarget;
+-        }
+-        std::this_thread::sleep_for(kPostDelay);
+-        postTarget(target);
+-        {
+-            std::unique_lock<std::mutex> hold(sPostLock);
+-            if (sPostCv.wait_for(hold, kPostSettle, [&] { return sPostSeq != seen; })) continue;
+-            target = sPostTarget;
+-        }
+-        postTarget(target);
+-    }
+-}
+-
++// OpenAVM uses the scanner for diagnostics only. gfxstream now posts the
++// completed target once, from its own compose path.
+ void noteCompose(uint32_t displayId, uint32_t target) {
+@@ -155,9 +113,2 @@
+     sStats.composes++;
+-    std::call_once(sPosterOnce, [] { std::thread(posterLoop).detach(); });
+-    {
+-        std::lock_guard<std::mutex> hold(sPostLock);
+-        sPostTarget = target;
+-        sPostSeq++;
+-    }
+-    sPostCv.notify_one();
+ }
+@@ -214,2 +165,4 @@
+     std::string dlError;
++    std::string driver;
++    int syncHz = 60;
+     std::shared_ptr<Session> current;    // the DMA ops resolve against the latest session
+@@ -283,2 +236,7 @@
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, HostComposition, true);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, AsyncComposeSupport, true);
++    // Ranchu uses the existing AppOS address-space memfd for CPU locks, e.g. task snapshots.
++    // This kernel maps blocks directly. It does not implement the shared-slot allocator.
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlDirectMem, true);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, YuvCache, true);
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, NoDelayCloseColorBuffer, true);
+@@ -330,2 +288,8 @@
+     s.hasVk = fb->hasEmulationVk();
++    if (s.hasGl) s.driver = s.renderer->getHardwareStrings().renderer;
++    int hz = 0;
++    if (sscanf(s.name.c_str(), "openavm.desktop.%3d.", &hz) == 1 && hz >= 10 && hz <= 240) {
++        s.syncHz = hz;
++        s.renderer->setVsyncHz(hz);
++    }
+     s.lib->getGlesVersion(&s.glesMajor, &s.glesMinor);
+@@ -577,2 +541,6 @@
+         json += buf;
++        json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
++        json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
++        json += "\"buffer_reads\":" + std::to_string(sStats.bufferReads.load()) + ",";
++        json += "\"display_reads\":" + std::to_string(sStats.displayReads.load()) + ",";
+     }
+@@ -741,2 +709,24 @@
+
++// The address-space memfd is the only DMA target for this Guest.
++extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void* ptr, uint32_t size) {
++    std::lock_guard<std::mutex> hold(sState->lock);
++    const auto& session = sState->current;
++    if (!session || !session->area || size > session->areaSize) return false;
++    if (!ptr) return size == 0;
++    auto start = reinterpret_cast<uintptr_t>(session->area);
++    auto address = reinterpret_cast<uintptr_t>(ptr);
++    return address >= start && address - start <= session->areaSize - size;
++}
++
++extern "C" __attribute__((visibility("hidden"))) void openavmBufferRead(int width, int height) {
++    sStats.bufferReads++;
++    if (width == sState->host.width && height == sState->host.height) sStats.displayReads++;
++}
++
++// Keep the existing statistics without a pixel callback or a timer.
++extern "C" __attribute__((visibility("hidden"))) void openavmComposePost(bool success) {
++    if (success) sStats.composePosts++;
++    else sStats.composePostFails++;
++}
++
+ // 0, or -errno: the name is taken, or the socket could not be made.
+@@ -768,4 +758,3 @@
+     std::thread(acceptLoop).detach();
+-    logf(ANDROID_LOG_INFO, "listening on @%s, %dx%d", state->name.c_str(), host->width,
+-         host->height);
++    logf(ANDROID_LOG_INFO, "display %dx%d", host->width, host->height);
+     return 0;
+--- a/.deps/gfxstream/host/render_control.cpp
++++ b/.deps/gfxstream/host/render_control.cpp
+@@ -24,2 +24,5 @@
+ #include <memory>
++
++// OpenAVM's AppOS host maps address-space blocks without a slot allocator.
++extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void*, uint32_t);
+
+@@ -475,3 +478,4 @@
+     bool vulkanAsyncQsri = shouldEnableVulkanAsyncQsri(features);
+-    bool readColorBufferDma = directMemEnabled && hasSharedSlotsHostMemoryAllocatorEnabled;
++    bool readColorBufferDma = directMemEnabled &&
++        (hasSharedSlotsHostMemoryAllocatorEnabled || openavmDmaArea(nullptr, 0));
+     bool hwcMultiConfigs = features.HwcMultiConfigs.enabled();
+@@ -1621,2 +1625,3 @@
+ {
++    if (!pixels || !pixels_size || !openavmDmaArea(pixels, pixels_size)) return -1;
+     FrameBuffer* fb = FrameBuffer::getFB();
