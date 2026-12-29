@@ -1,6 +1,7 @@
 package org.openavm.userspace
 
 import android.content.pm.ApplicationInfo
+import android.util.Size
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -70,25 +71,41 @@ internal fun RunOptions(
     peakHz: Float,
     trimCached: Boolean, onTrim: (Boolean) -> Unit,
     network: Boolean, regionalProbe: Boolean, onRegional: (Boolean) -> Unit,
+    gpuDesktop: Boolean, onGpu: (Boolean) -> Unit,
+    nativeSize: Size?, nativeGpu: Boolean, onNativeGpu: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
+    val phone = nativeSize?.takeIf { it.width > 0 && it.height > 0 }
+    val native = phone?.takeIf { gpuDesktop && nativeGpu }
     Surface(color = colors.surfaceContainerLowest, shape = MaterialTheme.shapes.extraLarge) {
         Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.start_phone_screen), style = type.labelMedium, color = colors.onSurfaceVariant)
+                    Text(
+                        if (phone == null) stringResource(R.string.start_size_unknown)
+                        else stringResource(R.string.start_resolution, phone.width, phone.height),
+                        style = type.titleMedium,
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.start_guest_render), style = type.labelMedium, color = colors.onSurfaceVariant)
+                    Text(
+                        stringResource(R.string.start_resolution, native?.width ?: screen.width, native?.height ?: screen.height),
+                        style = type.titleMedium,
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth().toggleable(
-                    value = fitScreen, enabled = !busy, role = Role.Switch,
+                    value = fitScreen, enabled = !busy && native == null, role = Role.Switch,
                     onValueChange = onFitScreen,
                 ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Switch(checked = fitScreen, onCheckedChange = null, enabled = !busy)
+                Switch(checked = fitScreen, onCheckedChange = null, enabled = !busy && native == null)
                 Text(stringResource(R.string.start_fit), modifier = Modifier.weight(1f).padding(start = 10.dp))
-                Text(
-                    stringResource(R.string.start_resolution, screen.width, screen.height),
-                    style = type.labelLarge,
-                    color = colors.onSurfaceVariant,
-                )
             }
             Column {
                 Text(stringResource(R.string.start_rate), style = type.titleSmall)
@@ -104,6 +121,26 @@ internal fun RunOptions(
                 }
                 Text(stringResource(R.string.start_rate_help), style = type.bodySmall, color = colors.onSurfaceVariant)
             }
+            if (org.openavm.BuildConfig.GFX_DESKTOP) Row(
+                modifier = Modifier.fillMaxWidth().toggleable(
+                    value = gpuDesktop, enabled = !busy && !trimCached, role = Role.Switch,
+                    onValueChange = onGpu,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(checked = gpuDesktop, onCheckedChange = null, enabled = !busy && !trimCached)
+                Text(stringResource(R.string.start_gpu), modifier = Modifier.padding(start = 10.dp))
+            }
+            if (gpuDesktop && phone != null) Row(
+                modifier = Modifier.fillMaxWidth().toggleable(
+                    value = nativeGpu, enabled = !busy, role = Role.Switch,
+                    onValueChange = onNativeGpu,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(checked = nativeGpu, onCheckedChange = null, enabled = !busy)
+                Text(stringResource(R.string.start_native_gpu), modifier = Modifier.padding(start = 10.dp))
+            }
             if (network) Row(
                 modifier = Modifier.fillMaxWidth().toggleable(
                     value = regionalProbe, enabled = !busy, role = Role.Switch,
@@ -116,12 +153,12 @@ internal fun RunOptions(
             }
             Row(
                 modifier = Modifier.fillMaxWidth().toggleable(
-                    value = trimCached, enabled = !busy, role = Role.Switch,
+                    value = trimCached, enabled = !busy && !gpuDesktop, role = Role.Switch,
                     onValueChange = onTrim,
                 ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Switch(checked = trimCached, onCheckedChange = null, enabled = !busy)
+                Switch(checked = trimCached, onCheckedChange = null, enabled = !busy && !gpuDesktop)
                 Text(stringResource(R.string.start_trim), modifier = Modifier.padding(start = 10.dp))
             }
             if (trimCached) Text(

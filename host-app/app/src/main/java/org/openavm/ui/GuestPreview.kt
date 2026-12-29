@@ -3,6 +3,7 @@ package org.openavm.ui
 
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.ImageView
@@ -51,8 +52,8 @@ internal val GuestInstallStatus.labelRes: Int
         GuestInstallStatus.MISMATCH -> R.string.start_mismatch
     }
 
-// The fallback bitmap also defines the touch coordinate space of the hardware layer.
-internal class GuestFrame(val runId: String, val bitmap: Bitmap) {
+// GPU frames have geometry only. The software path keeps its fallback image.
+internal class GuestFrame(val runId: String, val bitmap: Bitmap?, val width: Int, val height: Int) {
     var display: ImageView? = null
 }
 
@@ -109,7 +110,7 @@ internal fun GuestPreview(
                     modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (input != null) GuestSurface(frame, input, view)
+                    if (input != null) GuestSurface(frame, input, view, windowRate)
                     // Keep the transparent ImageView attached for touch and immediate fallback.
                     val description = stringResource(R.string.start_screen)
                     AndroidView(factory = { view }, modifier = Modifier.matchParentSize(),
@@ -125,7 +126,15 @@ internal fun GuestPreview(
                     }
                 }
                 DisposableEffect(view, frame) {
-                    view.setImageBitmap(frame.bitmap)
+                    if (frame.bitmap != null) {
+                        view.setImageBitmap(frame.bitmap)
+                    } else {
+                        // Let ImageView compute the same FIT_CENTER touch transform without allocating pixels.
+                        view.setImageDrawable(GradientDrawable().apply {
+                            setColor(android.graphics.Color.TRANSPARENT)
+                            setSize(frame.width, frame.height)
+                        })
+                    }
                     frame.display = view
                     onDispose { frame.display = null }
                 }
@@ -139,14 +148,14 @@ internal fun GuestPreview(
 }
 
 @Composable
-private fun GuestSurface(frame: GuestFrame, input: AppOsInput, overlay: ImageView) {
-    val width = frame.bitmap.width
-    val height = frame.bitmap.height
+private fun GuestSurface(frame: GuestFrame, input: AppOsInput, overlay: ImageView, windowRate: Float) {
+    val width = frame.width
+    val height = frame.height
     val layer = remember(overlay) {
         SurfaceView(overlay.context).apply { holder.setFormat(PixelFormat.RGBA_8888) }
     }
     AndroidView(factory = { layer }, modifier = Modifier.aspectRatio(width.toFloat() / height))
-    DisposableEffect(layer, input, frame.runId, width, height) {
+    DisposableEffect(layer, input, frame.runId, width, height, windowRate) {
         val holder = layer.holder
         var binding: AutoCloseable? = null
         fun detach() {
@@ -159,6 +168,8 @@ private fun GuestSurface(frame: GuestFrame, input: AppOsInput, overlay: ImageVie
             if (!holder.surface.isValid || size.width() != width || size.height() != height) {
                 detach()
             } else if (binding == null) {
+                // The producer is a separate SurfaceView layer. Give it the same vote as the dialog.
+                holder.surface.setFrameRate(windowRate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
                 binding = input.attachSurface(holder.surface)
             }
         }

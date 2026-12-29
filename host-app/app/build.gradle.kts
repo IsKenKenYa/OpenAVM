@@ -37,6 +37,7 @@ android {
         versionCode = 1
         versionName = "0.1.0-alpha"
         buildConfigField("boolean", "APPOS_RUNTIME", "false")
+        buildConfigField("boolean", "GFX_DESKTOP", "false")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -50,6 +51,7 @@ android {
     buildTypes {
         debug {
             if (appOsBuild != null) buildConfigField("boolean", "APPOS_RUNTIME", "true")
+            if (gfxProbe) buildConfigField("boolean", "GFX_DESKTOP", "true")
         }
         release {
             isMinifyEnabled = false
@@ -62,6 +64,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         compose = true
         buildConfig = true
     }

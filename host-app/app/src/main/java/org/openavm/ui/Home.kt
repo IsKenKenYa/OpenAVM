@@ -28,7 +28,6 @@ import androidx.compose.ui.unit.sp
 import org.openavm.BuildConfig
 import org.openavm.R
 import org.openavm.userspace.AppOsFrameCap
-import org.openavm.userspace.AppOsScreen
 import org.openavm.userspace.UserspaceState
 import org.openavm.userspace.displayLabel
 
@@ -138,7 +137,7 @@ internal fun SystemCard(
 
 @Composable
 internal fun HomeActions(
-    busy: Boolean, screen: AppOsScreen, frameCap: AppOsFrameCap, peakHz: Float, onSelectApk: () -> Unit,
+    busy: Boolean, width: Int, height: Int, frameCap: AppOsFrameCap, peakHz: Float, onSelectApk: () -> Unit,
     network: Boolean, onNetwork: (Boolean) -> Unit, navigate: (HomePage) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -170,7 +169,7 @@ internal fun HomeActions(
                 modifier = Modifier.clickable { navigate(HomePage.OPTIONS) },
                 colors = items,
                 supportingContent = {
-                    val size = stringResource(R.string.start_resolution, screen.width, screen.height)
+                    val size = stringResource(R.string.start_resolution, width, height)
                     Text(stringResource(R.string.start_display_summary, size, frameCap.displayLabel(peakHz)))
                 },
                 leadingContent = { Icon(painterResource(R.drawable.ic_tune), null) },

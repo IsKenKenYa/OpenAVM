@@ -5,6 +5,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AppOsScreenTest {
+    @Test fun physicalModeFollowsRotationAndKeepsDensity() {
+        val phone = AppOsGpuDisplay(1264, 2800, 560, 144)
+        for (rotation in 0..3) {
+            val expected = if (rotation % 2 == 0) phone else phone.copy(width = 2800, height = 1264)
+            assertEquals(expected, AppOsGpuDisplay.physical(1264, 2800, 560, rotation, 144))
+        }
+        assertEquals(phone, AppOsGpuDisplay.physical(2800, 1264, 560, 1, 144))
+    }
+
+    @Test fun unknownPhysicalModeDoesNotOverrideFittedMode() {
+        assertEquals(null, AppOsGpuDisplay.physical(0, 2800, 560, 0, 120))
+        assertEquals(null, AppOsGpuDisplay.physical(1264, 2800, 0, 0, 120))
+        assertEquals(null, AppOsGpuDisplay.physical(1264, 2800, 560, -1, 120))
+        assertEquals(AppOsGpuDisplay(640, 1136, 280, 120), AppOsGpuDisplay.fitted(AppOsScreen.HD, 120))
+    }
+
     @Test fun portraitTouchProjectsIntoThePhysicalViewport() {
         val phone = AppOsScreen.PHONE
         assertEquals(304f / 1024, phone.panelX(0f, 640, 1184))

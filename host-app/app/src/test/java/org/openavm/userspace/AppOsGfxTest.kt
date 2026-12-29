@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package org.openavm.userspace
+
+import com.jacksonlin.labs.appos.Main
+import java.lang.reflect.Modifier
+import org.json.JSONObject
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppOsGfxTest {
+    @Test fun reportRejectsRawDiagnosticsAndNeverTreatsMissingReadCountersAsZero() {
+        val initial = JSONObject().put("buffer_reads", 4).put("sessions", 1)
+        val status = JSONObject().put("driver", "Translator (Adreno (TM) 830) /path/private")
+            .put("buffer_reads", 6).put("sessions", 2).put("error", "private")
+        val summary = status.gfxReport(initial, 144)
+        assertTrue(summary.contains("driver=Adreno-830"))
+        assertTrue(summary.contains("buffer_reads=2"))
+        assertTrue(summary.contains("display_reads=unknown"))
+        assertFalse(summary.contains("private"))
+    }
+
+    @Test fun rendererEvidenceBelongsToTheNewSession() {
+        fun status(session: Int, posts: Int, posted: Boolean) = JSONObject()
+            .put("sessions", session).put("posted", posted).put("compose_posts", posts)
+        val first = status(1, 3, true)
+        assertTrue(first.newDesktopPost(status(0, 0, false)))
+        assertFalse(status(1, 4, true).newDesktopPost(first))
+        assertFalse(status(2, 3, true).newDesktopPost(first))
+        assertFalse(status(2, 4, false).newDesktopPost(first))
+        assertTrue(status(2, 4, true).newDesktopPost(first))
+    }
+
+    @Test fun staticBindingsMatchAppOsJniWithoutLoadingNativeLibraries() {
+        val cls = Main::class.java
+        val int = Int::class.javaPrimitiveType!!
+        val ints = IntArray::class.java
+        fun binding(name: String, result: Class<*>, vararg args: Class<*>) {
+            val method = cls.getDeclaredMethod(name, *args)
+            assertEquals(result, method.returnType)
+            assertTrue(Modifier.isStatic(method.modifiers))
+            assertEquals(name.startsWith("gfx"), Modifier.isNative(method.modifiers))
+        }
+        binding("gfxStart", int, Any::class.java, int, int, int, String::class.java)
+        binding("gfxSetWindow", int, Any::class.java)
+        binding("gfxStatus", String::class.java)
+        binding("gfxInput", int, ints, int)
+        binding("gesture", int, ints)
+        binding("readback", ints, ints)
+        assertEquals(-1, Main.gesture(IntArray(4)))
+        assertArrayEquals(intArrayOf(-1), Main.readback(IntArray(2)))
+    }
+
+    @Test fun keyTapKeepsBothGpioReports() {
+        val tap = requireNotNull(AppOsInputMotion().keyTap(GuestKey.RECENTS))
+        assertArrayEquals(
+            intArrayOf(0, 1, 580, 1, 0, 0, 0, 0, 0, 1, 580, 0, 0, 0, 0, 0),
+            appOsGfxQuads(tap),
+        )
+    }
+
+    @Test fun touchKeepsDevicePressureAndSignedTrackingRelease() {
+        val motion = AppOsInputMotion()
+        val down = requireNotNull(motion.down(9, 0f, 1f, 0.5f))
+        val up = requireNotNull(motion.up(9))
+        assertArrayEquals(
+            intArrayOf(
+                1, 3, 0x2f, 0, 1, 3, 0x39, 0, 1, 3, 0x35, 0, 1, 3, 0x36, 32767,
+                1, 3, 0x3a, 512, 1, 0, 0, 0, 1, 3, 0x2f, 0, 1, 3, 0x39, -1, 1, 0, 0, 0,
+            ),
+            appOsGfxQuads(down + up),
+        )
+    }
+
+    @Test fun malformedRecordFailsBeforeJni() {
+        val tap = requireNotNull(AppOsInputMotion().keyTap(GuestKey.HOME))
+        assertThrows(IllegalArgumentException::class.java) { appOsGfxQuads(tap.copyOf(tap.size - 1)) }
+        for (offset in listOf(0, 4, 12, 20, 24)) {
+            val bad = tap.copyOf()
+            bad[offset] = 2
+            assertThrows(IllegalArgumentException::class.java) { appOsGfxQuads(bad) }
+        }
+    }
+}

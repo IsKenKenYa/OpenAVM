@@ -112,6 +112,7 @@ import org.openavm.userspace.AppOsRuntime
 import org.openavm.userspace.AppOsSource
 import org.openavm.userspace.AppOsFrameCap
 import org.openavm.userspace.AppOsInput
+import org.openavm.userspace.AppOsGpuDisplay
 import org.openavm.userspace.AppOsScreen
 import org.openavm.userspace.AppOsSession
 import org.openavm.userspace.GuestApk
@@ -221,6 +222,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var guestInput by remember { mutableStateOf<AppOsInput?>(null) }
     var activeSession by remember { mutableStateOf<AppOsSession?>(null) }
     var trimCached by remember(destination, revision, activeSession) { mutableStateOf(false) }
+    var nativeGpu by remember(destination, revision, activeSession) { mutableStateOf(false) }
+    var gpuDesktop by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var network by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var regionalProbe by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var gsiName by remember(hasGsi, revision) { mutableStateOf("Android GSI") }
@@ -253,8 +256,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         }
     }
     val display = hostView.display
-    val peakHz = remember(display, LocalConfiguration.current) {
-        val mode = display?.mode
+    val configuration = LocalConfiguration.current
+    val mode = display?.mode
+    val peakHz = remember(display, mode, configuration) {
         if (mode == null) 0f else display.supportedModes
             .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
             .maxOfOrNull { it.refreshRate } ?: mode.refreshRate
@@ -268,9 +272,15 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         displaySettings?.edit { putString(destination, cap.name) }
     }
     val screen = if (fitScreen) previewScreen() else AppOsScreen.LEGACY
+    val rate = frameCap.windowRate(peakHz)
+    val hz = if (frameCap.fps > 0) frameCap.fps else if (rate > 0f) kotlin.math.round(rate).toInt().coerceIn(10, 240) else 60
+    val phone = mode?.let {
+        AppOsGpuDisplay.physical(it.physicalWidth, it.physicalHeight, configuration.densityDpi, display.rotation, hz)
+    }
+    val desktop = if (gpuDesktop) phone?.takeIf { nativeGpu } ?: AppOsGpuDisplay.fitted(screen, hz) else null
     guestFrame?.let { frame ->
         GuestPreview(frame, guestInput, androidx.lifecycle.compose.LocalLifecycleOwner.current, installStatus,
-            frameCap.windowRate(peakHz)) {
+            rate) {
             activeSession?.requestStop() ?: guestCheck?.cancel()
         }
     }
@@ -288,7 +298,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     fun startUserspace(
         includePolicy: Boolean, includeGraphics: Boolean, native: Boolean = false,
         apk: GuestApk? = null, trimCached: Boolean = false, network: Boolean = false,
-        regionalProbe: Boolean = false,
+        regionalProbe: Boolean = false, gpuMode: AppOsGpuDisplay? = null,
     ) {
         if (isBusy) return
         val image = importedPaths[ImageSlot.SYSTEM_GSI]
@@ -307,6 +317,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         session = session,
                         screen = screen,
                         frameCap = frameCap,
+                        desktop = gpuMode,
                         trimCached = trimCached,
                         network = network,
                         regionalProbe = regionalProbe,
@@ -315,10 +326,15 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                             if (current != null && current.runId == runId && current.bitmap === bitmap) {
                                 current.display?.takeIf { it.imageAlpha != 0 }?.postInvalidateOnAnimation()
                             } else {
-                                guestFrame = bitmap?.let { GuestFrame(runId, it) }
+                                guestFrame = bitmap?.let { GuestFrame(runId, it, it.width, it.height) }
                             }
                         },
-                        onInput = { guestInput = it },
+                        onInput = { input ->
+                            guestInput = input
+                            if (gpuMode != null) {
+                                guestFrame = input?.let { GuestFrame(it.runId, null, gpuMode.width, gpuMode.height) }
+                            }
+                        },
                         apk = apk,
                         onInstall = { installStatus = it },
                     ) { userspace = it }
@@ -590,7 +606,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                     }
                     SystemCard(title, imported, ota != null, isBusy, userspace,
                         onLaunch = {
-                            startUserspace(false, false, native = true, trimCached = trimCached,
+                            startUserspace(false, false, native = true, trimCached = trimCached, gpuMode = desktop,
                                 network = network, regionalProbe = network && regionalProbe)
                         },
                         onCancel = { activeSession?.requestStop() ?: guestCheck?.cancel() },
@@ -612,7 +628,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 if (BuildConfig.APPOS_RUNTIME && imported) {
                     item(key = "tools") {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            HomeActions(isBusy, screen, frameCap, peakHz,
+                            HomeActions(isBusy, desktop?.width ?: screen.width, desktop?.height ?: screen.height, frameCap, peakHz,
                                 onSelectApk = {
                                     apkDestination = destination
                                     apkPicker.launch(arrayOf("application/vnd.android.package-archive"))
@@ -635,7 +651,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             if (page == HomePage.OPTIONS) {
                 item {
                     RunOptions(isBusy, screen, fitScreen, { fitScreen = it }, frameCap, ::selectRate, peakHz,
-                        trimCached, { trimCached = it }, network, regionalProbe, { regionalProbe = it })
+                        trimCached, { trimCached = it }, network, regionalProbe, { regionalProbe = it },
+                        gpuDesktop, { gpuDesktop = it }, phone?.let { android.util.Size(it.width, it.height) },
+                        nativeGpu, { nativeGpu = it })
                 }
             }
             if (page == HomePage.DIAGNOSTICS) {

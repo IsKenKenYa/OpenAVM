@@ -170,6 +170,7 @@ internal object AppOsRuntime {
         """init: processing action \(sys\.boot_completed=1\) from \(/system/etc/init/hw/init\.rc:[0-9]+\)""")
     private val displayRecord = Regex(
         """appos-kernel: (?:touch channel attached|touch report queued|Guest DRM render handle released|""" +
+            """Guest Goldfish 17096306 graphics verified|desktop graphics attach failed|""" +
             """Guest (?:power|wake|navigation) key queued|""" +
             """display import failed status=-?[0-9]{1,5}|""" +
             """stream (?:ready|cap=display|cap fps=(?:10|20|30|60|90|120|144|165)|opened|first frame|refused writer|(?:unavailable|failed) errno=[0-9]{1,4}|closed frames=[0-9]{1,6})|""" +
@@ -189,6 +190,10 @@ internal object AppOsRuntime {
         "vendor.openavm-fallback" to "fallback",
         "openavm-install" to "install",
         "openavm-trim" to "trim",
+        "vendor.graphics.allocator" to "allocator",
+        "vendor.hwcomposer-3" to "composer",
+        "surfaceflinger" to "surfaceflinger",
+        "bootanim" to "bootanim",
     )
     private val serviceName = serviceLabels.keys.joinToString("|", "(?:", ")") { Regex.escape(it) }
     private val serviceRecord = Regex(STAMP +
@@ -409,6 +414,7 @@ internal object AppOsRuntime {
         session: AppOsSession = AppOsSession(),
         screen: AppOsScreen = AppOsScreen.LEGACY,
         frameCap: AppOsFrameCap = AppOsFrameCap.DEFAULT,
+        desktop: AppOsGpuDisplay? = null,
         trimCached: Boolean = false,
         network: Boolean = false,
         regionalProbe: Boolean = false,
@@ -421,6 +427,10 @@ internal object AppOsRuntime {
         require(apk == null || onFrame != null)
         require(!(trimCached || network) || (onFrame != null && apk == null))
         require(!regionalProbe || network)
+        require(desktop == null || (BuildConfig.GFX_DESKTOP &&
+            onFrame != null && onInput != null && apk == null && !trimCached))
+        var gfxSummary: String? = null
+        var gpuPosted = false
         var delivered = 0
         var streamed = 0
         var queued = 0
@@ -438,6 +448,11 @@ internal object AppOsRuntime {
         val root = withContext(Dispatchers.IO) {
             check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) { "此版加载器仅支持 4 KiB 页" }
             val base = context.dataDir.canonicalFile
+            if (desktop != null) {
+                check(Files.isDirectory(context.cacheDir.resolve("openavm-goldfish-17096306").toPath(), NOFOLLOW_LINKS)) {
+                    context.getString(org.openavm.R.string.start_gpu_missing)
+                }
+            }
             if (source is AppOsSource.Ota) {
                 val current = currentPreparedRom(context)
                 require(current?.id == source.id && current.pinnedDp11) { "提取的分区已更改，请重新选择" }
@@ -472,7 +487,17 @@ internal object AppOsRuntime {
                     val power = requireNotNull(context.getSystemService(PowerManager::class.java))
                     fun tooHot() = power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
                     check(!tooHot()) { "设备温度过高，暂缓启动" }
-                    withGuestInstall(context, id, apk, root.resolve(source.guest).resolve("rw/data"), onInstall) {
+                    suspend fun runInit() = collectGuestOutput(builder.start(), timeout, nativeInit = true, nativeStop = {
+                        end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
+                        end != null
+                    })
+                    if (desktop != null) {
+                        withAppOsGfx(context, builder, id, screen, desktop, session,
+                            requireNotNull(onInput), { report, posted ->
+                                gfxSummary = report
+                                gpuPosted = posted
+                            }, ::runInit)
+                    } else withGuestInstall(context, id, apk, root.resolve(source.guest).resolve("rw/data"), onInstall) {
                         withAppOsPreview(context, id, preview?.let { display ->
                             { run, bitmap ->
                                 if (run == id && bitmap != null) session.fallbackFrame()
@@ -495,10 +520,7 @@ internal object AppOsRuntime {
                                     }
                                 }
                             }, screen = screen) {
-                                collectGuestOutput(builder.start(), timeout, nativeInit = true, nativeStop = {
-                                    end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
-                                    end != null
-                                })
+                                runInit()
                             }
                         }
                     }
@@ -518,9 +540,9 @@ internal object AppOsRuntime {
                 )
                 if (stage == "init") {
                     context.cacheDir.resolve("appos.log").appendText(
-                        "run=$id preview delivered=$delivered stream=$streamed fallback=${delivered - streamed}" +
+                        (gfxSummary?.let { "run=$id $it" } ?: ("run=$id preview delivered=$delivered stream=$streamed fallback=${delivered - streamed}" +
                             " bufferQueue=$queued streamBitmap=${streamed - queued}" +
-                            " shared=$shared socketPixelsBytes=${(streamed - shared).toLong() * screen.width * screen.height * 4}" +
+                            " shared=$shared socketPixelsBytes=${(streamed - shared).toLong() * screen.width * screen.height * 4}")) +
                             " stop=${end?.name ?: "PROCESS_EXIT"}\n"
                     )
                     for (event in displayEvents(result.stderr, id)) {
@@ -573,6 +595,10 @@ internal object AppOsRuntime {
             "init 已处理系统启动完成事件"
         } else "未确认系统启动完成"
         val frames = when {
+            desktop != null -> context.getString(
+                if (gpuPosted) org.openavm.R.string.start_gpu_posted
+                else org.openavm.R.string.start_gpu_no_frame
+            )
             delivered == 0 -> "未收到虚拟屏幕画面"
             streamed == delivered -> "已接收 $streamed 帧连续画面"
             else -> "连续画面 $streamed 帧，低帧率回退 ${delivered - streamed} 帧"

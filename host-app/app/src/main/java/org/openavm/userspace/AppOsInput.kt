@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.Looper
@@ -269,8 +270,10 @@ internal class AppOsTouchReports {
     }
 }
 
-/** Only an attached, focused view showing a bitmap from this run can emit Guest gestures. */
-internal class AppOsInput(private val runId: String, private val screen: AppOsScreen) {
+/** Only an attached, focused view showing this run can emit Guest gestures. */
+internal class AppOsInput(
+    val runId: String, private val screen: AppOsScreen, private val direct: Boolean = false,
+) {
     private val pending = AppOsInputQueue()
     internal suspend fun nextBatch() = pending.next()
     private val motion = AppOsTouchReports()
@@ -329,10 +332,12 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
         }
     }
 
-    fun bind(view: ImageView, frameRunId: String, bitmap: Bitmap, owner: LifecycleOwner): AutoCloseable {
+    fun bind(view: ImageView, frameRunId: String, bitmap: Bitmap?, owner: LifecycleOwner): AutoCloseable {
         check(Looper.myLooper() == Looper.getMainLooper())
+        val drawable = view.drawable
         if (stopped || frameRunId != runId || owner.lifecycle.currentState == Lifecycle.State.DESTROYED ||
-            bitmap.isRecycled || (view.drawable as? BitmapDrawable)?.bitmap !== bitmap
+            drawable == null || direct != (bitmap == null) || bitmap?.isRecycled == true ||
+            (drawable as? BitmapDrawable)?.bitmap !== bitmap
         ) {
             binding?.close()
             return AutoCloseable {}
@@ -340,22 +345,24 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
         // A new frame of the same display must not end an in-flight swipe.
         val previous = binding
         if (previous != null && previous.view === view && previous.owner === owner &&
-            previous.width == bitmap.width && previous.height == bitmap.height
-        ) return previous.show(bitmap)
+            previous.width == (bitmap?.width ?: drawable.intrinsicWidth) &&
+            previous.height == (bitmap?.height ?: drawable.intrinsicHeight)
+        ) return previous.show(drawable)
         previous?.close()
-        return Binding(view, bitmap, owner).also {
+        return Binding(view, drawable, owner).also {
             binding = it
             it.start()
-        }.show(bitmap)
+        }.show(drawable)
     }
 
     private inner class Binding(
         val view: ImageView,
-        private var bitmap: Bitmap,
+        private var image: Drawable,
         val owner: LifecycleOwner,
     ) : AutoCloseable, View.OnAttachStateChangeListener {
-        val width = bitmap.width
-        val height = bitmap.height
+        private var bitmap = (image as? BitmapDrawable)?.bitmap
+        val width = bitmap?.width ?: image.intrinsicWidth
+        val height = bitmap?.height ?: image.intrinsicHeight
         private var generation = 0L
         private var waking = false
         private val inverse = Matrix()
@@ -373,8 +380,9 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
             if (event == Lifecycle.Event.ON_DESTROY) close()
         }
 
-        fun show(next: Bitmap): AutoCloseable {
-            bitmap = next
+        fun show(next: Drawable): AutoCloseable {
+            image = next
+            bitmap = (next as? BitmapDrawable)?.bitmap
             val current = ++generation
             return AutoCloseable { if (generation == current) close() }
         }
@@ -432,9 +440,10 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
         }
 
         private fun handle(event: MotionEvent): Boolean {
-            val drawable = view.drawable as? BitmapDrawable ?: return cancel()
+            val drawable = view.drawable ?: return cancel()
             val blocked = MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED
-            if (binding !== this || stopped || bitmap.isRecycled || drawable.bitmap !== bitmap ||
+            if (binding !== this || stopped || drawable !== image || bitmap?.isRecycled == true ||
+                (drawable as? BitmapDrawable)?.bitmap !== bitmap ||
                 !view.isAttachedToWindow || !view.isShown || !view.hasWindowFocus() || view.alpha <= 0f ||
                 !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                 !event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || event.flags and blocked != 0 ||
@@ -445,17 +454,19 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
             val points = List(event.pointerCount) { i ->
                 val xy = floatArrayOf(event.getX(i) - view.paddingLeft, event.getY(i) - view.paddingTop)
                 inverse.mapPoints(xy)
+                val x = appOsInputAxis(xy[0], bounds.left, bounds.width()) ?: return cancel()
+                val y = appOsInputAxis(xy[1], bounds.top, bounds.height()) ?: return cancel()
                 Point(
                     event.getPointerId(i),
-                    screen.panelX(appOsInputAxis(xy[0], bounds.left, bounds.width()) ?: return cancel(), width, height),
-                    screen.panelY(appOsInputAxis(xy[1], bounds.top, bounds.height()) ?: return cancel(), width, height),
+                    if (direct) x else screen.panelX(x, width, height),
+                    if (direct) y else screen.panelY(y, width, height),
                     event.getPressure(i),
                 )
             }
             val action = event.actionMasked
             if (action == MotionEvent.ACTION_DOWN) {
                 cancel()
-                if (bitmap === blackFrame) {
+                if (bitmap != null && bitmap === blackFrame) {
                     // Never toggle power or pass the wake gesture through to the lock screen.
                     waking = true
                     keyTap(runId, GuestKey.WAKEUP)

@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
+    <string name="start_gpu">GPU desktop for this session (experimental)</string>
+    <string name="start_gpu_posted">The GPU submitted frames to the display.</string>
+    <string name="start_gpu_no_frame">The GPU did not submit a frame.</string>
+    <string name="start_gpu_missing">Prepare the matching Goldfish graphics components before using GPU mode.</string>
+    <string name="start_gpu_unavailable">The GPU display is unavailable. Try starting without GPU mode.</string>
     <string name="start_page_home">OpenAVM</string>
     <string name="start_page_images">System images</string>
     <string name="start_page_options">Display and performance</string>
@@ -20,7 +25,11 @@
     <string name="start_install">Install app</string>
     <string name="start_options">Startup options</string>
     <string name="start_resolution">%1$d × %2$d</string>
-    <string name="start_display_summary">"%1$s   ·   %2$s"</string>
+    <string name="start_display_summary">Guest %1$s · %2$s</string>
+    <string name="start_phone_screen">Phone display</string>
+    <string name="start_guest_render">Guest rendering</string>
+    <string name="start_size_unknown">Unavailable</string>
+    <string name="start_native_gpu">Use phone resolution</string>
     <string name="start_network_on">Trusted apps can access public ports 80 and 443. Data charges may apply.</string>
     <string name="start_network_off">Applies only to the next regular start</string>
     <string name="start_network">Internet for this session</string>

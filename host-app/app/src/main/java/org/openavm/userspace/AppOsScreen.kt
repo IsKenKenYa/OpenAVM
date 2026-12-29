@@ -1,6 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.userspace
 
+/** One immutable mode for both Ranchu and the host window throughout a boot. */
+internal data class AppOsGpuDisplay(val width: Int, val height: Int, val density: Int, val hz: Int) {
+    init {
+        require(width > 0 && height > 0 && density > 0 && hz in 10..240)
+    }
+
+    companion object {
+        fun physical(w: Int, h: Int, dpi: Int, rotation: Int, hz: Int): AppOsGpuDisplay? {
+            if (w <= 0 || h <= 0 || dpi <= 0) return null
+            return when (rotation) {
+                android.view.Surface.ROTATION_0, android.view.Surface.ROTATION_180 -> AppOsGpuDisplay(w, h, dpi, hz)
+                android.view.Surface.ROTATION_90, android.view.Surface.ROTATION_270 -> AppOsGpuDisplay(h, w, dpi, hz)
+                else -> null
+            }
+        }
+
+        fun fitted(screen: AppOsScreen, hz: Int): AppOsGpuDisplay {
+            val dpi = when (minOf(screen.width, screen.height)) {
+                512 -> 220
+                640 -> 280
+                else -> 240
+            }
+            return AppOsGpuDisplay(screen.width, screen.height, dpi, hz)
+        }
+    }
+}
+
 /** Layouts accepted by the Guest recorder. One layout is fixed for the lifetime of a stream. */
 internal enum class AppOsScreen(val code: Char, val width: Int, val height: Int) {
     LEGACY('L', 1024, 768),
