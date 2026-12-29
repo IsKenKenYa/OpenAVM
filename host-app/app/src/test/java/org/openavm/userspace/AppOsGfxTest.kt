@@ -25,13 +25,27 @@ class AppOsGfxTest {
 
     @Test fun rendererEvidenceBelongsToTheNewSession() {
         fun status(session: Int, posts: Int, posted: Boolean) = JSONObject()
-            .put("sessions", session).put("posted", posted).put("compose_posts", posts)
+            .put("sessions", session).put("posted", posted).put("compose_posts", posts).put("egl_swaps", posts)
         val first = status(1, 3, true)
         assertTrue(first.newDesktopPost(status(0, 0, false)))
         assertFalse(status(1, 4, true).newDesktopPost(first))
         assertFalse(status(2, 3, true).newDesktopPost(first))
         assertFalse(status(2, 4, false).newDesktopPost(first))
         assertTrue(status(2, 4, true).newDesktopPost(first))
+        assertFalse(status(2, 4, true).put("egl_swaps", 3).put("egl_swap_fails", 1).newDesktopPost(first))
+        assertFalse(status(2, 4, true).apply { remove("egl_swaps") }.newDesktopPost(first))
+    }
+
+    @Test fun smallerReadsRemainVisibleAndResetCountersDoNotLookLikeZero() {
+        val before = JSONObject().put("read_pixels", 11).put("display_reads", 1)
+            .put("buffer_reads", 4).put("surface_fences", 42)
+        val after = JSONObject().put("read_pixels", 11 + 2 * 320 * 568).put("display_reads", 1)
+            .put("buffer_reads", 6).put("surface_fences", 1)
+        val report = after.gfxReport(before, 144)
+        assertTrue(report.contains("read_pixels=363520"))
+        assertTrue(report.contains("buffer_reads=2"))
+        assertTrue(report.contains("display_reads=0"))
+        assertTrue(report.contains("surface_fences=unknown"))
     }
 
     @Test fun staticBindingsMatchAppOsJniWithoutLoadingNativeLibraries() {

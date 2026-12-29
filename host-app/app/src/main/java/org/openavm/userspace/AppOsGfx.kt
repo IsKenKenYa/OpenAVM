@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.RemoteException
+import android.os.Trace
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.CompletableDeferred
@@ -56,14 +57,32 @@ private class RendererConnection(private val session: AppOsSession) : ServiceCon
     }
 }
 
-// The renderer is process-wide. Never count its previous session's sticky 'posted' flag.
+private fun JSONObject.delta(before: JSONObject, key: String): Long? {
+    val start = before.optLong(key, -1)
+    val end = optLong(key, -1)
+    return if (start >= 0 && end >= start) end - start else null
+}
+
+// gfxstream's process-wide posted flag can survive a window change. A successful
+// queue submission is still not proof of presentation by SurfaceFlinger.
 internal fun JSONObject.newDesktopPost(before: JSONObject): Boolean =
-    optLong("sessions") > before.optLong("sessions") && optBoolean("posted") &&
-        (!before.optBoolean("posted") || optLong("compose_posts") > before.optLong("compose_posts"))
+    (delta(before, "sessions") ?: 0) > 0 && optBoolean("posted") &&
+        (delta(before, "egl_swaps") ?: 0) > 0 &&
+        (!before.optBoolean("posted") || (delta(before, "compose_posts") ?: 0) > 0)
 
 private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "dma", "dma_miss",
     "composes", "compose_posts", "compose_post_fails", "scan_broken", "inputs", "input_drops",
-    "buffer_reads", "display_reads")
+    "buffer_reads", "display_reads", "read_pixels", "egl_swaps", "egl_swap_fails",
+    "surface_fences", "triggers", "incs", "unanswered")
+
+// Reuse the control connection's 250 ms status poll. No per-frame Binder calls
+// and no Guest pixels, process names, or resource identifiers enter the trace.
+private fun JSONObject.traceDesktop(before: JSONObject) {
+    if (!Trace.isEnabled()) return
+    for (key in counters) {
+        delta(before, key)?.let { Trace.setCounter("OpenAVM.$key", it) }
+    }
+}
 
 internal fun JSONObject.gfxReport(initial: JSONObject, hz: Int): String {
     // Do not log the raw renderer string, paths, listener name or driver diagnostics.
@@ -71,7 +90,7 @@ internal fun JSONObject.gfxReport(initial: JSONObject, hz: Int): String {
         .find(optString("driver"))?.value?.replace(" (TM)", "")?.replace(' ', '-') ?: "unknown"
     return "gpu hz=$hz sync=${optInt("sync_hz")} gl=${optBoolean("has_gl")} driver=$driver " +
         "posted=${newDesktopPost(initial)} " + counters.joinToString(" ") { key ->
-            val value = if (has(key) && initial.has(key)) optLong(key) - initial.optLong(key) else "unknown"
+            val value = delta(initial, key) ?: "unknown"
             "$key=$value"
         }
 }
@@ -103,6 +122,7 @@ internal suspend fun <T> withAppOsGfx(
         }
         builder.environment()["APPOS_GFX_HOST"] = host
         val initial = status()
+        check(initial.optLong("egl_swaps", -1) >= 0) { unavailable }
         val control = launch {
             while (isActive) {
                 delay(250)
@@ -111,7 +131,9 @@ internal suspend fun <T> withAppOsGfx(
                     renderer.rebind(next.surface)
                     window = next
                 }
-                if (status().newDesktopPost(initial)) session.streamFrame()
+                val sample = status()
+                sample.traceDesktop(initial)
+                if (sample.newDesktopPost(initial)) session.streamFrame()
             }
         }
         val sender = launch {
@@ -125,6 +147,7 @@ internal suspend fun <T> withAppOsGfx(
                 sender.cancelAndJoin()
                 control.cancelAndJoin()
                 val final = status()
+                final.traceDesktop(initial)
                 summary(final.gfxReport(initial, desktop.hz), final.newDesktopPost(initial))
             }
         }

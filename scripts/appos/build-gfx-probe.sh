@@ -13,7 +13,7 @@ archive="$cache/AppOS-$rev.tar.gz"
 echo "e51dbc3d3b21fa3259063d685ba67411869d3ee20660c81401c64377893803fd  $archive" | "${hash[@]}" -c -
 
 # Check the exact renderer/JNI pair and both license assets before staging.
-manifest=d49d467266ce6e786516f2fdefbb0c9f8df856239c21095a203b78192c1b803e
+manifest=9ffe1a8409c61ce85d40ba116bec1048f21b690cae0931e1b72361ddac05ec16
 renderer=
 for sums in "$cache"/gfxstream/g.*/SHA256SUMS; do
     [[ -f "$sums" ]] || continue
