@@ -15,11 +15,14 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.animation.LinearInterpolator;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.Locale;
+import java.util.LongSummaryStatistics;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
@@ -30,6 +33,10 @@ public final class MainActivity extends Activity {
     private TextView counter;
     private Button button;
     private Button run;
+    private CheckBox peak;
+    private float previousRate;
+    private String policy, firstRates;
+    private LongSummaryStatistics gpuNs;
     private TextView result;
     private ObjectAnimator motion;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -61,6 +68,9 @@ public final class MainActivity extends Activity {
         button.setOnClickListener(view -> update(true));
         page.addView(button, Math.round(208 * getResources().getDisplayMetrics().density),
                 ViewGroup.LayoutParams.WRAP_CONTENT);
+        peak = new CheckBox(this);
+        peak.setText("Request peak refresh rate");
+        page.addView(peak);
         run = new Button(this);
         run.setText("Measure UI frames · 30 s");
         run.setAllCaps(false);
@@ -74,13 +84,42 @@ public final class MainActivity extends Activity {
         update(false);
     }
 
-    // Keep the platform's default refresh policy. A request here would mask
-    // a bad default render rate on a single-mode virtual display.
+    private static String rates(Display display) {
+        return String.format(Locale.ROOT, "%.2f/%.2f",
+                display.getMode().getRefreshRate(), display.getRefreshRate());
+    }
+
+    // The default run leaves Android's refresh policy untouched. The paired
+    // run votes on this window only, with the same workload and warm-up.
     private void startRun() {
         if (!ValueAnimator.areAnimatorsEnabled()) {
             result.setText("Animations disabled");
             return;
         }
+        Display display = counter.getDisplay();
+        Display.Mode current = display.getMode();
+        float max = current.getRefreshRate(), seamless = max;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
+                max = Math.max(max, mode.getRefreshRate());
+            }
+        }
+        for (float hz : current.getAlternativeRefreshRates()) seamless = Math.max(seamless, hz);
+        policy = String.format(Locale.ROOT, "%s · peak %.2f · seamless %.2f Hz",
+                peak.isChecked() ? "Requested" : "Default", max, seamless);
+        if (peak.isChecked()) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            if (params.preferredDisplayModeId != 0) {
+                result.setText("Window has a display mode override");
+                return;
+            }
+            previousRate = params.preferredRefreshRate;
+            params.preferredRefreshRate = max;
+            getWindow().setAttributes(params);
+        }
+        peak.setEnabled(false);
+        gpuNs = new LongSummaryStatistics();
         final long start = System.nanoTime() + 1_000_000_000L;
         final long end = start + 30_000_000_000L;
         frames = lost = 0;
@@ -90,6 +129,9 @@ public final class MainActivity extends Activity {
             if (vsync < start || vsync >= end) return;
             lost += dropped;
             if (vsync > last) {
+                if (frames == 0) firstRates = rates(display);
+                long duration = metrics.getMetric(FrameMetrics.GPU_DURATION);
+                if (duration > 0) gpuNs.accept(duration);
                 last = vsync;
                 frames++;
             }
@@ -113,6 +155,13 @@ public final class MainActivity extends Activity {
         ui.removeCallbacks(finishRun);
         getWindow().removeOnFrameMetricsAvailableListener(listener);
         listener = null;
+        String finalRates = complete ? rates(counter.getDisplay()) : "";
+        if (peak.isChecked()) {
+            WindowManager.LayoutParams params = getWindow().getAttributes();
+            params.preferredRefreshRate = previousRate;
+            getWindow().setAttributes(params);
+        }
+        peak.setEnabled(true);
         motion.cancel();
         counter.setTranslationX(0);
         counter.setKeepScreenOn(false);
@@ -121,7 +170,8 @@ public final class MainActivity extends Activity {
             result.setText(complete ? "No frame metrics" : "Interrupted");
             return;
         }
-        Display display = counter.getDisplay();
+        String gpu = gpuNs.getCount() == 0 ? "unavailable" :
+                String.format(Locale.ROOT, "%.2f ms (%d)", gpuNs.getAverage() / 1e6, gpuNs.getCount());
         String snapshot = "?";
         int scale = getResources().getIdentifier("config_highResTaskSnapshotScale", "dimen", "android");
         if (scale != 0) {
@@ -132,9 +182,14 @@ public final class MainActivity extends Activity {
             }
         }
         result.setText(String.format(Locale.ROOT,
-                "%d UI frames · %.2f/s · %d lost reports\nMode %.2f Hz · app %.2f Hz\nSnapshot scale %s",
-                frames, frames / 30.0, lost, display.getMode().getRefreshRate(), display.getRefreshRate(),
-                snapshot));
+                "%d UI frames · %.2f/s · %d lost reports\n%s\nMode/app Hz %s\nHWUI GPU %s\nSnapshot scale %s",
+                frames, frames / 30.0, lost, policy,
+                firstRates.equals(finalRates) ? firstRates : firstRates + " → " + finalRates, gpu, snapshot));
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused) stopRun(false);
     }
 
     @Override protected void onPause() {

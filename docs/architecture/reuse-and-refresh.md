@@ -114,7 +114,7 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 ### 复测步骤
 
 1. 选定同一设备、GSI、亮度、温控状态、网络、屏幕尺寸和密度。先在 640 × 1136 复现旧负载，再分别测手机原分辨率下的宿主和 Guest。每档至少三轮，交替先后顺序。固定 120 Hz 与 144 Hz 分开测，记录宿主实际模式。不要修改手机全局设置。
-2. 用[同一个无权限 APK](../../scripts/guest-smoke/build.ps1)运行 `Measure UI frames`。Guest 通过系统文件选择器安装。1 秒预热后统计 30 秒内不同的 [FrameMetrics 预期 VSync](https://developer.android.com/reference/android/view/FrameMetrics#INTENDED_VSYNC_TIMESTAMP)，同时记录窗口模式、应用可见刷新率和快照比例。失焦中断、回调丢失、动画关闭或测量条件不同都要单独标注。此项只反映应用绘制。
+2. 用[同一个无权限 APK](../../scripts/guest-smoke/build.ps1)运行 `Measure UI frames`。Guest 通过系统文件选择器安装。先用默认策略，再勾选 `Request peak refresh rate` 请求当前分辨率最高档。记录启动前从当前模式[能无缝到达的最高刷新率](https://developer.android.com/reference/android/view/Display.Mode#getAlternativeRefreshRates())。仅测试窗口投票，结束或失焦时恢复。1 秒预热后统计 30 秒内不同的 [FrameMetrics 预期 VSync](https://developer.android.com/reference/android/view/FrameMetrics#INTENDED_VSYNC_TIMESTAMP)。`Mode/app Hz` 只比较首帧回调与结束时的显示模式和应用可见频率。`HWUI GPU` 是应用窗口[有效正时长](https://developer.android.com/reference/android/view/FrameMetrics#GPU_DURATION)的均值和样本数，无法代替宿主 GPU 耗时或上屏测量。失焦中断、回调丢失、动画关闭或测量条件不同都要单独标注。
 3. 另测连续滚动和应用切换。使用下方命令采集**实际输出图层**，不要选中宿主控制栏或背景窗口。保持连续运动覆盖整个采样窗口。图层重建后重新选择。若采样不重叠，缩短间隔再测。另跑一轮 Perfetto 对照 `OpenAVM.*` 计数器，核对采样本身的开销。
 4. 单独检查最近任务与从主页恢复。检查缩略图是否正确、有无黑图，核对 `display_reads`、`buffer_reads`、`read_pixels` 的变化。还需覆盖二次启动、触控、窗口重绑、安装和联网。
 
