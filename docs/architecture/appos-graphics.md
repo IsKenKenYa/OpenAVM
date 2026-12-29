@@ -55,7 +55,8 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 | --- | --- |
 | `buffer_reads`、`display_reads`、`read_pixels` | gfxstream FrameBuffer 的 RGB/YUV 读取请求数、其中与虚拟屏幕同尺寸或宽高对调的请求数、所有请求的累计像素面积。面积不等于传输字节数。应用的其他 GL 读像素指令和驱动内部复制可能未统计。 |
 | `surface_fences`、`triggers`、`incs`、`unanswered` | 直连窗口路径处理的合成栅栏、触发等待、时间线推进和未响应请求。各计数涉及的操作范围不同。 |
-| `egl_swaps`、`egl_swap_fails` | GLES 显示路径调用 `eglSwapBuffers` 的成功和失败次数。首次提交还要核对新会话和渲染器状态，不能仅依赖进程内保留的 `posted`。 |
+| `native_swaps`、`native_swap_fails` | 宿主 `libEGL` 实际执行 `eglSwapBuffers` 的成功和失败次数。进入驱动前拒绝的请求不计入。旧版 `egl_swaps` 在 [gfxstream 包装层](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_imp.cpp#1262)统计，可能漏掉[系统返回的失败](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_os_api_egl.cpp#848)，新版宿主要求使用新版渲染器。首次提交还要核对新会话和渲染器状态。 |
+| `egl_lock_us`、`native_swap_us` | 交换前获取驱动锁和执行系统 EGL 交换的累计耗时，单位为微秒。包括线程被调度出去的时间，后者包含失败调用。按同一时间窗除以总调用数可估计平均耗时，无法据此推算 GPU 执行时间或实际上屏帧率。 |
 
 切换应用时，Android 可能为最近任务保存快照。[任务快照配置](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/TaskSnapshotController.java#92)决定[截取图层](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/AbsAppSnapshotController.java#332)的比例。[持久化](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/SnapshotPersistQueue.java)可能需要先取得软件位图。仅 GPU 会话在临时 Vendor 加入[资源覆盖包](../../scripts/appos/snapshot-overlay/)。高、低分辨率比例从 AOSP 的 1.0、0.5 改为 0.5、0.25。若配置生效，高分辨率快照在捕获时只保留原像素面积的四分之一，预览细节也会减少。保留 CPU 锁定读取和最近任务功能。需核对资源值、缩略图内容及三项读取计数，不能据此认定旧版两次整帧读取已消失。
 

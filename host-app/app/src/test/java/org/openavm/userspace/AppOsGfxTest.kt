@@ -25,15 +25,30 @@ class AppOsGfxTest {
 
     @Test fun rendererEvidenceBelongsToTheNewSession() {
         fun status(session: Int, posts: Int, posted: Boolean) = JSONObject()
-            .put("sessions", session).put("posted", posted).put("compose_posts", posts).put("egl_swaps", posts)
+            .put("sessions", session).put("posted", posted).put("compose_posts", posts).put("native_swaps", posts)
         val first = status(1, 3, true)
         assertTrue(first.newDesktopPost(status(0, 0, false)))
         assertFalse(status(1, 4, true).newDesktopPost(first))
         assertFalse(status(2, 3, true).newDesktopPost(first))
         assertFalse(status(2, 4, false).newDesktopPost(first))
         assertTrue(status(2, 4, true).newDesktopPost(first))
-        assertFalse(status(2, 4, true).put("egl_swaps", 3).put("egl_swap_fails", 1).newDesktopPost(first))
-        assertFalse(status(2, 4, true).apply { remove("egl_swaps") }.newDesktopPost(first))
+        assertFalse(status(2, 4, true).put("native_swaps", 3).put("native_swap_fails", 1).newDesktopPost(first))
+        val legacy = status(2, 4, true).apply { remove("native_swaps") }.put("egl_swaps", 4)
+        assertFalse(legacy.newDesktopPost(first))
+        assertFalse(status(2, 4, true).newDesktopPost(legacy))
+    }
+
+    @Test fun platformSwapTimingSeparatesLockAcquisitionAndFailedCalls() {
+        fun sample(swaps: Int, fails: Int, lock: Long, swap: Long) = JSONObject()
+            .put("native_swaps", swaps).put("native_swap_fails", fails)
+            .put("egl_lock_us", lock).put("native_swap_us", swap)
+        val first = sample(12, 2, 23, 3_000_000_000)
+        val report = sample(14, 3, 48, 3_000_004_200).gfxReport(first, 144)
+        assertTrue(report.contains("native_swaps=2"))
+        assertTrue(report.contains("native_swap_fails=1"))
+        assertTrue(report.contains("egl_lock_us=25"))
+        assertTrue(report.contains("native_swap_us=4200"))
+        assertTrue(sample(0, 0, 0, 0).gfxReport(first, 144).contains("native_swap_us=unknown"))
     }
 
     @Test fun smallerReadsRemainVisibleAndResetCountersDoNotLookLikeZero() {

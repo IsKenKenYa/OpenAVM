@@ -64,15 +64,17 @@ private fun JSONObject.delta(before: JSONObject, key: String): Long? {
 }
 
 // gfxstream's process-wide posted flag can survive a window change. A successful
-// queue submission is still not proof of presentation by SurfaceFlinger.
+// platform swap is still not proof of presentation by SurfaceFlinger. The
+// older translator-level egl_swaps counter could also include failed swaps.
 internal fun JSONObject.newDesktopPost(before: JSONObject): Boolean =
     (delta(before, "sessions") ?: 0) > 0 && optBoolean("posted") &&
-        (delta(before, "egl_swaps") ?: 0) > 0 &&
+        (delta(before, "native_swaps") ?: 0) > 0 &&
         (!before.optBoolean("posted") || (delta(before, "compose_posts") ?: 0) > 0)
 
 private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "dma", "dma_miss",
     "composes", "compose_posts", "compose_post_fails", "scan_broken", "inputs", "input_drops",
-    "buffer_reads", "display_reads", "read_pixels", "egl_swaps", "egl_swap_fails",
+    "buffer_reads", "display_reads", "read_pixels", "native_swaps", "native_swap_fails",
+    "native_swap_us", "egl_lock_us",
     "surface_fences", "triggers", "incs", "unanswered")
 
 // Reuse the control connection's 250 ms status poll. No per-frame Binder calls
@@ -122,7 +124,7 @@ internal suspend fun <T> withAppOsGfx(
         }
         builder.environment()["APPOS_GFX_HOST"] = host
         val initial = status()
-        check(initial.optLong("egl_swaps", -1) >= 0) { unavailable }
+        check(initial.optLong("native_swaps", -1) >= 0) { unavailable }
         val control = launch {
             while (isActive) {
                 delay(250)

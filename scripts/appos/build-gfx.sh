@@ -79,7 +79,8 @@ bash gfx/openavm.sh
 grep -q 'entry/appos_gfx.cpp' gfx/bom.tsv
 grep -q 'host/frame_buffer.cpp' gfx/bom.tsv
 grep -q 'host/render_control.cpp' gfx/bom.tsv
-grep -q 'host/gl/display_gl.cpp' gfx/bom.tsv
+grep -Fq 'host/gl/glestranslator/egl/egl_imp.cpp' gfx/bom.tsv
+grep -Fq 'host/gl/glestranslator/egl/egl_os_api_egl.cpp' gfx/bom.tsv
 
 lib=gfx/out/arm64-v8a
 "$TOOLCHAIN/clang" --target=aarch64-linux-android34 -O2 -fPIC -shared -Wl,-z,max-page-size=16384 \
@@ -158,7 +159,7 @@ with (assets / 'appos-graphics.txt').open('w', encoding='utf-8', newline='\n') a
     print('AppOS — https://github.com/jacksonlin-labs/AppOS/tree/' + rev, file=out)
     print('gfxstream — https://android.googlesource.com/platform/hardware/google/gfxstream/+/' + pin, file=out)
     print('Applied AppOS Android CMake patch. Built with OpenAVM tool paths and 16 KiB ELF alignment.', file=out)
-    print('OpenAVM modified gfxstream host/frame_buffer.cpp, host/render_control.cpp, host/gl/display_gl.cpp and AppOS entry/appos_gfx.cpp.', file=out)
+    print('OpenAVM modified gfxstream host/frame_buffer.cpp, host/render_control.cpp, host/gl/glestranslator/egl/egl_imp.cpp, host/gl/glestranslator/egl/egl_os_api_egl.cpp and AppOS entry/appos_gfx.cpp.', file=out)
     print('Changes cover composition, frame timing, address-space DMA and display diagnostics.', file=out)
     print('The included notices cover upstream distributions and toolchains more broadly than this build.', file=out)
     print('For actual renderer inputs see appos-graphics-bom.tsv. The JNI bridge is AppOS loader/app/jni/gfx_jni.c.', file=out)
