@@ -37,6 +37,8 @@ OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手
 
 ## 构建与验证
 
+Android 脚本默认用 Cargo 的 [`trim-paths = "object"`](https://doc.rust-lang.org/stable/cargo/reference/profiles.html#trim-paths) 在编译 Rust 库时隐藏本机源码路径，保留本地诊断位置。调试用的 `*.trim-paths.json` 可能含绝对路径，请留在本机。
+
 ```bash
 # 1. Rust 核心静态检查与全量测试
 cargo clippy --workspace --all-targets -- -D warnings

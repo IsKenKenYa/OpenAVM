@@ -48,3 +48,5 @@ fi
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_BIN"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$TARGET_FLAGS"
+# Apply to dependencies and the separate Guest workspaces too. Keep local diagnostics readable.
+export CARGO_PROFILE_RELEASE_TRIM_PATHS="${CARGO_PROFILE_RELEASE_TRIM_PATHS:-object}"
