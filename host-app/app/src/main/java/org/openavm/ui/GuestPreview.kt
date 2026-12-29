@@ -7,20 +7,37 @@ import android.graphics.drawable.GradientDrawable
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.ImageView
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -28,7 +45,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -57,6 +76,74 @@ internal class GuestFrame(val runId: String, val bitmap: Bitmap?, val width: Int
     var display: ImageView? = null
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun GuestControl(
+    key: GuestKey, @StringRes label: Int, @DrawableRes icon: Int,
+    enabled: Boolean, press: (GuestKey) -> Unit,
+) {
+    val text = stringResource(label)
+    val topBar = key == GuestKey.WAKEUP || key == GuestKey.POWER
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(
+            if (topBar) TooltipAnchorPosition.Below else TooltipAnchorPosition.Above,
+        ),
+        tooltip = { PlainTooltip { Text(text) } },
+        state = rememberTooltipState(),
+    ) {
+        IconButton(
+            onClick = { press(key) }, enabled = enabled, shapes = IconButtonDefaults.shapes(),
+            modifier = if (topBar) Modifier else Modifier.widthIn(min = 64.dp),
+        ) {
+            Icon(painterResource(icon), text)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun GuestControls(
+    installStatus: GuestInstallStatus?, enabled: Boolean, press: (GuestKey) -> Unit,
+    stop: () -> Unit, content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxSize(), color = colors.surfaceContainer) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BoxWithConstraints(Modifier.weight(1f)) {
+                    val title = stringResource(R.string.start_android)
+                    if (maxWidth >= 96.dp * LocalDensity.current.fontScale) {
+                        Text(title, style = MaterialTheme.typography.titleMediumEmphasized)
+                    } else {
+                        Icon(painterResource(R.drawable.ic_phone), title)
+                    }
+                }
+                GuestControl(GuestKey.WAKEUP, R.string.start_wake, R.drawable.ic_light_mode, enabled, press)
+                GuestControl(GuestKey.POWER, R.string.start_power, R.drawable.ic_power, enabled, press)
+                Spacer(Modifier.width(4.dp))
+                FilledTonalButton(
+                    onClick = stop, shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = colors.errorContainer,
+                        contentColor = colors.onErrorContainer),
+                ) { Text(stringResource(R.string.start_stop)) }
+            }
+            installStatus?.let {
+                Text(stringResource(it.labelRes), Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+                    style = MaterialTheme.typography.labelMedium)
+            }
+            content()
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                GuestControl(GuestKey.BACK, R.string.start_back, R.drawable.ic_arrow_back, enabled, press)
+                GuestControl(GuestKey.HOME, R.string.start_home, R.drawable.ic_radio_button_unchecked, enabled, press)
+                GuestControl(GuestKey.RECENTS, R.string.start_recents, R.drawable.ic_crop_square, enabled, press)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun GuestPreview(
     frame: GuestFrame, input: AppOsInput?, owner: LifecycleOwner,
@@ -80,68 +167,40 @@ internal fun GuestPreview(
                 }
             }
         }
-        Surface(Modifier.fillMaxSize()) {
-            Column {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(stringResource(R.string.start_android), style = MaterialTheme.typography.titleMedium)
-                        installStatus?.let { Text(stringResource(it.labelRes), style = MaterialTheme.typography.labelSmall) }
-                    }
-                    TextButton(enabled = input != null, onClick = { input?.keyTap(frame.runId, GuestKey.WAKEUP) }) {
-                        Text(stringResource(R.string.start_wake))
-                    }
-                    TextButton(enabled = input != null, onClick = { input?.keyTap(frame.runId, GuestKey.POWER) }) {
-                        Text(stringResource(R.string.start_power))
-                    }
-                    TextButton(onClick = stop) { Text(stringResource(R.string.start_stop)) }
+        GuestControls(installStatus, input != null, { input?.keyTap(frame.runId, it) }, stop) {
+            val context = LocalContext.current
+            val view = remember(context) {
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    keepScreenOn = true
                 }
-                val context = LocalContext.current
-                val view = remember(context) {
-                    ImageView(context).apply {
-                        scaleType = ImageView.ScaleType.FIT_CENTER
-                        keepScreenOn = true
-                    }
+            }
+            Box(
+                modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (input != null) GuestSurface(frame, input, view, windowRate)
+                // Keep the transparent ImageView attached for touch and immediate fallback.
+                val description = stringResource(R.string.start_screen)
+                AndroidView(factory = { view }, modifier = Modifier.matchParentSize(),
+                    update = { it.contentDescription = description })
+            }
+            DisposableEffect(view, frame) {
+                if (frame.bitmap != null) {
+                    view.setImageBitmap(frame.bitmap)
+                } else {
+                    // Let ImageView compute the same FIT_CENTER touch transform without allocating pixels.
+                    view.setImageDrawable(GradientDrawable().apply {
+                        setColor(android.graphics.Color.TRANSPARENT)
+                        setSize(frame.width, frame.height)
+                    })
                 }
-                Box(
-                    modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (input != null) GuestSurface(frame, input, view, windowRate)
-                    // Keep the transparent ImageView attached for touch and immediate fallback.
-                    val description = stringResource(R.string.start_screen)
-                    AndroidView(factory = { view }, modifier = Modifier.matchParentSize(),
-                        update = { it.contentDescription = description })
-                }
-                Row(Modifier.fillMaxWidth()) {
-                    for ((key, label) in navigation) {
-                        TextButton(
-                            modifier = Modifier.weight(1f),
-                            enabled = input != null,
-                            onClick = { input?.keyTap(frame.runId, key) },
-                        ) { Text(stringResource(label)) }
-                    }
-                }
-                DisposableEffect(view, frame) {
-                    if (frame.bitmap != null) {
-                        view.setImageBitmap(frame.bitmap)
-                    } else {
-                        // Let ImageView compute the same FIT_CENTER touch transform without allocating pixels.
-                        view.setImageDrawable(GradientDrawable().apply {
-                            setColor(android.graphics.Color.TRANSPARENT)
-                            setSize(frame.width, frame.height)
-                        })
-                    }
-                    frame.display = view
-                    onDispose { frame.display = null }
-                }
-                DisposableEffect(view, input, frame, owner) {
-                    val binding = input?.bind(view, frame.runId, frame.bitmap, owner)
-                    onDispose { binding?.close() }
-                }
+                frame.display = view
+                onDispose { frame.display = null }
+            }
+            DisposableEffect(view, input, frame, owner) {
+                val binding = input?.bind(view, frame.runId, frame.bitmap, owner)
+                onDispose { binding?.close() }
             }
         }
     }
@@ -187,9 +246,3 @@ private fun GuestSurface(frame: GuestFrame, input: AppOsInput, overlay: ImageVie
         }
     }
 }
-
-private val navigation = listOf(
-    GuestKey.BACK to R.string.start_back,
-    GuestKey.HOME to R.string.start_home,
-    GuestKey.RECENTS to R.string.start_recents,
-)
