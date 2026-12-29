@@ -15,7 +15,9 @@ OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手
 3. **安装应用**　停止系统后点「安装应用」，选取单个 APK，核对实例、包名和摘要，点「启动并安装」。进入桌面后从抽屉打开应用。当前隔离仍在实验阶段，请勿在虚拟机中存放敏感数据。
 4. **调整显示**　在「显示与性能」中选择屏幕适配和帧率上限。系统决定实际刷新率，画面流畅度还取决于 Guest 出帧和宿主呈现。
 
-**联网**　普通启动前勾选「本次联网」。在中国大陆可进入「显示与性能」再勾选「使用中国大陆网络检测地址（gstatic.cn）」。这组设置在 [V2417A](docs/architecture/native-arm64.md#受限联网) 和 [PPG-AN00](docs/architecture/reuse-and-refresh.md#ppg-an00-共享缓冲与联网) 上通过了 Android 17 系统网络验证和独立应用 HTTPS 测试。默认检测地址曾握手失败。虚拟机使用手机网络，仅允许 DNS 和受限公网 IPv4 TCP 80、443，可能产生流量费用。安装 APK 与下次启动默认离线。
+**联网**　普通启动默认使用手机网络，仅允许 DNS 和受限的公网 IPv4 TCP 80、443，可能产生流量费用。要离线使用，请在首页关闭联网。中国大陆网络检测地址（gstatic.cn）默认关闭，可在「显示与性能」中开启。GSI 和卡刷包实例分别记住这两项设置。安装 APK 和无显示自检始终离线，不改变普通启动的设置。
+
+旧版在 [V2417A](docs/architecture/native-arm64.md#受限联网) 和 [PPG-AN00](docs/architecture/reuse-and-refresh.md#ppg-an00-共享缓冲与联网) 上选用中国大陆检测地址后，通过了 Android 17 系统网络验证和独立应用 HTTPS 测试。默认检测地址曾握手失败。新版设置的保存和恢复仍待真机验证。
 
 **系统更新包**　可[检查 OTA ZIP 或 payload.bin](docs/architecture/rom-preparation.md)并单独提取受支持的分区。仅已适配的 DP11 单分区镜像可尝试启动。读取或提取成功不代表 ROM 可启动。
 

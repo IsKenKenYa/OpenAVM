@@ -1,6 +1,6 @@
 # Android 17 Guest 联网验收
 
-V2417A 上按以下顺序对照。先在普通启动前开启「允许本次虚拟机联网（实验）」及「使用中国大陆网络检测地址（gstatic.cn）」。启动后点应用内的 Run checks，分别记录网络验证、DNS 和 HTTPS。手动停止，保持默认离线再次启动同一实例并复测。两个开关应当均已清除。系统探测由原版 NetworkMonitor 执行，测试应用不调用检测网址。详见[实测记录](../../docs/architecture/native-arm64.md#受限联网)。
+新实例普通启动时「虚拟机联网」应默认开启。先用系统默认检测地址，再选「使用中国大陆网络检测地址（gstatic.cn）」对照。每次启动后点应用内的 Run checks，分别记录网络验证、DNS 和 HTTPS。手动停止，关闭联网并重启宿主，确认同一实例仍离线。切换实例检查设置隔离，切回后恢复联网，确认此前的检测地址偏好仍保留。系统探测由原版 NetworkMonitor 执行，测试应用不调用检测网址。详见[实测记录](../../docs/architecture/native-arm64.md#受限联网)。
 
 使用现有 JDK、Android SDK 37 与 Build Tools 37.0.0，在仓库根目录的 PowerShell 执行 `./scripts/guest-network/build.ps1`。与 `guest-smoke` 一样，复用 SDK 自带的编译、打包及签名工具。独立调试密钥保留在忽略的 `target/guest-network/` 目录，仅将生成的 `guest-network.apk` 交给系统文件选择器。重新构建后先核对脚本输出的 SHA-256。
 

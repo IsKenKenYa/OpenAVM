@@ -71,6 +71,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.runtime.key
 import org.openavm.BuildConfig
 import org.openavm.R
+import org.openavm.userspace.GuestNetworkSettings
 import org.openavm.userspace.RunOptions
 import org.openavm.userspace.UserspaceGuest
 import org.openavm.userspace.inspectGsiInfo
@@ -224,8 +225,14 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var trimCached by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var nativeGpu by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var gpuDesktop by remember(destination, revision, activeSession) { mutableStateOf(false) }
-    var network by remember(destination, revision, activeSession) { mutableStateOf(false) }
-    var regionalProbe by remember(destination, revision, activeSession) { mutableStateOf(false) }
+    var networkPrefs by remember { mutableStateOf<SharedPreferences?>(null) }
+    val networkChoices = remember { mutableStateMapOf<String, Boolean>() }
+    val internet = GuestNetworkSettings.read(networkChoices, destination)
+    fun saveNetwork(choice: GuestNetworkSettings) {
+        val entries = choice.entries(destination)
+        networkChoices.putAll(entries)
+        networkPrefs?.edit { entries.forEach { (key, value) -> putBoolean(key, value) } }
+    }
     var gsiName by remember(hasGsi, revision) { mutableStateOf("Android GSI") }
     // Read only the display name through the existing isolated parser. Launch verifies the image separately.
     LaunchedEffect(hasGsi, revision) {
@@ -502,6 +509,14 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             val preferences = context.getSharedPreferences("guest_display_rates", Context.MODE_PRIVATE)
             preferences to preferences.all
         }
+        val (netPrefs, choices) = withContext(Dispatchers.IO) {
+            val preferences = context.getSharedPreferences("guest_network", Context.MODE_PRIVATE)
+            preferences to preferences.all
+        }
+        networkPrefs = netPrefs
+        for ((key, value) in choices) {
+            if (value is Boolean) networkChoices[key] = value
+        }
         displaySettings = prefs
         for ((slot, value) in saved) {
             AppOsFrameCap.entries.firstOrNull { it.name == value }?.let { frameCaps[slot] = it }
@@ -607,7 +622,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                     SystemCard(title, imported, ota != null, isBusy, userspace,
                         onLaunch = {
                             startUserspace(false, false, native = true, trimCached = trimCached, gpuMode = desktop,
-                                network = network, regionalProbe = network && regionalProbe)
+                                network = internet.enabled, regionalProbe = internet.useRegionalProbe)
                         },
                         onCancel = { activeSession?.requestStop() ?: guestCheck?.cancel() },
                         navigate = ::navigate,
@@ -633,8 +648,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                     apkDestination = destination
                                     apkPicker.launch(arrayOf("application/vnd.android.package-archive"))
                                 },
-                                network = network,
-                                onNetwork = { network = it; if (!it) regionalProbe = false },
+                                network = internet.enabled,
+                                onNetwork = { saveNetwork(internet.copy(enabled = it)) },
                                 navigate = ::navigate,
                             )
                             Text(
@@ -651,7 +666,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             if (page == HomePage.OPTIONS) {
                 item {
                     RunOptions(isBusy, screen, fitScreen, { fitScreen = it }, frameCap, ::selectRate, peakHz,
-                        trimCached, { trimCached = it }, network, regionalProbe, { regionalProbe = it },
+                        trimCached, { trimCached = it }, internet.enabled, internet.regionalProbe,
+                        { saveNetwork(internet.copy(regionalProbe = it)) },
                         gpuDesktop, { gpuDesktop = it }, phone?.let { android.util.Size(it.width, it.height) },
                         nativeGpu, { nativeGpu = it })
                 }

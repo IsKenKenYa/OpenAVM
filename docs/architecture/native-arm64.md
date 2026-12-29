@@ -140,12 +140,16 @@ DP11.261030.003 的 `com.android.tethering@374399999` 提供了原版 `libservic
 
 ### 受限联网
 
-调试版在普通启动时可勾选「本次联网」。开关仅由当前页面持有，点启动即清除。安装 APK、解包、链接自检、默认启动不传 `APPOS_GUEST_NET`。用户手动关闭宿主开发者选项的子进程限制，本功能不更改系统设置。
+调试版普通启动默认联网，可在首页关闭。「显示与性能」中的中国大陆网络检测地址默认关闭，仅联网时生效。宿主为 GSI 和卡刷包两个槽位分别保存这两项设置。关闭联网后再次启动仍离线，重新开启联网时沿用该槽位的检测地址选择。安装 APK、解包和无显示自检不传 `APPOS_GUEST_NET`，也不改写普通启动的设置。
 
 - 仅联网启动在合成 Vendor 声明以太网，使用 GSI 自带的 EthernetTracker、IpClient 和 netd。按这份 DP11 的 IpConfigStore v3 在实例私有数据区写入 [eth0 初始配置](../../scripts/appos/openavm_ethernet.rs)，地址为 `10.0.2.15/24`，网关 `10.0.2.2`，虚拟 DNS 为 `10.0.2.3`。不改原镜像。遇到不同配置保留原文件并中止联网启动。离线重启即使保留配置，也不会打开转发。
 - 复用 AppOS 的虚拟接口、地址表和路由。只允许具备 Guest 网络管理权限的调用方清除虚拟 eth0 地址或修改启用状态。地址变更经本实例的 NETLINK_ROUTE 订阅送达，不写宿主网卡。沿用 AppOS DNS 报文校验、限流、超时与 TCP 转发，通过 Android NDK 调用手机当前的解析器。
 - [出口策略](../../scripts/appos/openavm_outbound.rs)对普通应用核对 Guest 的 `inet` 补充组，按最终 IPv4 目的地址限制 TCP 80 和 443，不放行内网、其他特殊网段、直接 UDP 或 ICMP 出网。端口不能证明应用层协议，系统服务仍有网络权限。宿主网络、流量计费和公网出口与虚拟机共用。仅运行可信应用。
 - 使用 [独立测试 APK](../../scripts/guest-network/README.md) 在应用抽屉打开 AVM Network 并点 Run checks。区分默认网络、DNS 和带证书及页面标题检查的 HTTPS。一次站点成功无法覆盖应用兼容性、代理、多网络切换或长期稳定性。
+
+#### 旧版 Android 17 联网实测
+
+以下构建默认离线，联网选项仅对一次启动生效。新版的默认联网和按槽位保存设置仍待[真机复测](feature-map.md#回归场景)。
 
 **Android 17 适配记录**　初次只声明以太网时，NetworkStack 在加载 `libnetworkstackutilsjni.so` 时返回 `JNI_ERR`，随后 `system_server` 报告 Lost network stack。沿用 AppOS 虚拟 Netlink 套接字为 [Generic Netlink](../../scripts/appos/openavm_genl.rs) 提供只读控制器查询。实例没有 `net-apf`，查询按不存在返回。修复后连续 43 次采样未再见上述重启，仍然缺少默认网络。Guest 的 `dumpsys ethernet` 证明静态配置已读取，但 `networkAgent` 为空且地址列表为空。将虚拟 sysctl 的网卡表与实例的 lo、eth0 对齐后，收到地址删除和新增事件。应用已能取得默认网络、一个 DNS 服务器，首轮解析仍失败。
 
