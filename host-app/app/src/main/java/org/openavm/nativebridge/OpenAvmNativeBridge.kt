@@ -1,5 +1,6 @@
 package org.openavm.nativebridge
 
+import android.hardware.HardwareBuffer
 import org.json.JSONObject
 
 /**
@@ -18,6 +19,10 @@ object OpenAvmNativeBridge {
     }
 
     external fun nativeCoreVersion(): String
+
+    /** 在 IO 线程同步发送句柄。调用方保持缓冲区和 Unix 套接字打开，成功返回 0。 */
+    external fun nativeSendHardwareBuffer(buffer: HardwareBuffer, socket: Int): Int
+
     external fun nativeResolveQuirksJson(capabilitiesJson: String): String
     external fun nativeBuildAvfLaunchSpecJson(requestJson: String, quirksJson: String): String
     external fun nativeInspectImagePathJson(imagePath: String): String

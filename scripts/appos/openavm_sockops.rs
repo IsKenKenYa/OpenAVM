@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Single Guest cgroup, fixed Android 17 netd.o. No Guest JIT code is executed.
+//! Single Guest cgroup, pinned Android 17 netd objects. No Guest JIT code is executed.
 use super::{
     Prog, Table, BPF_CGROUP_GETSOCKOPT, BPF_CGROUP_INET_SOCK_CREATE, BPF_MAP_TYPE_SK_STORAGE,
 };
@@ -18,6 +18,11 @@ pub(crate) const TCP_OPTION: i32 = 0x0ad01d01;
 const CREATE: &str = "af496a220368378505fa15c9a35c5981ad6b81bcef0cdde84a998d06968667b8";
 const GET: &str = "82f21126f26d7d17b0d6125b0b1c0b2545bcd2ba9d5bd905a7d52b77b771cab8";
 const SET: &str = "41e8940556ff82b9d39dcc2219d29a6f582bf0cd35ee98139d1b965f26830927";
+// DP11 netd@funcs.o on 6.6. libbpf appends the three local functions
+// to SET in call order. Hash after call relocation, before map relocation.
+const CREATE_FUNCS: &str = "9697e53d1af47cda011d3a875487438558ad64f83bcb7629799d21ecbaf688a5";
+const GET_FUNCS: &str = "43fafcd41badedb0dfb840426710752a8923e2054ceb816681d44ab5dee4f159";
+const SET_FUNCS: &str = "68f043df6d4314605d0e8ebe23b629aee7f2082d5b715484b68ce9643b65fa5f";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Storage {
@@ -59,16 +64,11 @@ pub(crate) struct Hook {
     prog: Arc<Prog>,
     map: u32,
     create: bool,
+    pid_index: usize,
 }
 
 impl Table {
     pub(crate) fn socket_hook(&self, kind: u32) -> Result<Option<Hook>, i32> {
-        let (size, offsets, digest, storage_index): (_, &[usize], _, _) = match kind {
-            BPF_CGROUP_INET_SOCK_CREATE => (576, &[10, 50], CREATE, 0),
-            BPF_CGROUP_GETSOCKOPT => (864, &[29, 51, 60, 95], GET, 1),
-            super::BPF_CGROUP_SETSOCKOPT => (1632, &[53, 101, 133, 143, 177], SET, 3),
-            _ => return Err(libc::EINVAL),
-        };
         // AppOS has a single network namespace per instance. Reject ambiguous
         // chains and attachments instead of choosing an arbitrary program.
         let mut hooks = self.attachments.iter().filter(|((_, t), _)| *t == kind);
@@ -82,10 +82,26 @@ impl Table {
             return Err(libc::EOPNOTSUPP);
         }
         let image = prog.image.get().ok_or(libc::EOPNOTSUPP)?;
-        if image.translated.len() != size || image.maps.len() != offsets.len() {
+        // The order of pid, permission, ring and storage maps differs between
+        // the inline and local-function variants. Check every storage use.
+        let (offsets, digest, storage_slots, pid_index): (&[usize], _, &[usize], _) =
+            match (kind, image.translated.len()) {
+                (BPF_CGROUP_INET_SOCK_CREATE, 576) => (&[10, 50], CREATE, &[0], 0),
+                (BPF_CGROUP_INET_SOCK_CREATE, 544) => (&[9, 47], CREATE_FUNCS, &[0], 0),
+                (BPF_CGROUP_GETSOCKOPT, 864) => (&[29, 51, 60, 95], GET, &[1, 2, 3], 0),
+                (BPF_CGROUP_GETSOCKOPT, 752) => (&[26, 44, 52, 82], GET_FUNCS, &[1, 2, 3], 0),
+                (super::BPF_CGROUP_SETSOCKOPT, 1632) => {
+                    (&[53, 101, 133, 143, 177], SET, &[3, 4], 0)
+                }
+                (super::BPF_CGROUP_SETSOCKOPT, 1592) => {
+                    (&[69, 90, 110, 153, 186], SET_FUNCS, &[2, 4], 1)
+                }
+                _ => return Err(libc::EOPNOTSUPP),
+            };
+        if image.maps.len() != offsets.len() {
             return Err(libc::EOPNOTSUPP);
         }
-        let storage = &image.maps[storage_index];
+        let storage = &image.maps[storage_slots[0]];
         if storage.def.map_type != BPF_MAP_TYPE_SK_STORAGE
             || storage.def.value_size != 192
             || storage.def.key_size != 4
@@ -96,9 +112,7 @@ impl Table {
         let mut original = image.translated.to_vec();
         for (i, (&word, map)) in offsets.iter().zip(&image.maps).enumerate() {
             let id = &mut original[word * 8 + 4..word * 8 + 8];
-            if id != map.id.to_le_bytes()
-                || (i >= storage_index && storage_index != 0 && map.id != storage.id)
-            {
+            if id != map.id.to_le_bytes() || (storage_slots.contains(&i) && map.id != storage.id) {
                 return Err(libc::EINVAL);
             }
             id.fill(0);
@@ -111,6 +125,7 @@ impl Table {
             prog: prog.clone(),
             map: storage.id,
             create: kind == BPF_CGROUP_INET_SOCK_CREATE,
+            pid_index,
         }))
     }
 }
@@ -186,7 +201,7 @@ impl Hook {
             (fresh.data.as_mut_ptr(), std::ptr::null_mut())
         } else {
             if level == libc::IPPROTO_TCP {
-                let map = &image.maps[0];
+                let map = &image.maps[self.pid_index];
                 if map.def.key_size != 4 || map.def.value_size != 4 {
                     return Err(libc::EOPNOTSUPP);
                 }

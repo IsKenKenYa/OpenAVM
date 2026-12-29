@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="rom_check">Inspection</string>
+    <string name="rom_extract">Extraction</string>
+    <string name="rom_audit">File check</string>
+    <string name="rom_remove">Removal</string>
+    <string name="rom_reload">Partition lookup</string>
+    <string name="rom_checking">Checking the partition manifest…</string>
+    <string name="rom_extracting">Checking the ROM package and available space…</string>
+    <string name="rom_auditing">Verifying partitions and checking system files and APEX packages. This may take a few minutes.</string>
+    <string name="rom_removing">Removing extracted partitions…</string>
+    <string name="rom_reloading">Reading partition status…</string>
+    <string name="rom_cancel_check">Cancel inspection</string>
+    <string name="rom_cancel_extract">Cancel extraction</string>
+    <string name="rom_cancel_audit">Cancel file check</string>
+    <string name="rom_verifying">Verifying the entire payload.bin file… %1$d%%</string>
+    <string name="rom_removed">Extracted partitions removed. Existing VMs are unchanged.</string>
+    <string name="rom_cancelled">%1$s cancelled. Existing images are unchanged.</string>
+    <string name="rom_failed">%1$s failed. %2$s</string>
+    <string name="rom_check_access">Check file permissions, file integrity and available space.</string>
+    <string name="rom_pick">Inspect a ROM package</string>
+    <string name="rom_verify">Also verify the entire payload.bin file (slower)</string>
+    <string name="rom_storage_error">Cannot read extracted partitions. Extraction and removal are paused.</string>
+    <string name="rom_retry">Reload partitions</string>
+    <string name="rom_saved">System partitions extracted · %1$s</string>
+    <string name="rom_pinned">Matches Android 17 DP11. OpenAVM checks the image again at startup. Apps and data are kept separately when you remove these partitions. Extract the same image again to reuse them.</string>
+    <string name="rom_switch">Switch to ROM instance</string>
+    <string name="rom_unsupported">Saved separately. This engine cannot boot these partitions. The vendor signature has not been verified. Your existing GSI is unchanged.</string>
+    <string name="rom_inspect_files">Check system files</string>
+    <string name="rom_inspect_explain">The check uses up to 16 GiB to unpack system files temporarily. OpenAVM removes them afterward. The VM stays off.</string>
+    <string name="rom_discard">Remove extracted partitions</string>
+    <string name="rom_extract_explain">Extracted partitions use up to about %1$s. They are stored separately and do not replace your GSI. The experimental engine can boot only the supported single-partition DP11 image.</string>
+    <string name="rom_extract_button">Extract system partitions</string>
+    <string name="rom_remove_first">Remove the previously extracted partitions before extracting a new package.</string>
+    <string name="rom_help">Inspect an OTA ZIP or payload.bin from HyperOS or another system in read-only mode. Existing images stay in place.</string>
+    <string name="rom_remove_title">Remove extracted partitions?</string>
+    <string name="rom_remove_body">This deletes %1$s (%2$s total). The original ROM package, existing GSI and VM data will be kept.</string>
+    <string name="rom_remove_confirm">Remove</string>
+</resources>

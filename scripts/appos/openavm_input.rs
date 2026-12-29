@@ -6,7 +6,8 @@ use super::{connect, send_header, InputBatches};
 use crate::evdev::{self, Event, Input};
 use crate::gfxwire::{self, Header, Record};
 use std::io::Read;
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::{Arc, OnceLock};
 
 #[path = "openavm_input_rules.rs"]
@@ -14,9 +15,9 @@ mod rules;
 pub(crate) use rules::PREFIX;
 
 // Each instance owns a kernel process. No second listener or guest-visible fd.
-static DISPLAY: OnceLock<UnixStream> = OnceLock::new();
+static DISPLAY: OnceLock<(UnixStream, UnixDatagram)> = OnceLock::new();
 
-pub(crate) fn display() -> Option<&'static UnixStream> {
+pub(crate) fn display() -> Option<&'static (UnixStream, UnixDatagram)> {
     DISPLAY.get()
 }
 
@@ -30,9 +31,15 @@ pub(crate) fn attach(input: &Arc<Input>, name: &str) -> Result<(), String> {
         kind: gfxwire::KIND_CONTROL,
         arg: u64::from(std::process::id()),
     };
-    send_header(&stream, header, None).map_err(|e| format!("header errno {e}"))?;
+    // Reuse gfxhost's SCM_RIGHTS handshake. NDK buffer handles must be
+    // received as whole messages, separately from the evdev byte stream.
+    let (buffers, peer) = UnixDatagram::pair().map_err(|e| format!("buffer socket: {e}"))?;
+    send_header(&stream, header, Some(peer.as_raw_fd()))
+        .map_err(|e| format!("header errno {e}"))?;
     let display = stream.try_clone().map_err(|e| format!("display fd: {e}"))?;
-    DISPLAY.set(display).map_err(|_| "display already bound")?;
+    DISPLAY
+        .set((display, buffers))
+        .map_err(|_| "display already bound")?;
     let input = Arc::clone(input);
     std::thread::Builder::new()
         .name("openavm-touch".into())

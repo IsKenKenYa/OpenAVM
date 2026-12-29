@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -35,6 +36,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import org.json.JSONException
 import org.json.JSONObject
+import org.openavm.R
+import kotlin.math.round
 
 internal data class UserspaceState(
     val running: Boolean = false,
@@ -47,6 +50,13 @@ internal data class UserspaceState(
 ) {
     // Technical checks belong in diagnostics, even after the guest stops.
     val homeMessage: String get() = if (running) "" else error.ifBlank { notice }
+}
+
+@Composable
+internal fun AppOsFrameCap.displayLabel(peakHz: Float): String = when {
+    this != AppOsFrameCap.DISPLAY -> stringResource(R.string.start_rate_fps, fps)
+    peakHz.isFinite() && peakHz > 0f -> stringResource(R.string.start_rate_hz, round(peakHz).toInt())
+    else -> stringResource(R.string.start_rate_auto)
 }
 
 @Composable
@@ -73,26 +83,26 @@ internal fun RunOptions(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Switch(checked = fitScreen, onCheckedChange = null, enabled = !busy)
-                Text("适应手机屏幕", modifier = Modifier.weight(1f).padding(start = 10.dp))
+                Text(stringResource(R.string.start_fit), modifier = Modifier.weight(1f).padding(start = 10.dp))
                 Text(
-                    "${screen.width} × ${screen.height}",
+                    stringResource(R.string.start_resolution, screen.width, screen.height),
                     style = type.labelLarge,
                     color = colors.onSurfaceVariant,
                 )
             }
             Column {
-                Text("当前实例的画面帧率", style = type.titleSmall)
+                Text(stringResource(R.string.start_rate), style = type.titleSmall)
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (cap in AppOsFrameCap.entries.filter { it.fps <= peakHz + 0.5f }) {
                         FilterChip(
                             selected = frameCap == cap,
                             onClick = { onFrameCap(cap) },
                             enabled = !busy,
-                            label = { Text(cap.label(peakHz)) },
+                            label = { Text(cap.displayLabel(peakHz)) },
                         )
                     }
                 }
-                Text("跟随屏幕会请求当前分辨率的最高刷新率。固定档限制传输帧率。实际帧率取决于系统和应用。", style = type.bodySmall, color = colors.onSurfaceVariant)
+                Text(stringResource(R.string.start_rate_help), style = type.bodySmall, color = colors.onSurfaceVariant)
             }
             if (network) Row(
                 modifier = Modifier.fillMaxWidth().toggleable(
@@ -102,7 +112,7 @@ internal fun RunOptions(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Switch(checked = regionalProbe, onCheckedChange = null, enabled = !busy)
-                Text("使用中国大陆网络检测地址（gstatic.cn）", modifier = Modifier.padding(start = 10.dp))
+                Text(stringResource(R.string.start_region), modifier = Modifier.padding(start = 10.dp))
             }
             Row(
                 modifier = Modifier.fillMaxWidth().toggleable(
@@ -112,13 +122,13 @@ internal fun RunOptions(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Switch(checked = trimCached, onCheckedChange = null, enabled = !busy)
-                Text("本次启动后释放虚拟机缓存进程", modifier = Modifier.padding(start = 10.dp))
+                Text(stringResource(R.string.start_trim), modifier = Modifier.padding(start = 10.dp))
             }
             if (trimCached) Text(
-                "仅普通启动生效。清理后，虚拟机里的后台应用可能重新加载。",
+                stringResource(R.string.start_trim_help),
                 style = type.bodySmall,
             )
-            Text("首次准备需要 5 GiB 可用空间。切到后台、设备过热或连接中断会停止系统。低帧率回退最长 120 秒。", style = type.bodySmall, color = colors.onSurfaceVariant)
+            Text(stringResource(R.string.start_limits), style = type.bodySmall, color = colors.onSurfaceVariant)
             GuestStorageDetails(busy)
         }
     }
@@ -146,15 +156,15 @@ internal fun UserspaceCard(
             modifier = Modifier.padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("系统启动检查", style = type.titleLarge)
-            if (fromOta) Text("切回 GSI 实例可运行启动检查。", style = type.bodyMedium)
-            else if (!available) Text("请先导入 GSI 镜像。", style = type.bodyMedium)
+            Text(stringResource(R.string.start_check), style = type.titleLarge)
+            if (fromOta) Text(stringResource(R.string.start_check_gsi), style = type.bodyMedium)
+            else if (!available) Text(stringResource(R.string.start_check_missing), style = type.bodyMedium)
             if (state.nativeStatus.isNotBlank()) {
                 Text(state.nativeStatus, style = type.bodyMedium)
             }
             if (state.running) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Button(onClick = onCancel) { Text("停止检查") }
+                Button(onClick = onCancel) { Text(stringResource(R.string.start_check_stop)) }
             }
             if (state.running && state.progress.isNotBlank()) {
                 Text(state.progress.take(256), style = type.labelLarge, color = colors.primary,
@@ -170,7 +180,7 @@ internal fun UserspaceCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Checkbox(checked = includePolicy, onCheckedChange = null, enabled = !busy)
-                    Text("附加检查 · 编译平台 SELinux 策略（最多 ${GuestPolicy.MAX_MINUTES} 分钟）", style = type.bodyMedium)
+                    Text(stringResource(R.string.start_check_policy, GuestPolicy.MAX_MINUTES), style = type.bodyMedium)
                 }
             }
             if (!state.running && !fromOta) Button(
@@ -178,7 +188,7 @@ internal fun UserspaceCard(
                 onClick = { onStart(includePolicy, false) },
                 enabled = available && !busy,
             ) {
-                Text("运行 GSI 启动检查")
+                Text(stringResource(R.string.start_check_run))
             }
             if (!state.running && !fromOta && available && LocalContext.current.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
                 OutlinedButton(
@@ -186,11 +196,11 @@ internal fun UserspaceCard(
                     onClick = { onStart(includePolicy, true) },
                     enabled = !busy,
                 ) {
-                    Text("含图形服务检查")
+                    Text(stringResource(R.string.start_check_graphics))
                 }
             }
             if (state.graphics.isNotBlank()) {
-                Text("图形检查结果", style = type.titleMedium)
+                Text(stringResource(R.string.start_check_result), style = type.titleMedium)
                 Text(state.graphics, style = type.bodyMedium,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
@@ -199,7 +209,7 @@ internal fun UserspaceCard(
             }
             if (state.result.isNotBlank()) {
                 TextButton(onClick = { showDetails = !showDetails }) {
-                    Text(if (showDetails) "收起诊断详情" else "查看诊断详情")
+                    Text(stringResource(if (showDetails) R.string.start_check_hide else R.string.start_check_show))
                 }
                 if (showDetails) Text(state.result.take(8192), style = type.bodyMedium)
             }

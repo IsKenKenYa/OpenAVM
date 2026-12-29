@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="rom_check">检查</string>
+    <string name="rom_extract">提取</string>
+    <string name="rom_audit">文件检查</string>
+    <string name="rom_remove">移除</string>
+    <string name="rom_reload">读取</string>
+    <string name="rom_checking">正在检查分区清单…</string>
+    <string name="rom_extracting">正在核对卡刷包与可用空间…</string>
+    <string name="rom_auditing">正在校验分区并检查系统文件和 APEX，可能需要几分钟…</string>
+    <string name="rom_removing">正在移除已提取的分区…</string>
+    <string name="rom_reloading">正在读取分区状态…</string>
+    <string name="rom_cancel_check">取消检查</string>
+    <string name="rom_cancel_extract">取消提取</string>
+    <string name="rom_cancel_audit">取消文件检查</string>
+    <string name="rom_verifying">正在校验 payload.bin 全文… %1$d%%</string>
+    <string name="rom_removed">已移除提取的分区。现有虚拟机未更改。</string>
+    <string name="rom_cancelled">已取消%1$s，现有镜像未更改。</string>
+    <string name="rom_failed">%1$s失败。%2$s</string>
+    <string name="rom_check_access">请检查文件访问权限、完整性与可用空间。</string>
+    <string name="rom_pick">检查 ROM 卡刷包</string>
+    <string name="rom_verify">同时校验完整 payload.bin（较慢）</string>
+    <string name="rom_storage_error">无法读取已提取的分区，已暂停提取和移除。</string>
+    <string name="rom_retry">重新读取分区</string>
+    <string name="rom_saved">系统分区已提取 · %1$s</string>
+    <string name="rom_pinned">匹配 Android 17 DP11。启动时会复核镜像。应用和数据独立保存，移除分区后仍保留，重新提取同一镜像可复用。</string>
+    <string name="rom_switch">切换到卡刷包实例</string>
+    <string name="rom_unsupported">已单独保存，当前引擎不支持启动这组分区。未验证厂商签名，现有 GSI 未更改。</string>
+    <string name="rom_inspect_files">检查系统文件</string>
+    <string name="rom_inspect_explain">检查时会临时展开系统文件，最多使用 16 GiB。完成后清理，不启动虚拟机。</string>
+    <string name="rom_discard">移除已提取的分区</string>
+    <string name="rom_extract_explain">提取的分区最多约 %1$s，单独保存，不会替换 GSI。仅已适配的单分区 DP11 可在实验引擎中启动。</string>
+    <string name="rom_extract_button">提取系统分区</string>
+    <string name="rom_remove_first">请先移除上次提取的分区，再提取新包。</string>
+    <string name="rom_help">只读检查 HyperOS 等系统的 OTA ZIP 或 payload.bin，不会替换现有镜像。</string>
+    <string name="rom_remove_title">移除已提取的分区？</string>
+    <string name="rom_remove_body">将删除 %1$s，共 %2$s。原卡刷包、现有 GSI 和虚拟机数据均保留。</string>
+    <string name="rom_remove_confirm">确认移除</string>
+</resources>

@@ -19,6 +19,9 @@ val appOsBuild = providers.gradleProperty("openavmAppOs").orNull?.let { id ->
     }
 }
 
+val gfxProbe = providers.gradleProperty("openavmGfxProbe").orNull == "true"
+require(!gfxProbe || appOsBuild != null) { "The graphics probe needs the debug AppOS runtime" }
+
 android {
     namespace = "org.openavm"
     compileSdk {
@@ -67,6 +70,16 @@ android {
         sourceSets.getByName("debug").apply {
             jniLibs.directories.add(appos.resolve("jniLibs").absolutePath)
             assets.directories.add(appos.resolve("assets").absolutePath)
+            if (gfxProbe) {
+                val probe = rootProject.file("../target/appos/gfx-probe")
+                for (file in listOf("jniLibs/arm64-v8a/libgfxstream_backend.so",
+                    "jniLibs/arm64-v8a/libapposgfx.so", "jniLibs/arm64-v8a/libopenavm_gfx_smoke.so",
+                    "assets/openavm-licenses/appos-graphics-bom.tsv", "assets/openavm-licenses/appos-graphics.txt")) {
+                    require(probe.resolve(file).let { it.isFile && it.length() > 0 }) { "Missing graphics probe file: $file" }
+                }
+                jniLibs.directories.add(probe.resolve("jniLibs").absolutePath)
+                assets.directories.add(probe.resolve("assets").absolutePath)
+            }
         }
     }
 
@@ -83,6 +96,10 @@ androidComponents {
         if (appOsBuild != null) {
             variant.packaging.jniLibs.useLegacyPackaging.set(true)
             variant.packaging.jniLibs.keepDebugSymbols.add("**/libappos*.so")
+            if (gfxProbe) {
+                variant.packaging.jniLibs.keepDebugSymbols.add("**/libgfxstream_backend.so")
+                variant.packaging.jniLibs.keepDebugSymbols.add("**/libopenavm_gfx_smoke.so")
+            }
         }
     }
 }

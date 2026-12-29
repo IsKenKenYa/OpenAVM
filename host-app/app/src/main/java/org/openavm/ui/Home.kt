@@ -2,6 +2,7 @@
 package org.openavm.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -16,6 +17,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -28,9 +30,11 @@ import org.openavm.R
 import org.openavm.userspace.AppOsFrameCap
 import org.openavm.userspace.AppOsScreen
 import org.openavm.userspace.UserspaceState
+import org.openavm.userspace.displayLabel
 
-internal enum class HomePage(val title: String) {
-    HOME("OpenAVM"), IMAGES("系统镜像"), OPTIONS("显示与性能"), DIAGNOSTICS("运行诊断")
+internal enum class HomePage(@StringRes val titleRes: Int) {
+    HOME(R.string.start_page_home), IMAGES(R.string.start_page_images),
+    OPTIONS(R.string.start_page_options), DIAGNOSTICS(R.string.start_page_diagnostics)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,17 +45,17 @@ internal fun HomeBar(page: HomePage, navigate: (HomePage) -> Unit) {
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         title = {
-            Text(page.title, fontWeight = FontWeight.Bold, letterSpacing = if (home) (-0.9).sp else 0.sp,
+            Text(stringResource(page.titleRes), fontWeight = FontWeight.Bold, letterSpacing = if (home) (-0.9).sp else 0.sp,
                 style = if (home) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleLarge)
         },
         navigationIcon = {
             if (!home) IconButton(onClick = { navigate(HomePage.HOME) }) {
-                Icon(painterResource(R.drawable.ic_arrow_back), "返回首页")
+                Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.start_back_home))
             }
         },
         actions = {
             if (home) FilledTonalIconButton(onClick = { navigate(HomePage.DIAGNOSTICS) }) {
-                Icon(painterResource(R.drawable.ic_terminal), "运行诊断")
+                Icon(painterResource(R.drawable.ic_terminal), stringResource(R.string.start_page_diagnostics))
             }
         },
     )
@@ -73,19 +77,19 @@ internal fun SystemCard(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Surface(color = Color.White.copy(alpha = .62f), shape = CircleShape, contentColor = ink) {
-                        Text(when {
-                            state.running -> "运行中"
-                            !imported -> "尚未导入"
-                            fromOta -> "卡刷包实例"
-                            else -> "GSI 实例"
-                        }, Modifier.padding(horizontal = 12.dp, vertical = 5.dp), style = type.labelLarge)
+                        Text(stringResource(when {
+                            state.running -> R.string.start_running
+                            !imported -> R.string.start_no_image
+                            fromOta -> R.string.start_ota
+                            else -> R.string.start_gsi
+                        }), Modifier.padding(horizontal = 12.dp, vertical = 5.dp), style = type.labelLarge)
                     }
                     Text(title, style = type.headlineLarge, fontWeight = FontWeight.Bold, letterSpacing = (-1).sp)
-                    Text(when {
-                        !imported -> "选择 GSI 或 ROM 卡刷包"
-                        !native -> "当前版本仅提供启动检查"
-                        else -> "原生 ARM64  ·  实验版"
-                    }, style = type.bodyMedium)
+                    Text(stringResource(when {
+                        !imported -> R.string.start_choose_image
+                        !native -> R.string.start_checks_only
+                        else -> R.string.start_arm64
+                    }), style = type.bodyMedium)
                 }
                 // Material 3 Expressive shapes scale independently of the system font.
                 Box(Modifier.size(104.dp), contentAlignment = Alignment.Center) {
@@ -121,12 +125,12 @@ internal fun SystemCard(
                     else -> R.drawable.ic_play
                 }), null)
                 Spacer(Modifier.width(8.dp))
-                Text(when {
-                    state.running -> "停止"
-                    !imported -> "导入系统"
-                    !native -> "打开运行诊断"
-                    else -> "启动系统"
-                }, style = type.titleMedium)
+                Text(stringResource(when {
+                    state.running -> R.string.start_stop
+                    !imported -> R.string.start_import
+                    !native -> R.string.start_diagnostics
+                    else -> R.string.start_launch
+                }), style = type.titleMedium)
             }
         }
     }
@@ -147,7 +151,7 @@ internal fun HomeActions(
         ) {
             Icon(painterResource(R.drawable.ic_install), null)
             Spacer(Modifier.width(8.dp))
-            Text("安装应用", style = type.titleMedium)
+            Text(stringResource(R.string.start_install), style = type.titleMedium)
         }
         FilledTonalButton(
             onClick = { navigate(HomePage.IMAGES) }, modifier = Modifier.weight(1f).heightIn(min = 60.dp),
@@ -155,28 +159,33 @@ internal fun HomeActions(
         ) {
             Icon(painterResource(R.drawable.ic_import), null)
             Spacer(Modifier.width(8.dp))
-            Text("导入系统", style = type.titleMedium)
+            Text(stringResource(R.string.start_import), style = type.titleMedium)
         }
     }
-    Text("启动选项", Modifier.padding(start = 6.dp, top = 8.dp), style = type.titleMedium, color = colors.primary)
+    Text(stringResource(R.string.start_options), Modifier.padding(start = 6.dp, top = 8.dp), style = type.titleMedium, color = colors.primary)
     Surface(shape = MaterialTheme.shapes.extraLarge, color = colors.surfaceContainerLowest) {
         Column {
             val items = ListItemDefaults.colors(containerColor = Color.Transparent)
             ListItem(
                 modifier = Modifier.clickable { navigate(HomePage.OPTIONS) },
                 colors = items,
-                supportingContent = { Text("${screen.width} × ${screen.height}   ·   ${frameCap.label(peakHz)}") },
+                supportingContent = {
+                    val size = stringResource(R.string.start_resolution, screen.width, screen.height)
+                    Text(stringResource(R.string.start_display_summary, size, frameCap.displayLabel(peakHz)))
+                },
                 leadingContent = { Icon(painterResource(R.drawable.ic_tune), null) },
                 trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), null) },
-            ) { Text("显示与性能") }
+            ) { Text(stringResource(R.string.start_page_options)) }
             HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp), color = colors.surfaceContainerHigh)
             ListItem(
                 modifier = Modifier.toggleable(value = network, enabled = !busy, role = Role.Switch, onValueChange = onNetwork),
                 colors = items,
-                supportingContent = { Text(if (network) "允许可信应用访问公网 80、443 端口，可能产生流量费用。" else "仅对下一次普通启动生效") },
+                supportingContent = {
+                    Text(stringResource(if (network) R.string.start_network_on else R.string.start_network_off))
+                },
                 leadingContent = { Icon(painterResource(R.drawable.ic_branch), null) },
                 trailingContent = { Switch(checked = network, onCheckedChange = null, enabled = !busy) },
-            ) { Text("本次联网") }
+            ) { Text(stringResource(R.string.start_network)) }
         }
     }
 }

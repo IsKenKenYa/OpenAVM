@@ -21,7 +21,8 @@ pub(super) fn lower(input: Vec<u8>) -> Result<Vec<u8>, i64> {
         return Err(INVALID);
     }
     let is_packet = |op| matches!(op, 0x20 | 0x28 | 0x30 | 0x40 | 0x48 | 0x50);
-    if !input.chunks_exact(8).any(|w| is_packet(w[0])) {
+    let is_func = |w: &[u8]| w[0] == 0x18 && w[1] >> 4 == 4;
+    if !input.chunks_exact(8).any(|w| is_packet(w[0]) || is_func(w)) {
         return Ok(input);
     }
     let mut positions = Vec::with_capacity(input.len() / 8);
@@ -52,8 +53,10 @@ pub(super) fn lower(input: Vec<u8>) -> Result<Vec<u8>, i64> {
             out.extend(word(0xb4, 0, 0, 0));
             out.extend(word(0x95, 0, 0, 0));
         } else {
-            if matches!(w[0] & 7, 5 | 6) && w[0] != 0x95 && !(w[0] == 0x85 && w[1] == 0) {
-                let wide = matches!(w[0], 0x06 | 0x85);
+            if is_func(w)
+                || (matches!(w[0] & 7, 5 | 6) && w[0] != 0x95 && !(w[0] == 0x85 && w[1] == 0))
+            {
+                let wide = is_func(w) || matches!(w[0], 0x06 | 0x85);
                 let displacement = if wide {
                     imm(w)
                 } else {
@@ -71,9 +74,18 @@ pub(super) fn lower(input: Vec<u8>) -> Result<Vec<u8>, i64> {
         }
     }
     for (pc, target, wide) in branches {
-        let delta = *positions.get(target).ok_or(INVALID)? as i32 - pc as i32 - 1;
+        let dest = *positions.get(target).ok_or(INVALID)?;
+        let delta = dest as i32 - pc as i32 - 1;
         let i = pc * 8;
-        if wide {
+        if is_func(&out[i..]) {
+            // A non-executable image carries an instruction index, never a
+            // pointer. The upper half of an LDDW is not a valid entry point.
+            if out[dest * 8] == 0 {
+                return Err(INVALID);
+            }
+            out[i + 1] &= 15;
+            out[i + 4..i + 8].copy_from_slice(&(dest as u32).to_le_bytes());
+        } else if wide {
             out[i + 4..i + 8].copy_from_slice(&delta.to_le_bytes());
         } else {
             out[i + 2..i + 4]
@@ -86,6 +98,26 @@ pub(super) fn lower(input: Vec<u8>) -> Result<Vec<u8>, i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_reference_uses_relocated_instruction_index() -> Result<(), i64> {
+        let code = |offset| {
+            [
+                word(0x18, 0x42, 0, offset),
+                [0; 8],
+                word(0x30, 0, 0, 0),
+                word(0x95, 0, 0, 0),
+            ]
+            .concat()
+        };
+        let out = lower(code(2))?;
+        // Two LDDW words and seven instructions for the absolute packet read.
+        assert_eq!(out[..8], word(0x18, 2, 0, 9));
+        for invalid in [0, 3, -2, i32::MAX] {
+            assert_eq!(lower(code(invalid)), Err(INVALID));
+        }
+        Ok(())
+    }
 
     #[test]
     fn abs_and_ind_fix_forward_backward_and_local_calls() -> Result<(), i64> {

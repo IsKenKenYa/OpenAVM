@@ -10,6 +10,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.system.ErrnoException
@@ -19,6 +20,7 @@ import android.system.StructPollfd
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
@@ -83,7 +85,8 @@ private suspend fun LocalSocket.transfer(bytes: ByteArray, write: Boolean) {
     while (done < bytes.size) {
         awaitAppOsFd(fd, if (write) OsConstants.POLLOUT else OsConstants.POLLIN, deadline)
         val n = if (write) Os.write(fd, bytes, done, bytes.size - done)
-        else Os.read(fd, bytes, done, bytes.size - done)
+        // LocalSocket reads SCM_RIGHTS alongside the authenticated hello.
+        else inputStream.read(bytes, done, bytes.size - done)
         if (n <= 0) throw IOException("Touch socket EOF")
         done += n
     }
@@ -92,7 +95,7 @@ private suspend fun LocalSocket.transfer(bytes: ByteArray, write: Boolean) {
 private suspend fun LocalSocket.exchange(
     runId: String,
     onInput: ((AppOsInput?) -> Unit)?,
-    onDisplay: ((String, Bitmap?) -> Unit)?,
+    onDisplay: ((String, Bitmap, AppOsFramePath) -> Unit)?,
     screen: AppOsScreen,
 ) {
     val peer = peerCredentials
@@ -101,23 +104,42 @@ private suspend fun LocalSocket.exchange(
     val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
     Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
     val header = ByteArray(16)
-    transfer(header, write = false)
-    if (!validAppOsInputPeer(header, peer.pid, peer.uid, Process.myUid())) {
-        throw IOException("Invalid touch header")
+    val buffers = try {
+        transfer(header, write = false)
+        val files = ancillaryFileDescriptors.orEmpty()
+        try {
+            if (!validAppOsInputPeer(header, peer.pid, peer.uid, Process.myUid()) || files.size > 1) {
+                throw IOException("Invalid touch header")
+            }
+            files.singleOrNull()?.let { file ->
+                if (!OsConstants.S_ISSOCK(Os.fstat(file).st_mode)) {
+                    throw IOException("Invalid Guest buffer channel")
+                }
+                Os.fcntlInt(file, OsConstants.F_SETFL, OsConstants.O_NONBLOCK)
+                ParcelFileDescriptor.dup(file)
+            }
+        } finally {
+            files.forEach(Os::close)
+        }
+    } finally {
+        // Also dispose of a descriptor attached to an incomplete hello.
+        ancillaryFileDescriptors?.forEach(Os::close)
     }
     // One reader and one writer share only this authenticated, non-blocking fd.
-    coroutineScope {
-        val input = onInput?.let { AppOsInput(runId, screen) }
-        val display = onDisplay?.let { launch { receiveAppOsDisplay(fd, runId, screen, input, it) } }
-        if (onInput == null || input == null) return@coroutineScope
-        try {
-            withContext(Dispatchers.Main.immediate) { onInput(input) }
-            while (true) transfer(input.nextBatch() ?: break, write = true)
-        } finally {
-            display?.cancel()
-            withContext(NonCancellable + Dispatchers.Main.immediate) {
-                input.stop()
-                onInput(null)
+    buffers.use {
+        coroutineScope {
+            val input = onInput?.let { AppOsInput(runId, screen) }
+            val display = onDisplay?.let { launch { receiveAppOsDisplay(fd, buffers, runId, screen, input, it) } }
+            if (onInput == null || input == null) return@coroutineScope
+            try {
+                withContext(Dispatchers.Main.immediate) { onInput(input) }
+                while (true) transfer(input.nextBatch() ?: break, write = true)
+            } finally {
+                display?.cancel()
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    input.stop()
+                    onInput(null)
+                }
             }
         }
     }
@@ -128,7 +150,7 @@ internal suspend fun <T> withAppOsInput(
     builder: ProcessBuilder,
     runId: String,
     onInput: ((AppOsInput?) -> Unit)?,
-    onDisplay: ((String, Bitmap?) -> Unit)? = null,
+    onDisplay: ((String, Bitmap, AppOsFramePath) -> Unit)? = null,
     screen: AppOsScreen = AppOsScreen.LEGACY,
     run: suspend () -> T,
 ): T {
@@ -256,10 +278,24 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
     private var stopped = false
     private var lastPowerKey: Long? = null
     private var blackFrame: Bitmap? = null
+    // SurfaceView reuses its Surface object after destruction. Compare the
+    // attachment itself, so a late frame cannot hide a newer fallback view.
+    internal class Attachment(val surface: Surface)
+    @Volatile internal var displaySurface: Attachment? = null
+        private set
 
-    internal fun onFrame(image: Bitmap, black: Boolean) {
+    fun attachSurface(surface: Surface): AutoCloseable {
         check(Looper.myLooper() == Looper.getMainLooper())
+        val current = Attachment(surface)
+        if (!stopped) displaySurface = current
+        return AutoCloseable { if (displaySurface === current) displaySurface = null }
+    }
+
+    internal fun onFrame(image: Bitmap, black: Boolean, surface: Attachment? = null) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (surface != null && surface !== displaySurface) return
         blackFrame = if (!stopped && black) image else null
+        binding?.view?.imageAlpha = if (surface != null) 0 else 255
     }
 
     fun keyTap(frameRunId: String, key: GuestKey) {
@@ -278,6 +314,7 @@ internal class AppOsInput(private val runId: String, private val screen: AppOsSc
     internal fun stop() {
         check(Looper.myLooper() == Looper.getMainLooper())
         stopped = true
+        displaySurface = null
         blackFrame = null
         binding?.close()
         pending.cancel()

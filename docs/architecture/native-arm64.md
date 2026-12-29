@@ -71,6 +71,15 @@ AppOS 依据已缓存的上游归档核对，SHA-256 与[登记值](../../THIRD_
 
 ### Guest 的 BPF 引导
 
+#### PPG-AN00 · DP11 · 2026-12-29
+
+- 原版入口在 6.6.139 的第二阶段因 `property_service_for_system` 的 `fchmodat` 返回 EACCES 触发 `InitFatalReboot`。外层看到的 137 也可能来自 Guest 自己的重启。[加载器补丁](../../scripts/appos/fchmodat2.patch)在虚拟文件系统生效时复用 AppOS 的 `sys_no_walk`。DP11 Bionic 收到 ENOSYS 后用已有的 `openat` 和 `fchmod` 完成不跟随符号链接的操作。未改变宿主权限。
+- 该机实测内核为 `6.6.139-android15-8-g160d27909d27-abogki586174352-4k`。只在型号、内核、页大小和 GSI 版本同时匹配时复用已验证的两项配置 `CONFIG_ARM64_4K_PAGES=y` 与 `CONFIG_VMAP_STACK=y`。
+- 同一 Tethering APEX 在该机选择 `dscpPolicy@funcs.o` 与 `netd@funcs.o`。前者的函数引用经现有指令重定位表转换为有界索引，仅供 uBPF 翻译为不可执行的诊断数据。没有增加回调执行器或启动宿主 BPF。修复后在单独引导中记录到 `bpfloader` 退出 0，随后 `netd1shot` 遇到不支持的 socket 程序。
+- [套接字回归](../../scripts/appos/ubpf-socket-test.c)现在依次输入原始 `netd.o` 和 `netd@funcs.o`。后者 SHA-256 为 `8451fd850fbc785811b0fea6bddf16fdae9f48608a09f9c319ed290b0640b8b3`。只对六个已核对长度、map 引用和摘要的程序使用上游解释器。两种布局共用相同的读清、长度、UID、TCP 状态和 PID 检查。离线回归不覆盖 Android 网络连通性。
+
+#### V2417A · 先前的引导记录
+
 - 同一个 Tethering APEX 内，原版 `netbpfload` 起初看到对象所在设备为 65027，`/proc/self/exe` 为 65103，触发 SIGABRT。后者来自保存 blob 的文件系统。[执行时保留镜像索引号与挂载设备号](../../scripts/appos/exe-identity.patch)后，跟随该链接的 stat/statx 使用 Guest 设备号与 inode。没有修改加载器的同设备检查。Vendor 同时采用 ARM64 配置和 AOSP 的 2 GiB ART 堆参数，确认 init 导入 `init.zygote64.rc`。
 - 上游 AppOS 的虚拟 BPF 对象没有 JIT 图像。原版加载器因 JIT 长度为零而退出 38。调试内核现用 [uBPF](https://github.com/iovisor/ubpf) 为两个 Guest 启动域中具有相应虚拟能力的 root 加载器编译。把 map fd 转成持有的 Guest map 句柄，保留真实的输入和 ARM64 输出及其长度，输出不可执行。首次生成 20 份后遇到 netd.o 的旧式 `LD IND H`。[兼容层](../../scripts/appos/legacy_packet.rs)转换旧式读取并重定位跳转后，真机记录 44 次编译，`netbpfload` 完成并移交 `uprobestatsbpfload`。这个次数包含探测和重复编译，与 44 个 APEX 无关。未把程序加载到宿主，未验证虚拟网卡、流量统计或网络过滤。
 - 早期两次移交后 `bpfloader` 返回 1。Bionic 打开 `/proc/self/exe` 后通过 fd 读到带版本号的 APEX 路径，选错 linkerconfig，无法从模块私有目录加载 `libbpf_trimmed_uprobestats.so`。[执行文件身份修复](../../scripts/appos/exe-identity.patch)让 AppOS 在 exec 后保留原挂载及索引记录，通过原来的挂载打开同一个文件。原镜像与动态库均未改动。

@@ -1,0 +1,16 @@
+--- a/loader/shim/dispatch.c
++++ b/loader/shim/dispatch.c
+@@ -87,3 +87,4 @@
+     SHIM_TRAP_IF_EQ(__NR_setsockopt,2,33),      /* SO_RCVBUFFORCE */
++    __NR_fchmodat2,
+     __NR_openat2,__NR_open_tree,__NR_move_mount,__NR_fsopen,__NR_fsconfig,__NR_fsmount,__NR_fspick,
+     __NR_mount_setattr,__NR_name_to_handle_at,__NR_open_by_handle_at,
+--- a/loader/shim/fsops.c
++++ b/loader/shim/fsops.c
+@@ -1323,3 +1323,6 @@
+     {__NR_getpeername,sys_sockname},
++    /* Keep Guest paths out of the host namespace on Linux 6.6+. Bionic
++     * handles AT_SYMLINK_NOFOLLOW via its existing openat/fchmod fallback. */
++    {__NR_fchmodat2,sys_no_walk},
+     {__NR_openat2,sys_no_walk},
+     {__NR_open_tree,sys_no_walk},

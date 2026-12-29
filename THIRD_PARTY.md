@@ -1,5 +1,7 @@
 # 第三方开源组件与许可证登记
 
+2026-12-29 的 [PPG-AN00 适配](docs/architecture/native-arm64.md#ppg-an00--dp11--2026-12-29)继续使用下方登记的 AppOS `534fd482`、IO Visor uBPF `26ef162f` 和 Android 平台的 ImageWriter、SurfaceView。DP11 Tethering 测试输入取自本机导入的镜像，不随项目分发。未新增第三方二进制。
+
 OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其原有版权和许可声明保持不变。以下区分直接依赖与仅供参考的上游项目。保留 [Apache License 2.0 原文](LICENSES/Apache-2.0.txt)。
 
 | 组件 / 规范 | 许可证 | 使用方式 |
@@ -10,7 +12,7 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 | [XZ for Java 1.13](https://tukaani.org/xz/java.html) | [0BSD](https://github.com/tukaani-project/xz-java/tree/v1.13) | Maven Central 的 `org.tukaani:xz:1.13`。使用单流解码和 80 MiB 内存上限，测试字典超限、尾部损坏、截断与拼接流。仅 Java，不装本机 xz 或引入原生动态库。 |
 | [Apache Commons Compress 1.27.1](https://commons.apache.org/proper/commons-compress/) 和 [Commons IO 2.16.1](https://commons.apache.org/proper/commons-io/) | Apache-2.0 | 复用缓存中的 BZip2CompressorInputStream 和 BoundedInputStream。仅使用 BZip2 子集，未引入其他归档格式的可选运行库。两个组件的 [LICENSE 和 NOTICE](host-app/app/src/main/assets/licenses) 取自对应 JAR 的 META-INF，同时随 Debug 和 Release 分发。 |
 | [AOSP NetworkStack 资源接口](https://android.googlesource.com/platform/packages/modules/NetworkStack/+/refs/heads/main/res/values/overlayable.xml) | Apache-2.0 | 已核对 DP11.261030.003 的 com.android.networkstack。可选的 [Guest RRO](scripts/appos/network-overlay) 只给 NetworkStackConfig 提供与该版本 mcc460 资源一致的两个检测地址。使用本地 SDK 37 与 Build Tools 37.0.0 生成无代码 APK。原版网络栈与证书由用户的 GSI 提供。 |
-| `google/gfxstream` | Apache-2.0 | GPU 命令流协议与移动驱动兼容规范参考 |
+| `google/gfxstream` | Apache-2.0 及所含组件各自许可 | GPU 命令流协议参考及独立调试探针的宿主后端，见下文宿主图形构建 |
 | `magma-gpu/rutabaga_gfx` (Kumquat / Broccolini) | BSD-3-Clause / MIT | UDS GPU 路由与进程隔离渲染架构参考 |
 | `erofs/erofs-utils` (`liberofs`) | MIT（`liberofs` 双许可 GPL-2.0+ OR MIT） | 按 MIT 许可路径遵循 EROFS 超级块格式与 `mkfs.erofs` 构建规范 |
 | `serde` / `serde_json` / `sha2` / `thiserror` / `jni` | MIT OR Apache-2.0 | Rust 工作区直接依赖 |
@@ -150,7 +152,9 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 原生桌面显示复用上述 AppOS 快照的 VFS、gfxwire、evdev，以及用户导入的 Android 17 DP11.261030.003 系统中已有的 screenrecord、screencap、cmd、sh 和 toybox。实际程序从实例镜像执行，不从第三方 APK 提取或随宿主分发。主路径使用 [AOSP screenrecord](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/main/cmds/screenrecord/screenrecord.cpp) 的非安全虚拟显示与 [FrameOutput](https://android.googlesource.com/platform/frameworks/av/+/master/cmds/screenrecord/FrameOutput.cpp) 的 RGB888 分帧输出（Apache-2.0）。运行时固定 DP11 的 screenrecord SHA-256 为 `1ffdb1c9fc16b680aa733e80020c7b951ba54511721b77f142e8c1bfcb865a48`。仅参考公开接口，复用原镜像程序，无新增第三方源码或库。回退显示格式按 [AOSP screencap](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/cmds/screencap/screencap.cpp) 核对。独立 [APK 验收样例](scripts/guest-smoke/MainActivity.java) 只使用 Android SDK 平台 API，不引入外部依赖。
 
-[宿主图形构建](scripts/appos/build-gfx.sh)独立编译同一 AppOS 提交的图形入口、JNI 和 [Google gfxstream b09afb62](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/)，完整修订、构建变更、1,550 项编译输入及第三方许可核对见[图形许可清单说明](docs/architecture/appos-graphics.md)。两个库均未打包到 OpenAVM。
+[宿主图形构建](scripts/appos/build-gfx.sh)独立编译同一 AppOS 提交的图形入口、JNI 和 [Google gfxstream b09afb62](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/)，完整修订、构建变更、1,550 项编译输入及第三方许可核对见[图形许可清单说明](docs/architecture/appos-graphics.md)。
+
+**独立 GLES 探针**　[离线调试构建](scripts/appos/build-gfx-probe.sh)复用上述 `libgfxstream_backend.so` 和 `libapposgfx.so`，将同次构建的 `appos-graphics.txt` 和 `appos-graphics-bom.tsv` 一并放入私有调试 APK 的 `assets/openavm-licenses/`。保留上文的 AppOS 许可和 NOTICE。[命令行宿主](scripts/appos/gfx-smoke.c)直接调用后端 C 接口，用 Android NDK AImageReader 读取 [AppOS m3_06_backend.c](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/loader/tests/cases/m3_06_backend.c) 定义的六个颜色采样点。上游测试和 [Guest 探针](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/loader/app/guest/m3_06_probe.c) 均为 Apache-2.0，Copyright 2026 AppOS contributors。[最小补丁](scripts/appos/m3_06-17174557.patch)按 [gfxstream 的 gralloc_cb_bp.h](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/guest/gralloc_cb/include/gralloc_cb_bp.h)（Apache-2.0，Copyright 2011 The Android Open Source Project）更新测试句柄布局与标识。Guest 可执行文件和 Cuttlefish 17174557 的模拟 EGL、GLES、编码器及公共库只用于本机私有缓存，保留同版 Vendor 的 `NOTICE.xml.gz`，逐件核对[大小及 SHA-256 清单](scripts/appos/openavm_egl.rs)。
 
 **Guest SELinux**　编译使用经 SAF 导入的固定 GSI 内的 `secilc`。不将编译器、libsepol 或由用户镜像生成的二进制策略打包进 APK。可选原生调试包在临时源码树应用 [selinuxfs.patch](scripts/appos/selinuxfs.patch)，用同一 [Starnix 适配器](scripts/userspace/policy)的 Rust 库代替 [AppOS 上游](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/ukernel/service/src/selinuxfs.rs) 的无条件放行回复。构建沿用独立锁文件和离线源码摘要，附带 `assets/appos/starnix/` 许可。其覆盖范围见[原生执行记录](docs/architecture/native-arm64.md#v2417a-原生执行结果)。
 

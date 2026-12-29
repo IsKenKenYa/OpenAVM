@@ -31,12 +31,13 @@ struct frame {
     uint32_t pid_entry;
     struct inputs input;
     int error;
-    bool create, stored, has_permission;
+    bool create, stored, has_permission, local_set;
     uint64_t stack[64];
 };
 _Static_assert(sizeof(struct sockopt) == 40, "64-bit bpf_sockopt layout");
 _Static_assert(offsetof(struct sock, state) == 72, "bpf_sock state field");
 _Static_assert(sizeof(struct inputs) == 72, "Rust socket ABI");
+_Static_assert(UBPF_EBPF_LOCAL_FUNCTION_STACK_SIZE + sizeof(uint32_t) <= 512, "netd local key");
 
 static bool valid(unsigned id, const struct ubpf_vm *vm) {
     (void)vm;
@@ -56,9 +57,13 @@ static uint64_t helper(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t 
     const uintptr_t ctx = (uintptr_t)&f->ctx;
     switch (id) {
     case 1: { // map_lookup_elem, caller's permission chunk or Guest netd PID
-        if (b != (uintptr_t)(f->stack + 64) - sizeof(uint32_t)) break;
+        // netd@funcs.o looks up the PID inside setsockopt_tcp_android_l4s.
+        // Accept only that exact key slot in its uBPF local stack frame.
+        const uint8_t *end = (const uint8_t *)f->stack + sizeof(f->stack);
+        if (f->local_set) end -= UBPF_EBPF_LOCAL_FUNCTION_STACK_SIZE;
+        if (b != (uintptr_t)(end - sizeof(uint32_t))) break;
         uint32_t key;
-        memcpy(&key, (uint8_t *)f->stack + sizeof(f->stack) - sizeof(key), sizeof(key));
+        memcpy(&key, end - sizeof(key), sizeof(key));
         if (!f->create) {
             if (a != in->pid_map || key || in->level != 6) break;
             return in->netd_pid ? (uintptr_t)&f->pid_entry : 0;
@@ -97,15 +102,16 @@ int openavm_ubpf_socket(const uint8_t *code, uint32_t size, const struct inputs 
     f.sk = (struct sock){0, in->family, in->type, in->protocol};
     f.sk.state = in->state;
     f.create = !out;
-    const bool setting = size == 1632;
+    f.local_set = size == 1592;
+    const bool setting = size == 1632 || f.local_set;
     const int width = in->level == 6 ? 1 : 8;
     if (f.create) {
-        if (!storage || size != 576) return EINVAL;
+        if (!storage || (size != 576 && size != 544)) return EINVAL;
         f.ctx.create = f.sk;
         f.has_permission = permissions != NULL;
         if (permissions) memcpy(f.permission, permissions, sizeof(f.permission));
     } else {
-        if (len < 0 || (setting ? in->level != 6 : size != 864)) return EINVAL;
+        if (len < 0 || (setting ? in->level != 6 : (size != 864 && size != 752))) return EINVAL;
         if (in->level != 1 && (in->level != 6 || in->type != 1 || in->protocol != 6))
             return ENOPROTOOPT;
         if (setting) f.value = *out;

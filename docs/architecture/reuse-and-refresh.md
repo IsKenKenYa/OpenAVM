@@ -20,11 +20,11 @@
 
 ## 当前路径与测量边界
 
-Android 17 DP11 的 `screenrecord` 从非安全虚拟显示读取 RGB。现有解包器之外的显示路径由 [发送端](../../scripts/appos/openavm_stream.rs) 展开为 RGBA 并经 Unix socket 发送。[宿主接收器](../../host-app/app/src/main/java/org/openavm/userspace/AppOsDisplay.kt)将字节拷到可变 Bitmap。640 × 1184 的单帧像素占 3,031,040 字节，假设每秒 144 帧，仅单向传输像素就约为 436 MB/s。这是理论数据量，未测得该吞吐。
+Android 17 DP11 的 `screenrecord` 从非安全虚拟显示读取 RGB。[宿主接收器](../../host-app/app/src/main/java/org/openavm/userspace/AppOsDisplay.kt)从 ImageWriter 借出 RGBA 缓冲区并等待 acquire fence。沿用 AppOS 同 UID 握手，使用 SCM_RIGHTS 传递独立的数据报套接字，再通过 Android NDK 的 [AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer) 接口传递句柄。[发送端](../../scripts/appos/openavm_stream.rs)检查格式、尺寸、步幅和 CPU 写权限后把 RGB 展开到这个缓冲区，同步解锁才允许宿主排队。Surface 尚未就绪、句柄缺失或导入被拒绝时保留原来的像素传输。此优化只省去共享帧的 RGBA 套接字传输，Guest 捕获和颜色转换仍在。
 
 - [当前分辨率的可用模式](https://developer.android.com/reference/android/view/Display#getSupportedModes())决定「跟随屏幕」的请求值。用 [preferredRefreshRate](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#preferredRefreshRate) 在实际显示 Guest 的 Dialog 上请求精确频率。系统保留最终选择权。关闭时恢复原窗口属性，不改全局设置。
 - 跟随模式沿用现有的 35 字节启动标志，选择 `M` 时由原来的虚拟显示生产者和阻塞写入控制节奏，不再额外休眠。10、20、30 FPS 兼容原标记。新增 60、90、120、144、165 FPS 的定时上限。高于屏幕能力的固定档不显示。固定档也不会让 Guest 生成更多画面。
-- 按实例将选择写入 Android SharedPreferences。正常连续帧只更新同一个 Bitmap，调用 [View.postInvalidateOnAnimation](https://developer.android.com/reference/android/view/View#postInvalidateOnAnimation())。新会话或新位图才更换绑定，显示期间不再绘制后面的首页进度条。
+- 按实例将选择写入 Android SharedPreferences。SurfaceView 就绪后向 BufferQueue 交帧。仅位图回退路径调用 [View.postInvalidateOnAnimation](https://developer.android.com/reference/android/view/View#postInvalidateOnAnimation())。
 - 根据[Android 帧率指南](https://developer.android.com/media/optimize/performance/frame-rate)区分窗口请求和显示模式。当前没有调整 Guest 硬件合成器的真实 VSync 或注入插值帧。
 
 ## V2417A 对照记录
@@ -43,3 +43,40 @@ Android 17 DP11 的 `screenrecord` 从非安全虚拟显示读取 RGB。现有�
 **仍未达标。** 长帧间隔仍然明显。没有验证持续 120/144/165 FPS，未直接计数 Guest 生产帧，也没有同一应用在宿主原生和 Guest 内的整机性能对照。旧整数 JIT 测试不代表原生运行路径。吞吐损失严格小于 30% 要求同机同负载的 Guest 吞吐超过原生的 70%，等于 70% 时判为未达到。
 
 下一步先用现有 gfxstream 的宿主与匹配 Guest 驱动验证一个非安全缓冲区的导入、显示、释放和重连，同时用 Android FrameTimeline 定位长帧。复用已有分配器和同步组件，避免再写一套图形协议。
+
+## PPG-AN00 的显示与输入实测 · 2026-12-29
+
+使用 Android 17、SM8750、Adreno 830、4 KiB 页的 PPG-AN00，Guest 为原有 DP11.261030.003 GSI，网络关闭，预览 640 × 1136。调试包 SHA-256 为 `5b4956ff014cf66c687e253400201056e9553cedbdd81d81b031eee017708e4d`。
+
+宿主在验证帧头后，用 Android [ImageWriter](https://developer.android.com/reference/android/media/ImageWriter) 从 SurfaceView 的 BufferQueue 取一块可写的 RGBA 缓冲。仅接受 4 字节像素、无行填充且容量充足的单平面，原有 RGBX 的 X 固定为 255。直接从已认证通道读取精确长度，交给系统排队和释放。首次显示、尺寸或 stride 不符、图层不可用时仍可用位图。入队后不再读取缓冲。原 ImageView 负责触摸坐标、黑屏唤醒和回退。前台会话保持常亮，不写系统设置。
+
+运行 `7484b25e` 请求 144.00002 Hz。SurfaceFlinger 确认独立 BLAST 层，源裁剪 640 × 1136，目标区域 1264 × 2244，HWC 合成为 `DEVICE`。活动时屏幕采样 120.00001 Hz，空闲时曾记录约 60 Hz。连续会话 267.633 秒，记录到 `sys.boot_completed=1`。进入 Launcher3、打开应用抽屉和设置，返回主页。system_server、SystemUI、Launcher3 的采样 PID 保持一致。收帧 3092，BufferQueue 入队 3090，启动等阶段流式位图 2，screencap 回退 0。按「停止」后 `stop=USER`、退出 143，未发现残留 Guest 进程。
+
+采样使用该 SurfaceView 图层的 `dumpsys SurfaceFlinger --latency`，排除开始前已有记录，每次操作后采样，以非零且非待定的实际呈现时间戳去重。分母为手机端首个滑动到最后一次采样完毕的总时间。帧间隔包含手势间停顿。
+
+| 操作 | 时间 | 独立呈现记录 | 记录数 / 秒 | 帧间隔 P50 / P95 / P99 |
+| --- | ---: | ---: | ---: | --- |
+| 桌面及通知栏交替滑动 10 次，390 ms，停顿 330 ms | 8.20 s | 138 | 16.83 | 33.33 / 283.33 / 475.01 ms |
+| 设置列表交替滑动 10 次，680 ms，停顿 90 ms | 8.95 s | 469 | 52.40 | 16.66 / 25.00 / 41.67 ms |
+| 设置列表同样操作 34 次 | 30.35 s | 1781 | 58.68 | 16.66 / 24.99 / 33.32 ms |
+
+以上负载不同，不能计算优化百分比。旧版在此机进入 init 第二阶段后因属性服务故障退出，缺少同机旧版帧率。计数不验证每帧画面内容都发生变化，Guest 生产帧数未独立计量。尚未做同机同负载原生吞吐对照。
+
+第二次启动 `8882f017` 仍使用同一调试包。通过 SAF 选择已登记的 AVM Notes 1.0，在原 GSI 内安装，日志记录 `sys.boot_completed=1`、`install command success=true` 和安装服务退出 0。抽屉打开笔记，触摸切到第二条，从最近任务恢复后仍显示第二条。Guest 进程出现在 OpenAVM UID 下，宿主应用列表没有该样例。95.609 秒内收到 275 帧，直接入队 273 帧，位图 2 帧。两次启动均为用户主动停止路径，`exit=143 valid=false` 是进程退出记录，启动完成由独立的 init 动作和桌面交互验证。未做长时间稳定性、通用 APK 兼容或联网回归。
+
+Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移除稳定显示时的主线程整帧 Bitmap 复制。Guest 仍通过 screenrecord 回读 RGB，用户态内核展开为 RGBX 后经 Unix socket 传输，尚未把 Guest 图形缓冲直接导入宿主。gfxstream 的 Guest 编码器与分配器仍需配套，Rutabaga 和 AEmulator 没有接入本次运行。
+
+## PPG-AN00 共享缓冲与联网
+
+2026-12-29，USB ADB，Android 17 DP11，640 × 1136，调试包 SHA-256 以 `b3460963` 开头。两次均记录 `sys.boot_completed=1` 和手动停止 `stop=USER`，init 最终收到 SIGTERM。计数只包含交付成功的帧。
+
+| 运行 | 成功交付 | 共享缓冲 | 位图 | 经套接字交付的像素字节 |
+| --- | ---: | ---: | ---: | ---: |
+| 离线安装 AVM Network | 232 | 230 | 2 | 5,816,320 |
+| 联网、应用检测与滚动 | 2,156 | 2,154 | 2 | 5,816,320 |
+
+第二次启动勾选「本次联网」和中国大陆检测地址。在 Guest 抽屉打开 AVM Network，点 Run checks。Android 默认网络 Internet 和 Validated 均为 true，1 个 DNS 服务器。`example.com` 返回 2 个 IPv4 地址和 0 个 IPv6 地址，HTTPS 状态 200 且页面标题匹配。内核同时记录过其他 DNS 失败事件，未记录域名，不能推断所有请求成功。未验证 IPv6、任意端口、切网或后台重连。
+
+在 Guest 设置首页交替滚动 34 次。按前一轮方法排除窗口前已记录的时间戳及无效值，按实际呈现时间去重。30.14 秒得到 1,707 个 SurfaceView 呈现记录，约 56.64 帧/秒，间隔 P50、P95、P99 分别为 16.66、25.00、33.32 ms。窗口请求 144 Hz，34 次显示模式采样均为 120 Hz。该数字不直接测量 Guest 生成的不重复内容。上次为 58.68 帧/秒，本次同时打开了网络，无法据此归因或宣称性能提升。未做同机同负载原生吞吐对照。
+
+普通启动的 Guest SurfaceFlinger 仍有 `vulkan.pastel.so` 和 SwiftShader JIT 映射。独立 [gfxstream 场景](appos-graphics.md#ppg-an00-独立-gles-验证)已调用 Adreno。下一步在完整系统用相互匹配的 allocator、Mapper 和 Composer 验证 Guest Surface 缓冲与同步，随后才能移除持续捕获。

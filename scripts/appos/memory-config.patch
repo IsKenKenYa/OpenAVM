@@ -1,29 +1,39 @@
 --- a/ukernel/service/src/procfs.rs
 +++ b/ukernel/service/src/procfs.rs
-@@ -257,1 +257,30 @@
-+// The raw GSI carries no kernel. Memory accounting uses the host kernel,
-+// whose matching VMAP_STACK setting was measured on this exact build.
+@@ -257,1 +257,40 @@
++// The raw GSI carries no kernel. Both verified host builds use 4 KiB pages
++// and VMAP_STACK. Keep each exact kernel release paired with its own model.
 +#[cfg(target_os = "android")]
 +fn memory_config(header: &str) -> Option<Vec<u8>> {
 +    use std::ffi::CStr;
 +    unsafe extern "C" {
 +        fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> i32;
 +    }
++    if header.trim() != r#"{"format":3,"build":"DP11.261030.003"}"# {
++        return None;
++    }
 +    let mut model = [0 as libc::c_char; 92];
 +    let mut host = std::mem::MaybeUninit::<libc::utsname>::uninit();
 +    // SAFETY: property output is PROP_VALUE_MAX bytes. Only read uname output
 +    // after success. Both strings are terminated by the platform APIs.
-+    let matches = unsafe {
-+        __system_property_get(c"ro.product.model".as_ptr(), model.as_mut_ptr()) == 6
-+            && CStr::from_ptr(model.as_ptr()) == c"V2417A"
-+            && libc::sysconf(libc::_SC_PAGESIZE) == 4096
-+            && libc::uname(host.as_mut_ptr()) == 0
-+            && CStr::from_ptr(host.assume_init_ref().release.as_ptr()) == c"6.1.145-android14-11-maybe-dirty"
++    let profile = unsafe {
++        let len = __system_property_get(c"ro.product.model".as_ptr(), model.as_mut_ptr());
++        if libc::sysconf(libc::_SC_PAGESIZE) != 4096 || libc::uname(host.as_mut_ptr()) != 0 {
++            return None;
++        }
++        let model = CStr::from_ptr(model.as_ptr());
++        let release = CStr::from_ptr(host.assume_init_ref().release.as_ptr());
++        if len == 6 && model == c"V2417A" && release == c"6.1.145-android14-11-maybe-dirty" {
++            "V2417A"
++        } else if len == 8 && model == c"PPG-AN00"
++            && release == c"6.6.139-android15-8-g160d27909d27-abogki586174352-4k"
++        {
++            "PPG-AN00"
++        } else {
++            return None;
++        }
 +    };
-+    if !matches || header.trim() != r#"{"format":3,"build":"DP11.261030.003"}"# {
-+        return None;
-+    }
-+    eprintln!("appos-kernel: Guest memory config V2417A 4KiB VMAP_STACK");
++    eprintln!("appos-kernel: Guest memory config {profile} 4KiB VMAP_STACK");
 +    Some(include_bytes!("openavm_vendor/v2417a.config.gz").to_vec())
 +}
 +
@@ -31,7 +41,7 @@
 +fn memory_config(_: &str) -> Option<Vec<u8>> { None }
 +
  /// M6-01 (CR M4-04-2): `/proc/config.gz`, the image kernel's own IKCONFIG, from the store
-@@ -272,1 +301,3 @@
+@@ -272,1 +311,3 @@
 -    let Some(bytes) = crate::apexstore::kernel_config(dir, header) else { return };
 +    let Some(bytes) = crate::apexstore::kernel_config(dir, header)
 +        .or_else(|| memory_config(header))

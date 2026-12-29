@@ -96,6 +96,84 @@ fn read_bundle(folder: &str, pins: Pins) -> Result<Option<Bundle>, i32> {
     Ok(Some(files))
 }
 
+const GFX_PROBE: &str = "m3_06_probe";
+#[rustfmt::skip]
+const GFX_PINS: Pins = &[
+    ("NOTICE.xml.gz", 98043, "6b3091b90dac4d005ce25bdc96330bbcc172a48ff2fefaf71067ec91db1ad656"),
+    ("libEGL_emulation.so", 368704, "4c5abf73e4f09b1d331222d64cb88ca843d9c0c5e81ac42bf33665a24969d677"),
+    // eglDisplay loads both GLES interfaces via dlopen, even for an ES2 context.
+    ("libGLESv1_CM_emulation.so", 101184, "eb0a37505fcde564eaa8ce5f356ed28f3dd4decdab0b12c5e7c8d4d90c7e7db5"),
+    ("libGLESv2_emulation.so", 150336, "e2cca492735c547e931410ceca2b8b4f8534688bd50fa7c965d25dcc12443dac"),
+    ("libOpenglSystemCommon.so", 367552, "110772cbba4b7e303f9a80b3844683371dc0e6bc4cba8fbf1922899606a30cde"),
+    ("libOpenglCodecCommon.so", 217584, "c5160967e21745aa19573401a57d18f72a029b42084d09c22f29ede0b7f7dc25"),
+    ("libGLESv1_enc.so", 268696, "5afb5def3bd05899aff4b4e04f43bcc10021a3ea8aa6979098f42763ebe81edf"),
+    ("libGLESv2_enc.so", 1741592, "d8d2274e486a2610ed8c5fe9767982c065231b390f5f572590115aea6f10a40b"),
+    ("lib_renderControl_enc.so", 135224, "a380aef36e484d7fb200d3c7e8d0022e8984c4f16b26b38df173ce19beb13e37"),
+    (GFX_PROBE, 22792, "9e48dcc0392122e0c3e7d730e7db40c70615fbbd1bce952aaed9bcd1e1040852"),
+];
+
+// The loader converts APPOS_GFX_HOST to a kernel argument and drops the
+// environment variable. Never stage probe files for a regular input session.
+fn gfx_probe_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> bool {
+    let mut found = false;
+    for arg in args {
+        let Some(name) = arg.as_ref().strip_prefix("--gfx-host=") else {
+            continue;
+        };
+        if found || !name.strip_prefix("openavm.gfxprobe.").is_some_and(|nonce| {
+            nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+fn stage_dir(dir: &str, name: &str, ty: &str) -> Result<(), i32> {
+    let path = format!("{dir}/{name}");
+    fs::create_dir(&path).map_err(|_| libc::EIO)?;
+    meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
+    label(&path, ty)
+}
+
+fn stage_gfx_probe(dir: &str) -> Result<Option<Vec<u8>>, i32> {
+    if !gfx_probe_requested(std::env::args().skip(1)) {
+        return Ok(None);
+    }
+    let files = read_bundle("cache/openavm-gfxstream-17174557", GFX_PINS)?.ok_or(libc::ENOENT)?;
+    stage_dir(dir, "lib64/egl", "vendor_hal_file")?;
+    let mut probe = None;
+    for (name, data) in files {
+        match name {
+            GFX_PROBE => probe = Some(data),
+            "NOTICE.xml.gz" => (),
+            "libEGL_emulation.so" | "libGLESv1_CM_emulation.so" | "libGLESv2_emulation.so" => {
+                put(dir, &format!("lib64/egl/{name}"), &data)?;
+            }
+            n if n.ends_with(".so") => put(dir, &format!("lib64/{n}"), &data)?,
+            _ => return Err(libc::EINVAL),
+        }
+    }
+    eprintln!("appos-kernel: Guest gfxstream 17174557 probe verified");
+    probe.map(Some).ok_or(libc::EINVAL)
+}
+
+#[test]
+fn gfx_probe_needs_one_dedicated_host() {
+    let valid = "--gfx-host=openavm.gfxprobe.1234567890abcdef1234567890abcdef";
+    let input = "--gfx-host=openavm.input.1234567890abcdef1234567890abcdef";
+    assert!(gfx_probe_requested(["--instance-fd=3", valid]));
+    assert!(!gfx_probe_requested(["--instance-fd=3"]));
+    assert!(!gfx_probe_requested([input]));
+    assert!(!gfx_probe_requested([input, valid]));
+    assert!(!gfx_probe_requested([valid, valid]));
+    assert!(!gfx_probe_requested([&valid[..valid.len() - 1]]));
+    assert!(!gfx_probe_requested([format!("{valid}0")]));
+    assert!(!gfx_probe_requested([valid.replace("abcdef", "ABCDEF")]));
+    assert!(!gfx_probe_requested([valid.replace("abcdef", "abcdeg")]));
+}
+
 // The optional cache is the very same one checked by GuestComposer.kt.
 fn stage_composer(dir: &str) -> Result<Option<Vec<u8>>, i32> {
     let Some(files) = read_bundle("cache/openavm-composer-17174557", COMPOSER)? else {
@@ -221,6 +299,7 @@ fn stage_audio(dir: &str, shared_ready: bool) -> Result<Bundle, i32> {
 #[derive(Default)]
 pub(super) struct Services {
     composer: Option<Vec<u8>>,
+    gfx_probe: Option<Vec<u8>>,
     health: Option<Vec<u8>>,
     power: Option<Vec<u8>>,
     audio: Bundle,
@@ -235,15 +314,8 @@ pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     if v2.len() != 69_152 || format!("{:x}", Sha256::digest(&v2)) != V2_HASH {
         return Err(libc::EACCES);
     }
-    for (name, ty) in [
-        ("bin", "vendor_file"),
-        ("etc/vintf/manifest", "vendor_configs_file"),
-    ] {
-        let path = format!("{dir}/{name}");
-        fs::create_dir(&path).map_err(|_| libc::EIO)?;
-        meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
-        label(&path, ty)?;
-    }
+    stage_dir(dir, "bin", "vendor_file")?;
+    stage_dir(dir, "etc/vintf/manifest", "vendor_configs_file")?;
     put(dir, &format!("lib64/{V2}"), &v2)?;
     for &(name, bytes) in FILES {
         put(dir, name, bytes)?;
@@ -258,6 +330,7 @@ pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     )?;
     Ok(Services {
         audio: stage_audio(dir, composer.is_some() && power.is_some())?,
+        gfx_probe: stage_gfx_probe(dir)?,
         composer,
         health: stage_companion(dir, "health", HEALTH, "com.google.cf.health", HEALTH_PINS)?,
         power,
@@ -309,6 +382,9 @@ pub(super) fn mount_bin(
     }
     if let Some(bytes) = services.power.as_deref() {
         executable(&hw, POWER, bytes, "hal_power_default_exec")?;
+    }
+    if let Some(bytes) = services.gfx_probe.as_deref() {
+        executable(&hw, GFX_PROBE, bytes, "vendor_file")?;
     }
     for (name, bytes) in services.audio {
         executable(&hw, name, &bytes, "hal_audio_default_exec")?;

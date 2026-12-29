@@ -11,7 +11,8 @@ use appos_proto::NODE_F_SYNC;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,12 +55,18 @@ pub(super) fn prepare(
         layout.width(),
         layout.height()
     );
-    let stream = crate::gfxhost::input_only::display().ok_or(libc::ENOTCONN)?;
+    let (stream, buffers) = crate::gfxhost::input_only::display().ok_or(libc::ENOTCONN)?;
     let binary = storage.image_file(SCREEN).ok_or(libc::ENOENT)?;
     if format!("{:x}", Sha256::digest(&binary)) != SHA {
         return Err(libc::EACCES);
     }
     let socket = stream.try_clone().map_err(errno)?;
+    buffers
+        .set_read_timeout(Some(Duration::from_millis(900)))
+        .map_err(errno)?;
+    buffers
+        .set_write_timeout(Some(Duration::from_millis(350)))
+        .map_err(errno)?;
     socket
         .set_write_timeout(Some(Duration::from_millis(350)))
         .map_err(errno)?;
@@ -68,6 +75,7 @@ pub(super) fn prepare(
         interval: rate.interval(),
         argv: format!("{}\0", command.replace(' ', "\0")).into_bytes(),
         stream: Mutex::new(Some(socket)),
+        buffers,
         deadline: Instant::now() + Duration::from_secs(124),
     };
     let attrs = NodeAttrs {
@@ -96,6 +104,7 @@ pub(super) fn prepare(
 }
 
 struct Device {
+    buffers: &'static UnixDatagram,
     layout: frames::Layout,
     interval: Duration,
     argv: Vec<u8>,
@@ -131,7 +140,7 @@ impl Node for Device {
             .take()
             .ok_or(-i64::from(libc::EALREADY))?;
         let layout = self.layout;
-        let mut packet = vec![0u8; 16 + layout.rgba_bytes()];
+        let mut packet = [0u8; 16];
         let header = [layout.width() as u32, layout.height() as u32, 2, 1];
         for (chunk, value) in packet[..16].chunks_exact_mut(4).zip(header) {
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -146,6 +155,8 @@ impl Node for Device {
                     layout,
                     stream,
                     packet,
+                    buffers: self.buffers,
+                    fallback: Vec::new(),
                     sent: 0,
                     next: Instant::now(),
                     interval: self.interval,
@@ -171,13 +182,67 @@ struct State {
 struct Output {
     layout: frames::Layout,
     stream: UnixStream,
-    packet: Vec<u8>,
+    packet: [u8; 16],
+    buffers: &'static UnixDatagram,
+    fallback: Vec<u8>,
     next: Instant,
     interval: Duration,
     sent: u32,
 }
 
+unsafe extern "C" {
+    fn openavm_lock_display(
+        fd: i32,
+        width: u32,
+        height: u32,
+        handle: *mut *mut libc::c_void,
+        pixels: *mut *mut u8,
+    ) -> i32;
+    fn openavm_unlock_display(handle: *mut libc::c_void) -> i32;
+}
+
 impl Output {
+    // One outstanding request, one ImageWriter-owned slot. Only the original
+    // authenticated peer can send a handle. Never expose it to the Guest.
+    fn shared(&self, rgb: &[u8]) -> Result<bool, i32> {
+        let mut request = [0; 2];
+        match self.buffers.recv(&mut request).map_err(errno)? {
+            1 if request[0] == 0 => return Ok(false),
+            1 if request[0] == 1 => (),
+            _ => return Err(libc::EPROTO),
+        }
+        let mut handle = std::ptr::null_mut();
+        let mut pixels = std::ptr::null_mut();
+        // SAFETY: both outputs are live. The NDK checks the imported layout
+        // against the fixed profile before granting an exclusive CPU write.
+        let result = unsafe {
+            openavm_lock_display(
+                self.buffers.as_raw_fd(),
+                self.layout.width() as u32,
+                self.layout.height() as u32,
+                &mut handle,
+                &mut pixels,
+            )
+        };
+        if result != 0 {
+            eprintln!("appos-kernel: display import failed status={result}");
+            self.buffers.send(&[0]).map_err(errno)?;
+            return Ok(false);
+        }
+        // SAFETY: a successful lock owns exactly these packed RGBA rows.
+        // Unlock is synchronous and releases the imported reference once.
+        let written = !pixels.is_null()
+            && frames::rgba(self.layout, rgb, unsafe {
+                std::slice::from_raw_parts_mut(pixels, self.layout.rgba_bytes())
+            });
+        if unsafe { openavm_unlock_display(handle) } != 0 || !written {
+            return Err(libc::EIO);
+        }
+        let status = if rgb.iter().all(|&b| b == 0) { 2 } else { 1 };
+        self.buffers.send(&[status]).map_err(errno)?;
+        Ok(true)
+    }
+
     fn send(&mut self, rgb: &[u8]) -> Result<(), i32> {
         // Bound the producer without losing the final frame of a gesture.
         if !self.interval.is_zero() {
@@ -188,19 +253,23 @@ impl Output {
         }
         let now = Instant::now();
         self.next = now + self.interval;
-        if !frames::rgba(self.layout, rgb, &mut self.packet[16..]) {
-            return Err(libc::EINVAL);
-        }
-        let mut tail = &self.packet[..];
-        while !tail.is_empty() {
-            if now.elapsed() > Duration::from_millis(700) {
-                return Err(libc::ETIMEDOUT);
+        self.stream.write_all(&self.packet).map_err(errno)?;
+        if !self.shared(rgb)? {
+            self.fallback.resize(self.layout.rgba_bytes(), 0);
+            if !frames::rgba(self.layout, rgb, &mut self.fallback) {
+                return Err(libc::EINVAL);
             }
-            let n = self.stream.write(tail).map_err(errno)?;
-            if n == 0 {
-                return Err(libc::EPIPE);
+            let mut tail = &self.fallback[..];
+            while !tail.is_empty() {
+                if now.elapsed() > Duration::from_millis(700) {
+                    return Err(libc::ETIMEDOUT);
+                }
+                let n = self.stream.write(tail).map_err(errno)?;
+                if n == 0 {
+                    return Err(libc::EPIPE);
+                }
+                tail = &tail[n..];
             }
-            tail = &tail[n..];
         }
         self.sent += 1;
         if self.sent == 1 {

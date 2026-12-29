@@ -178,6 +178,40 @@ pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeC
     write_jstring(&mut env, env!("CARGO_PKG_VERSION"))
 }
 
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeSendHardwareBuffer(
+    env: JNIEnv,
+    _this: jni::objects::JObject,
+    buffer: jni::objects::JObject,
+    socket: jint,
+) -> jint {
+    use std::ffi::c_void;
+
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn AHardwareBuffer_fromHardwareBuffer(
+            env: *mut jni::sys::JNIEnv,
+            buffer: jni::sys::jobject,
+        ) -> *mut c_void;
+        fn AHardwareBuffer_sendHandleToUnixSocket(buffer: *const c_void, socket: jint) -> jint;
+    }
+
+    const EINVAL: jint = 22;
+    if socket < 0 || buffer.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: The caller keeps the Java HardwareBuffer and socket open through
+    // this synchronous call. The NDK borrows both; no acquire/release or close.
+    unsafe {
+        let handle = AHardwareBuffer_fromHardwareBuffer(env.get_raw(), buffer.as_raw());
+        if handle.is_null() {
+            return -EINVAL;
+        }
+        AHardwareBuffer_sendHandleToUnixSocket(handle, socket)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_openavm_nativebridge_OpenAvmNativeBridge_nativeResolveQuirksJson(
     mut env: JNIEnv,

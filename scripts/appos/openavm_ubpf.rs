@@ -49,6 +49,9 @@ fn relocate(bytes: &mut [u8], mut map_id: impl FnMut(u32) -> Result<u32, i64>) -
                 w[1] &= 0x0f;
                 w[4..].copy_from_slice(&id.to_le_bytes());
             }
+            // libbpf's BPF_PSEUDO_FUNC in DP11 dscpPolicy@funcs.o. Its
+            // relative target is resolved alongside local calls in lower().
+            4 if w[2..4] == [0; 2] && upper[4..] == [0; 4] => continue,
             _ => return Err(-i64::from(libc::EOPNOTSUPP)),
         }
     }
@@ -134,6 +137,12 @@ mod tests {
         assert!(relocate(&mut code, |_| Ok(1)).is_err());
         code[8] = 0;
         code[1] = 0x21;
+        assert!(relocate(&mut code, |_| Ok(1)).is_err());
+        code[1] = 0x42;
+        code[12] = 1;
+        assert!(relocate(&mut code, |_| Ok(1)).is_err());
+        code[12] = 0;
+        code[2] = 1;
         assert!(relocate(&mut code, |_| Ok(1)).is_err());
     }
 }

@@ -59,6 +59,91 @@ class AppOsDisplayTest {
         .putInt(1024).putInt(768).putInt(2).putInt(1).array()
     private val frameBytes = 1024 * 768 * 4
 
+    @Test fun sharedFrameConsumesNoSocketPixelsAndRejectCanUseSameFrame() = runBlocking {
+        var headers = 0
+        var bytes = 0
+        val reader = AppOsDisplayReader({ 10L }) { target, _ ->
+            if (target.isDirect) {
+                bytes += target.remaining()
+                target.position(target.limit())
+            } else {
+                headers++
+                target.put(header)
+            }
+        }
+        val replies = listOf(1, 2, 0, 1)
+        for (code in replies) {
+            val deadline = reader.begin()
+            val black = appOsSharedResult(code)
+            if (black == null) {
+                assertEquals(3, headers)
+                assertEquals(0, bytes)
+                reader.payload(deadline, null)
+            } else {
+                assertEquals(code == 2, black)
+            }
+        }
+        assertEquals(4, headers)
+        assertEquals(frameBytes, bytes)
+        for (code in listOf(-1, 3, 127, 255)) {
+            assertThrows(IOException::class.java) { appOsSharedResult(code) }
+        }
+    }
+
+    @Test fun invalidLayoutNeverBorrowsAHardwareBuffer() {
+        var acquired = false
+        val reader = AppOsDisplayReader({ 5L }) { target, _ ->
+            target.put(encoded(AppOsScreen.TABLET))
+        }
+        assertThrows(IOException::class.java) {
+            runBlocking { reader.next { acquired = true; null } }
+        }
+        assertFalse(acquired)
+    }
+
+    @Test fun surfaceReadRespectsPlaneBoundsAndWaitsForValidHeader() = runBlocking {
+        val plane = ByteBuffer.allocateDirect(frameBytes + 32)
+        plane.position(8)
+        var validated = false
+        val reader = AppOsDisplayReader({ 0L }) { target, _ ->
+            if (!target.isDirect) {
+                target.put(header)
+                validated = true
+            } else {
+                assertEquals(frameBytes, target.remaining())
+                target.put(42).position(frameBytes - 1)
+                target.put(7)
+            }
+        }
+        val result = reader.next {
+            assertTrue(validated)
+            appOsPackedPlane(reader.layout, plane, 4096, 4)
+        }
+        assertEquals(frameBytes, result.remaining())
+        assertEquals(8, plane.position())
+        assertEquals(0, plane.get(7).toInt())
+        assertEquals(42, plane.get(8).toInt())
+        assertEquals(7, plane.get(7 + frameBytes).toInt())
+        assertEquals(0, plane.get(8 + frameBytes).toInt())
+    }
+
+    @Test fun unsupportedPlanesFallBackBeforeReadingAnyPayload() = runBlocking {
+        val reader = AppOsDisplayReader({ 0L }) { target, _ ->
+            if (target.isDirect) target.position(target.limit()) else target.put(header)
+        }
+        val plane = ByteBuffer.allocateDirect(frameBytes)
+        val fallback = reader.next()
+        for ((buffer, row, pixel) in listOf(
+            Triple(plane, 4112, 4),
+            Triple(plane, 4096, 3),
+            Triple(plane.asReadOnlyBuffer(), 4096, 4),
+            Triple(plane.duplicate().apply { position(1) }, 4096, 4),
+            Triple(ByteBuffer.allocate(frameBytes), 4096, 4),
+        )) {
+            assertSame(fallback, reader.next { appOsPackedPlane(reader.layout, buffer, row, pixel) })
+        }
+    }
+
     private fun encoded(screen: AppOsScreen, format: Int = 2, color: Int = 1): ByteArray =
         ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(screen.width).putInt(screen.height).putInt(format).putInt(color).array()

@@ -1,0 +1,29 @@
+--- a/loader/app/guest/m3_06_probe.c
++++ b/loader/app/guest/m3_06_probe.c
+@@ -194,8 +194,16 @@
+ struct cb_handle {
+     native_handle_t base;
+     int32_t fds[2];
+-    uint32_t magic, hostHandle, format, bufferSize, stride, mmapedOffsetLo, mmapedOffsetHi;
++    /* C layout of gfxstream b09afb626f0c336eb2b239564e72ba659c57b794
++     * guest/gralloc_cb/include/gralloc_cb_bp.h, Apache-2.0, Copyright 2011 AOSP.
++     * This in-process fixture names a host ColorBuffer, without local mapped data. */
++    uint64_t usage, mmapedOffset, bufferPtr64;
++    uint32_t magic, hostHandle, format, drmformat, mmapedSize, bufferSize;
++    uint32_t externalMetadataOffset, stride, lockState;
+ };
++_Static_assert(sizeof(struct cb_handle) == 88, "cb_handle_t size");
++_Static_assert(__builtin_offsetof(struct cb_handle, magic) == 48, "cb_handle_t magic");
++_Static_assert(__builtin_offsetof(struct cb_handle, hostHandle) == 52, "cb_handle_t hostHandle");
+ struct android_native_base {
+     int magic, version;
+     void *reserved[4];
+@@ -290,7 +298,7 @@
+         if (!cb || hold(cb)) return -1;
+         handles[i] = (struct cb_handle){
+             .base = {sizeof(native_handle_t), 0, (int)((sizeof(struct cb_handle) - sizeof(native_handle_t)) / 4)},
+-            .fds = {-1, -1}, .magic = 0xABFABFA1u, .hostHandle = cb, .format = GL_RGBA_,
++            .fds = {-1, -1}, .magic = 0xABFABF05u, .hostHandle = cb, .format = GL_RGBA_,
+             .bufferSize = W * H * 4, .stride = W,
+         };
+         buffers[i] = (struct anw_buffer){

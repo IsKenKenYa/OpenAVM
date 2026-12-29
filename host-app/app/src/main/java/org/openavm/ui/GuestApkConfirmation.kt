@@ -15,32 +15,37 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import org.openavm.R
 import org.openavm.userspace.GuestApk
 
 @Composable
 internal fun GuestApkConfirmation(apk: GuestApk, fromOta: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("确认安装 APK") },
+        title = { Text(stringResource(R.string.flow_apk_title)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(if (fromOta) "安装到卡刷包独立实例" else "安装到原 GSI 实例", style = MaterialTheme.typography.titleMedium)
-                Text("仅在 Android 17 虚拟机内安装或更新，安装后不会自动打开应用。")
                 Text(
-                    "虚拟机隔离仍处于实验阶段，请只选择来源可信的 APK。",
+                    stringResource(if (fromOta) R.string.flow_apk_ota else R.string.flow_apk_gsi),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(stringResource(R.string.flow_apk_explain))
+                Text(
+                    stringResource(R.string.flow_apk_warning),
                     color = MaterialTheme.colorScheme.error,
                 )
                 Column {
-                    Text("包名", style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.flow_apk_package), style = MaterialTheme.typography.labelMedium)
                     Text(apk.packageName, style = MaterialTheme.typography.titleSmall)
                 }
-                Text("版本号  ${apk.version}")
-                Text("大小  ${Formatter.formatFileSize(LocalContext.current, apk.size)}")
+                Text(stringResource(R.string.flow_apk_version, apk.version))
+                Text(stringResource(R.string.flow_apk_size, Formatter.formatFileSize(LocalContext.current, apk.size)))
                 Column {
                     Text("SHA-256", style = MaterialTheme.typography.labelMedium)
                     SelectionContainer {
@@ -53,7 +58,7 @@ internal fun GuestApkConfirmation(apk: GuestApk, fromOta: Boolean, onConfirm: ()
                 }
             }
         },
-        confirmButton = { Button(onClick = onConfirm) { Text("启动并安装") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { Button(onClick = onConfirm) { Text(stringResource(R.string.flow_apk_confirm)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.flow_cancel)) } },
     )
 }

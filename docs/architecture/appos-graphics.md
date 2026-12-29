@@ -38,3 +38,23 @@ OpenAVM 在临时目录调整构建工具发现、固定源码取用、并发数
 ## 连接边界
 
 JNI 绑定 `com.jacksonlin.labs.appos.Main` 的静态方法，使用 `readback(int[])` 和 `gesture(int[])` 两个回调。复用上游的 `SurfaceView` 和 `gfxSetWindow` 热重绑逻辑。令 `gfxStart` 的名称与启动加载器的 `APPOS_GFX_HOST` 一致，每轮使用应用私有、不可预测的会话名，保留同 UID 对等方校验。触控与键盘经 `gfxInput` 传给 Guest 的 evdev。真实帧、输入命中和重新绑定仍需在 Android 17 上独立验证。
+
+## PPG-AN00 独立 GLES 验证
+
+2026-12-29 的 USB 实测使用调试包 `8664ff36`、4 KiB 页和已有 DP11 实例。独立进程直接调用 AppOS 的 C 导出，复用上游 `m3_06_probe`、Goldfish pipe 和 gfxstream，在 Guest 进程内运行 Cuttlefish 17174557 EGL/GLES 编码器。只获准加载固定测试文件。普通 Android 启动使用原显示栈。
+
+首次测试 DMA 成功，EGL 初始化失败。[eglDisplay.cpp](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/guest/egl/eglDisplay.cpp) 还会动态加载 GLES 1 接口。补齐 `libGLESv1_CM_emulation.so` 并在探针的库搜索路径中加入 `/vendor/lib64/egl` 后，EGL 1.4 初始化成功。Guest 的 Renderer 为 `Android Emulator OpenGL ES Translator (Adreno (TM) 830)`。着色器、纹理、绘制、DMA 数据比对、原生 fence 和交换 fence 均成功。首个 480 × 800 Surface 以及替换后的 Surface 各有六处像素与预期匹配。宿主退出码 0。上游样例会保留最后一帧 600 秒，测试结束时仅终止并回收本次创建的子进程，日志中的子进程状态 9 来自这一步。
+
+### 离线复现
+
+1. 先准备包含当前补丁的 AppOS 调试运行时、已有 gfxstream 构建和 `target/appos/cf-store/blobs` 缓存。运行 `bash scripts/appos/build-gfx-probe.sh`。脚本按已验证的渲染库清单选择输入，编译两个小型测试程序，并从内核清单提取 8 个 Guest 库和 NOTICE。只在本机保留脚本输出的 tar。
+2. 在 `host-app` 使用已有运行时参数 `-PopenavmAppOs=runtime.XXXXXXXX`，加上 `-PopenavmGfxProbe=true` 增量构建 `:app:assembleDebug`。检查签名和原生库对齐，指定目标设备安装。Release 和未开启参数的调试包不含这套测试宿主。
+3. 确认 OpenAVM 已准备好 DP11 实例且虚拟机停止。以下命令使用 Bash，`SERIAL` 是已核对的目标序列号，`BUNDLE` 为第一步生成的 tar 路径。在空的应用私有缓存子目录内首次部署，同版本复测可跳过解包。
+
+```bash
+adb -s "$SERIAL" exec-in run-as org.openavm tar -C cache -xf - < "$BUNDLE"
+base=$(adb -s "$SERIAL" shell pm path org.openavm | tr -d '\r' | sed -n 's/^package:\(.*\)\/base.apk$/\1/p')
+test -n "$base" && adb -s "$SERIAL" shell run-as org.openavm "$base/lib/arm64/libopenavm_gfx_smoke.so"
+```
+
+探针的测试缓冲使用上游窗口样例和适配过的 `cb_handle` 布局。普通 Android 系统的 minigbm 与虚拟 DRM 目前只提供 CPU 线性缓冲。完整接入还要为真实窗口建立宿主颜色缓冲、生命周期和同步关系。优先对接 AOSP [Goldfish 分配器与 Mapper](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/main/hals/gralloc/Android.bp) 并核对 Ranchu Composer 的编码器版本。当前 Cuttlefish 缓存内的 Ranchu Composer 与独立 EGL 有多份同名但摘要不同的库，不能混用。未验证完整桌面 GLES、Vulkan 或游戏帧率。

@@ -171,6 +171,7 @@ internal object AppOsRuntime {
     private val displayRecord = Regex(
         """appos-kernel: (?:touch channel attached|touch report queued|Guest DRM render handle released|""" +
             """Guest (?:power|wake|navigation) key queued|""" +
+            """display import failed status=-?[0-9]{1,5}|""" +
             """stream (?:ready|cap=display|cap fps=(?:10|20|30|60|90|120|144|165)|opened|first frame|refused writer|(?:unavailable|failed) errno=[0-9]{1,4}|closed frames=[0-9]{1,6})|""" +
             """install (?:verified|command success=(?:true|false)|refused writer|unavailable errno=[0-9]{1,4})|""" +
             """preview (?:refused unexpected writer|unavailable errno=[0-9]{1,4}|""" +
@@ -422,6 +423,8 @@ internal object AppOsRuntime {
         require(!regionalProbe || network)
         var delivered = 0
         var streamed = 0
+        var queued = 0
+        var shared = 0
         var end: AppOsSession.End? = null
         val preview = onFrame?.let { show ->
             { run: String, bitmap: Bitmap? ->
@@ -482,11 +485,13 @@ internal object AppOsRuntime {
                                     input(device)
                                 }
                             }, preview?.let { display ->
-                                { run, bitmap ->
+                                { run, bitmap, path ->
                                     display(run, bitmap)
-                                    if (run == id && bitmap != null) {
+                                    if (run == id) {
                                         session.streamFrame()
                                         streamed++
+                                        if (path != AppOsFramePath.BITMAP) queued++
+                                        if (path == AppOsFramePath.SHARED) shared++
                                     }
                                 }
                             }, screen = screen) {
@@ -514,6 +519,8 @@ internal object AppOsRuntime {
                 if (stage == "init") {
                     context.cacheDir.resolve("appos.log").appendText(
                         "run=$id preview delivered=$delivered stream=$streamed fallback=${delivered - streamed}" +
+                            " bufferQueue=$queued streamBitmap=${streamed - queued}" +
+                            " shared=$shared socketPixelsBytes=${(streamed - shared).toLong() * screen.width * screen.height * 4}" +
                             " stop=${end?.name ?: "PROCESS_EXIT"}\n"
                     )
                     for (event in displayEvents(result.stderr, id)) {
@@ -553,6 +560,9 @@ internal object AppOsRuntime {
             }
             append(end?.message ?: when {
                 init.timedOut -> "启动超时"
+                init.exitCode == 137 && bootStep(init.stderr) in setOf(
+                    BootStep.BPF_FAILED, BootStep.BPF_JIT_FAILED, BootStep.BPF_HANDOFF_FAILED, BootStep.NETD_ABORTED,
+                ) -> "虚拟系统的网络服务初始化失败（137）"
                 init.exitCode == 137 -> "init 被强制终止（137）。若日志确认系统反复回收子进程，" +
                     "可在手机开发者选项中手动关闭「限制子进程」。此设置影响所有应用"
                 else -> "init 已退出，退出码 ${init.exitCode}"

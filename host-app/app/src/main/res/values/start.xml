@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="start_page_home">OpenAVM</string>
+    <string name="start_page_images">System images</string>
+    <string name="start_page_options">Display and performance</string>
+    <string name="start_page_diagnostics">Diagnostics</string>
+    <string name="start_back_home">Back to home</string>
+    <string name="start_running">Running</string>
+    <string name="start_no_image">No image yet</string>
+    <string name="start_ota">ROM instance</string>
+    <string name="start_gsi">GSI instance</string>
+    <string name="start_choose_image">Choose a GSI or ROM update package</string>
+    <string name="start_checks_only">This build supports boot checks only</string>
+    <string name="start_arm64">"Native ARM64  ·  Experimental"</string>
+    <string name="start_stop">Stop</string>
+    <string name="start_import">Import OS</string>
+    <string name="start_diagnostics">Open diagnostics</string>
+    <string name="start_launch">Start system</string>
+    <string name="start_install">Install app</string>
+    <string name="start_options">Startup options</string>
+    <string name="start_resolution">%1$d × %2$d</string>
+    <string name="start_display_summary">"%1$s   ·   %2$s"</string>
+    <string name="start_network_on">Trusted apps can access public ports 80 and 443. Data charges may apply.</string>
+    <string name="start_network_off">Applies only to the next regular start</string>
+    <string name="start_network">Internet for this session</string>
+
+    <string name="start_android">Android 17</string>
+    <string name="start_wake">Wake</string>
+    <string name="start_power">Power</string>
+    <string name="start_screen">Android 17 virtual display</string>
+    <string name="start_back">Back</string>
+    <string name="start_home">Home</string>
+    <string name="start_recents">Recents</string>
+    <string name="start_pending">Waiting for installation</string>
+    <string name="start_command_ok">Install command succeeded. Swipe up to find the app.</string>
+    <string name="start_rejected">Installation rejected</string>
+    <string name="start_unconfirmed">Installation unconfirmed</string>
+    <string name="start_verified">Package record and APK verified</string>
+    <string name="start_mismatch">Install command succeeded. Unable to verify installed files.</string>
+
+    <string name="start_fit">Fit phone screen</string>
+    <string name="start_rate">Frame rate for this instance</string>
+    <string name="start_rate_help">Match display requests the highest refresh rate at the current resolution. A fixed setting caps frame delivery. Actual rates depend on the system and apps.</string>
+    <string name="start_rate_auto">Match display</string>
+    <string name="start_rate_hz">Match display · %1$d Hz</string>
+    <string name="start_rate_fps">%1$d FPS</string>
+    <string name="start_region">Use the mainland China connectivity check (gstatic.cn)</string>
+    <string name="start_trim">Clear cached guest processes after startup</string>
+    <string name="start_trim_help">Applies only to a regular start. Background apps in the virtual machine may reload.</string>
+    <string name="start_limits">Initial setup requires 5 GiB of free space. The system stops if OpenAVM goes into the background, the device overheats or the connection drops. The low frame rate fallback lasts up to 120 seconds.</string>
+
+    <string name="start_check">System boot check</string>
+    <string name="start_check_gsi">Switch back to the GSI instance to check startup.</string>
+    <string name="start_check_missing">Import a GSI first.</string>
+    <string name="start_check_stop">Stop check</string>
+    <string name="start_check_policy">Also compile the platform SELinux policy (up to %1$d min)</string>
+    <string name="start_check_run">Run GSI boot check</string>
+    <string name="start_check_graphics">Include graphics service checks</string>
+    <string name="start_check_result">Graphics check results</string>
+    <string name="start_check_hide">Hide diagnostic details</string>
+    <string name="start_check_show">Show diagnostic details</string>
+
+    <string name="start_storage_show">View VM storage usage</string>
+    <string name="start_storage_hide">Hide storage usage</string>
+    <string name="start_storage_refresh">Refresh</string>
+    <string name="start_storage_measuring">Calculating VM storage usage…</string>
+    <string name="start_storage_error">Could not calculate total usage. Stop the VM and try again.</string>
+    <string name="start_storage_total">Total usage · %1$s</string>
+    <string name="start_storage_image">Imported system image</string>
+    <string name="start_storage_store">Native engine system copy</string>
+    <string name="start_storage_data">Apps and user data</string>
+    <string name="start_storage_state">Other writable data</string>
+    <string name="start_storage_cache">Engine cache and temporary files</string>
+    <string name="start_storage_ota_images">Extracted ROM partitions</string>
+    <string name="start_storage_ota_instance">Separate ROM instance</string>
+    <string name="start_storage_help">Estimates use allocated disk blocks. Clearing the cache may remove files needed to start the VM.</string>
+</resources>

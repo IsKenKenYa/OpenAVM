@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.annotation.StringRes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -69,15 +70,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.key
 import org.openavm.BuildConfig
+import org.openavm.R
 import org.openavm.userspace.RunOptions
 import org.openavm.userspace.UserspaceGuest
 import org.openavm.userspace.inspectGsiInfo
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.core.content.edit
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -127,18 +132,27 @@ private data class HostProbe(
     val eglDriverLabel: String,
 )
 
-internal data class GsiBackendStatus(val headline: String, val label: String)
+internal data class GsiBackendStatus(@StringRes val headline: Int, @StringRes val label: Int)
 
 internal fun gsiBackendStatus(backend: String, protectedVmSupported: Boolean): GsiBackendStatus =
     when (backend) {
-        "userspace_fallback" -> {
-            val avf = if (protectedVmSupported) "AVF 仅支持受保护虚拟机" else "未检测到可用的 AVF"
-            GsiBackendStatus("可用后端 B 检查 GSI · $avf", "后端 B · 启动检查")
-        }
+        "userspace_fallback" -> GsiBackendStatus(
+            if (protectedVmSupported) R.string.flow_backend_protected else R.string.flow_backend_unavailable,
+            R.string.flow_backend_b,
+        )
         "avf_awaiting_one_time_grant" ->
-            GsiBackendStatus("AVF 等待一次性 ADB 授权 · 可用后端 B 检查 GSI", "AVF · 待授权")
-        "avf_hardware" -> GsiBackendStatus("AVF 硬件与权限检查通过", "AVF · 硬件虚拟化")
-        else -> GsiBackendStatus("无法识别后端，请重新探测", "未知")
+            GsiBackendStatus(R.string.flow_backend_grant, R.string.flow_backend_pending)
+        "avf_hardware" -> GsiBackendStatus(R.string.flow_backend_ready, R.string.flow_backend_hardware)
+        else -> GsiBackendStatus(R.string.flow_backend_unrecognized, R.string.flow_backend_unknown)
+    }
+
+@get:StringRes
+private val ImageSlot.titleRes: Int
+    get() = when (this) {
+        ImageSlot.KERNEL -> R.string.flow_image_kernel
+        ImageSlot.INITRD -> R.string.flow_image_initrd
+        ImageSlot.SYSTEM_GSI -> R.string.flow_image_system
+        ImageSlot.VENDOR_EROFS -> R.string.flow_image_vendor
     }
 
 class MainActivity : ComponentActivity() {
@@ -174,6 +188,7 @@ private fun previewScreen(): AppOsScreen {
 @Composable
 private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     var page by rememberSaveable { mutableStateOf(HomePage.HOME) }
 
@@ -184,7 +199,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val canManageVm = host?.canManageVm == true
     var checkStatus by remember { mutableStateOf("") }
     var stopMicrodroid by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
-    var statusMessage by remember { mutableStateOf("正在探测宿主虚拟化能力") }
+    var statusMessage by remember(resources.configuration.locales) { mutableStateOf(resources.getString(R.string.flow_probe_start)) }
     val busy = remember { mutableStateOf(true) }
     var isBusy by busy
     val rom = remember { RomPanelState(context.applicationContext, scope, busy) }
@@ -229,7 +244,15 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var pendingApk by remember { mutableStateOf<GuestApk?>(null) }
     var installStatus by remember { mutableStateOf<GuestInstallStatus?>(null) }
     var fitScreen by rememberSaveable { mutableStateOf(true) }
-    val display = LocalView.current.display
+    val hostView = LocalView.current
+    if (activeSession != null) {
+        DisposableEffect(hostView) {
+            val previous = hostView.keepScreenOn
+            hostView.keepScreenOn = true
+            onDispose { hostView.keepScreenOn = previous }
+        }
+    }
+    val display = hostView.display
     val peakHz = remember(display, LocalConfiguration.current) {
         val mode = display?.mode
         if (mode == null) 0f else display.supportedModes
@@ -242,7 +265,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val frameCap = if (chosenCap.fps <= peakHz + 0.5f) chosenCap else AppOsFrameCap.DISPLAY
     fun selectRate(cap: AppOsFrameCap) {
         frameCaps[destination] = cap
-        displaySettings?.edit()?.putString(destination, cap.name)?.apply()
+        displaySettings?.edit { putString(destination, cap.name) }
     }
     val screen = if (fitScreen) previewScreen() else AppOsScreen.LEGACY
     guestFrame?.let { frame ->
@@ -257,7 +280,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             discardGuestApk(context.applicationContext, apk)
         } catch (err: Exception) {
             Log.e("OpenAVM", "APK 缓存清理失败", err)
-            userspace = userspace.copy(error = userspace.error + " 未能清理临时 APK。")
+            userspace = userspace.copy(error = listOf(userspace.error, resources.getString(R.string.flow_apk_cleanup))
+                .filter(String::isNotBlank).joinToString(" "))
         }
     }
 
@@ -289,7 +313,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         onFrame = { runId, bitmap ->
                             val current = guestFrame
                             if (current != null && current.runId == runId && current.bitmap === bitmap) {
-                                current.display?.postInvalidateOnAnimation()
+                                current.display?.takeIf { it.imageAlpha != 0 }?.postInvalidateOnAnimation()
                             } else {
                                 guestFrame = bitmap?.let { GuestFrame(runId, it) }
                             }
@@ -302,7 +326,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                     UserspaceCheck.run(context.applicationContext, File(requireNotNull(image)), includePolicy, includeGraphics) { userspace = it }
                 }
             } catch (err: CancellationException) {
-                userspace = userspace.copy(running = false, error = listOf(userspace.error, "检查已停止")
+                userspace = userspace.copy(running = false, error = listOf(userspace.error, resources.getString(R.string.flow_probe_stopped))
                     .filter(String::isNotBlank).joinToString("\n"))
                 throw err
             } catch (err: Exception) {
@@ -310,7 +334,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 userspace = userspace.copy(running = false, error = err.message ?: err.javaClass.simpleName)
             } catch (err: LinkageError) {
                 Log.e("OpenAVM", "GSI 原生接口不可用", err)
-                userspace = userspace.copy(running = false, error = "GSI 原生接口不可用 · ${err.message}")
+                userspace = userspace.copy(running = false, error = resources.getString(R.string.flow_probe_gsi_error, err.message.orEmpty()))
             } finally {
                 guestFrame = null
                 guestInput = null
@@ -318,9 +342,10 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 if (apk != null) {
                     val outcome = installStatus?.takeUnless { it == GuestInstallStatus.PENDING }
                         ?: GuestInstallStatus.UNCONFIRMED
+                    val result = resources.getString(outcome.labelRes)
                     userspace = userspace.copy(
-                        nativeStatus = "${apk.packageName} · ${outcome.label}\n${userspace.nativeStatus}",
-                        notice = outcome.label,
+                        nativeStatus = "${apk.packageName} · $result\n${userspace.nativeStatus}",
+                        notice = result,
                     )
                     releaseApk(apk)
                 }
@@ -333,11 +358,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null || isBusy || pendingApk != null) return@rememberLauncherForActivityResult
         if (apkDestination != destination) {
-            userspace = UserspaceState(error = "目标实例已更改，请重新选择 APK。")
+            userspace = UserspaceState(error = resources.getString(R.string.flow_apk_target))
             return@rememberLauncherForActivityResult
         }
         isBusy = true
-        userspace = UserspaceState(notice = "正在读取 APK 并检查签名信息…")
+        userspace = UserspaceState(notice = resources.getString(R.string.flow_apk_check))
         scope.launch {
             try {
                 pendingApk = prepareGuestApk(context.applicationContext, uri)
@@ -346,7 +371,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 throw err
             } catch (err: Exception) {
                 Log.e("OpenAVM", "APK 导入失败", err)
-                userspace = UserspaceState(error = "APK 导入失败 · ${err.message ?: err.javaClass.simpleName}")
+                userspace = UserspaceState(error = resources.getString(R.string.flow_apk_error, err.message ?: err.javaClass.simpleName))
             } finally {
                 isBusy = false
             }
@@ -391,7 +416,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         if (quickCheck) stop.complete(Unit)
         stopMicrodroid = stop
         isBusy = true
-        checkStatus = "正在创建受保护虚拟机…"
+        checkStatus = resources.getString(R.string.flow_microdroid_starting)
         scope.launch {
             try {
                 val result = MicrodroidCheck.run(context.applicationContext, stop) {
@@ -402,10 +427,10 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 throw cancelled
             } catch (err: Exception) {
                 Log.e("OpenAVM", "Microdroid 运行失败", err)
-                checkStatus = "运行失败 · ${err.javaClass.simpleName} ${err.message.orEmpty()}"
+                checkStatus = resources.getString(R.string.flow_microdroid_error, err.javaClass.simpleName, err.message.orEmpty())
             } catch (err: LinkageError) {
                 Log.e("OpenAVM", "AVF 运行时接口不可用", err)
-                checkStatus = "系统 AVF 接口不可用 · ${err.javaClass.simpleName} ${err.message.orEmpty()}"
+                checkStatus = resources.getString(R.string.flow_avf_error, err.javaClass.simpleName, err.message.orEmpty())
             } finally {
                 isBusy = false
                 stopMicrodroid = null
@@ -438,9 +463,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             isBusy = false
             result.onSuccess { probe ->
                 host = probe
-                statusMessage = gsiBackendStatus(probe.decision.backend, probe.protectedVmSupported).headline
+                statusMessage = resources.getString(gsiBackendStatus(probe.decision.backend, probe.protectedVmSupported).headline)
             }.onFailure { err ->
-                statusMessage = "探测失败：${err.message ?: "请检查原生库加载状态"}"
+                statusMessage = resources.getString(R.string.flow_probe_failed, err.message ?: resources.getString(R.string.flow_probe_check_libs))
             }
         }
     }
@@ -491,7 +516,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         if (uri == null) return@rememberLauncherForActivityResult
         val targetSlot = runCatching { ImageSlot.valueOf(pendingSlotName) }.getOrDefault(ImageSlot.SYSTEM_GSI)
         isBusy = true
-        importMessage = "正在导入并校验 ${targetSlot.label}"
+        val slotName = resources.getString(targetSlot.titleRes)
+        importMessage = resources.getString(R.string.flow_image_import, slotName)
         scope.launch {
             RomSafImporter.importFromUri(context, targetSlot, uri)
                 .onSuccess { imported ->
@@ -501,11 +527,13 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         selectedOta = null
                         revision++
                     }
-                    importMessage = "已导入 ${targetSlot.label}（${imported.report.format}，" +
-                        "${imported.report.fileSizeBytes / (1024 * 1024)} MiB）"
+                    importMessage = resources.getString(
+                        R.string.flow_image_imported, slotName, imported.report.format,
+                        imported.report.fileSizeBytes / (1024 * 1024),
+                    )
                 }
                 .onFailure { err ->
-                    importMessage = "导入失败：${err.message ?: "请重新选取有效镜像"}"
+                    importMessage = resources.getString(R.string.flow_image_failed, err.message ?: resources.getString(R.string.flow_image_invalid))
                 }
             isBusy = false
         }
@@ -537,7 +565,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 if (BuildConfig.APPOS_RUNTIME && hasGsi && prepared != null) {
                     item(key = "switch_system") {
                         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                            listOf("GSI 镜像", "卡刷包").forEachIndexed { index, label ->
+                            listOf(R.string.flow_segment_gsi, R.string.flow_segment_rom).forEachIndexed { index, label ->
                                 SegmentedButton(
                                     shape = SegmentedButtonDefaults.itemShape(index, 2),
                                     selected = (ota != null) == (index == 1),
@@ -549,7 +577,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                             userspace = UserspaceState()
                                         }
                                     },
-                                ) { Text(label) }
+                                ) { Text(stringResource(label)) }
                             }
                         }
                     }
@@ -558,7 +586,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                     val title = when {
                         ota != null -> "Android 17"
                         hasGsi -> gsiName
-                        else -> "添加系统"
+                        else -> stringResource(R.string.flow_system_add)
                     }
                     SystemCard(title, imported, ota != null, isBusy, userspace,
                         onLaunch = {
@@ -573,7 +601,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                     item(key = "result") {
                         val failed = userspace.error.isNotBlank()
                         Text(
-                            text = userspace.homeMessage.take(120) + if (isBusy) "" else "  ·  查看详情",
+                            text = if (isBusy) userspace.homeMessage.take(120)
+                            else stringResource(R.string.flow_system_details, userspace.homeMessage.take(120)),
                             modifier = Modifier.fillMaxWidth().clickable(enabled = !isBusy) { navigate(HomePage.DIAGNOSTICS) }.padding(8.dp),
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
@@ -593,15 +622,14 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 navigate = ::navigate,
                             )
                             Text(
-                                if (ota != null) "应用和数据与 GSI 分开保存。切到后台将停止运行。"
-                                else "仅支持 Android 17 DP11。切到后台将停止运行。",
+                                stringResource(if (ota != null) R.string.flow_system_ota else R.string.flow_system_gsi),
                                 modifier = Modifier.padding(horizontal = 8.dp),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 } else if (imported) {
-                    item { OutlinedButton(onClick = { navigate(HomePage.IMAGES) }) { Text("管理系统镜像") } }
+                    item { OutlinedButton(onClick = { navigate(HomePage.IMAGES) }) { Text(stringResource(R.string.flow_system_manage)) } }
                 }
             }
             if (page == HomePage.OPTIONS) {
@@ -642,7 +670,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 )
                                 if (coreVersion.isNotBlank()) {
                                     Text(
-                                        text = "引擎 $coreVersion",
+                                        text = stringResource(R.string.flow_engine, coreVersion),
                                         style = MaterialTheme.typography.labelLarge,
                                     )
                                 }
@@ -666,9 +694,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 modifier = Modifier.padding(20.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Text("Microdroid 受保护虚拟机", style = MaterialTheme.typography.titleLarge)
+                                Text(stringResource(R.string.flow_microdroid_title), style = MaterialTheme.typography.titleLarge)
                                 Text(
-                                    "通过 Vsock 与轻量虚拟机通信。离开页面后自动关机。此模式不加载 GSI 或 Android 桌面。",
+                                    stringResource(R.string.flow_microdroid_explain),
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 if (checkStatus.isNotEmpty()) {
@@ -676,19 +704,19 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 }
                                 val active = stopMicrodroid
                                 if (!canManageVm) {
-                                    Text("在电脑上执行以下命令后重新探测", style = MaterialTheme.typography.bodySmall)
+                                    Text(stringResource(R.string.flow_adb_explain), style = MaterialTheme.typography.bodySmall)
                                     Text("adb shell pm grant ${context.packageName} android.permission.MANAGE_VIRTUAL_MACHINE")
                                 } else if (active != null) {
                                     Button(enabled = !active.isCompleted, onClick = { active.complete(Unit) }) {
-                                        Text("停止虚拟机")
+                                        Text(stringResource(R.string.flow_vm_stop))
                                     }
                                 } else {
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Button(enabled = !isBusy, onClick = { startMicrodroid(false) }) {
-                                            Text("启动 Microdroid")
+                                            Text(stringResource(R.string.flow_microdroid_start))
                                         }
                                         OutlinedButton(enabled = !isBusy, onClick = { startMicrodroid(true) }) {
-                                            Text("快速自检")
+                                            Text(stringResource(R.string.flow_microdroid_test))
                                         }
                                     }
                                 }
@@ -712,19 +740,19 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Text(
-                                    text = "自定义 GSI 启动条件",
+                                    text = stringResource(R.string.flow_gsi_requirements),
                                     style = MaterialTheme.typography.titleLarge,
                                 )
                                 PolicyRow(
-                                    label = "GSI 后端",
-                                    value = gsiBackendStatus(decision.backend, protectedVmSupported).label,
+                                    label = stringResource(R.string.flow_gsi_backend),
+                                    value = stringResource(gsiBackendStatus(decision.backend, protectedVmSupported).label),
                                 )
-                                PolicyRow(label = "宿主处理器", value = probe.socLabel)
-                                PolicyRow(label = "宿主 EGL 驱动配置", value = probe.eglDriverLabel)
-                                PolicyRow(label = "Hypervisor", value = hypervisorLabel(decision.hypervisor))
-                                PolicyRow(label = "CPU 拓扑", value = decision.cpuTopology)
-                                PolicyRow(label = "内核档位", value = decision.kernelProfile)
-                                PolicyRow(label = "内存预算", value = "${decision.recommendedGuestRamMib} MiB")
+                                PolicyRow(label = stringResource(R.string.flow_host_soc), value = probe.socLabel)
+                                PolicyRow(label = stringResource(R.string.flow_host_egl), value = probe.eglDriverLabel)
+                                PolicyRow(label = stringResource(R.string.flow_hypervisor), value = hypervisorLabel(decision.hypervisor))
+                                PolicyRow(label = stringResource(R.string.flow_cpu_topology), value = decision.cpuTopology)
+                                PolicyRow(label = stringResource(R.string.flow_kernel_profile), value = decision.kernelProfile)
+                                PolicyRow(label = stringResource(R.string.flow_memory), value = "${decision.recommendedGuestRamMib} MiB")
 
                                 if (decision.diagnostics.isNotEmpty()) {
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -744,7 +772,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                         onClick = { refreshCapabilities() },
                                         shapes = ButtonDefaults.shapes(),
                                     ) {
-                                        Text("重新探测")
+                                        Text(stringResource(R.string.flow_recheck))
                                     }
                                     if (decision.backend == "avf_awaiting_one_time_grant") {
                                         FilledTonalButton(
@@ -754,11 +782,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                                 )
                                                 val cm = context.getSystemService(ClipboardManager::class.java)
                                                 cm?.setPrimaryClip(ClipData.newPlainText("OpenAVM ADB Grant", cmd))
-                                                statusMessage = "已复制一次性 ADB 授权命令，执行后点击“重新探测”"
+                                                statusMessage = resources.getString(R.string.flow_adb_copied)
                                             },
                                             shapes = ButtonDefaults.shapes(),
                                         ) {
-                                            Text("复制授权命令")
+                                            Text(stringResource(R.string.flow_adb_copy))
                                         }
                                     }
                                 }
@@ -781,7 +809,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                             onClick = {
                                 val decision = quirkDecision ?: return@Button
                                 isBusy = true
-                                statusMessage = "正在准备可写数据盘与启动规格"
+                                statusMessage = resources.getString(R.string.flow_avf_prepare)
                                 scope.launch {
                                     val prepared = withContext(Dispatchers.IO) {
                                         runCatching {
@@ -814,7 +842,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                             )
                                             val parsed = JSONObject(specEnvelope)
                                             if (parsed.optString("ok") != "true") {
-                                                error(parsed.optString("error", "请先导入全部必需镜像"))
+                                                error(parsed.optString("error", resources.getString(R.string.flow_avf_required)))
                                             }
                                             parsed.getJSONObject("data").toString()
                                         }
@@ -832,13 +860,13 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                         }
                                         context.startActivity(displayIntent)
                                     }.onFailure { err ->
-                                        statusMessage = "无法启动：${err.message ?: "请检查镜像完整性"}"
+                                        statusMessage = resources.getString(R.string.flow_avf_launch_error, err.message ?: resources.getString(R.string.flow_avf_image_check))
                                     }
                                 }
                             },
                         ) {
                             Text(
-                                text = if (isBusy) "准备中" else "启动 AVF 实例",
+                                text = stringResource(if (isBusy) R.string.flow_avf_busy else R.string.flow_avf_start),
                                 style = MaterialTheme.typography.titleMedium,
                             )
                         }
@@ -851,13 +879,13 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                 context.startActivity(Intent(context, VmDisplayActivity::class.java))
                             },
                         ) {
-                            Text("显示窗口")
+                            Text(stringResource(R.string.flow_vm_window))
                         }
                     }
                 }
             }
             if (page == HomePage.IMAGES || page == HomePage.DIAGNOSTICS) {
-                if (page == HomePage.DIAGNOSTICS) item { Text("AVF 启动文件", style = MaterialTheme.typography.titleLarge) }
+                if (page == HomePage.DIAGNOSTICS) item { Text(stringResource(R.string.flow_avf_files), style = MaterialTheme.typography.titleLarge) }
                 if (importMessage.isNotEmpty()) item {
                     Text(importMessage, Modifier.padding(8.dp), style = MaterialTheme.typography.bodyMedium)
                 }
@@ -874,7 +902,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                             supportingContent = {
                                 Text(
-                                    text = if (isReady) "已导入" else "未导入",
+                                    text = stringResource(if (isReady) R.string.flow_image_ready else R.string.flow_image_missing),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (isReady) {
                                         MaterialTheme.colorScheme.primary
@@ -892,12 +920,12 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                     },
                                     shapes = ButtonDefaults.shapes(),
                                 ) {
-                                    Text(if (isReady) "替换" else "选取")
+                                    Text(stringResource(if (isReady) R.string.flow_image_replace else R.string.flow_image_select))
                                 }
                             },
                         ) {
                             Text(
-                                text = if (slot == ImageSlot.SYSTEM_GSI) "GSI 系统镜像" else slot.label,
+                                text = stringResource(slot.titleRes),
                                 style = MaterialTheme.typography.titleMedium,
                             )
                         }
