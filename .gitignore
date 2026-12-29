@@ -71,6 +71,7 @@ local.properties
 keystore.properties
 
 # Local scratch, indexes, traces & OS metadata
+/local-research/
 .scratch/
 .codegraph/
 .agent/rules/
