@@ -18,8 +18,9 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 | `serde` / `serde_json` / `sha2` / `thiserror` / `jni` | MIT OR Apache-2.0 | Rust 工作区直接依赖 |
 | [crc32c 0.6.9](https://github.com/zowens/crc32c) | MIT OR Apache-2.0 | 宿主与 Guest 复用 `openavm-protocol` 的 CRC32C 校验 |
 | [socket2 0.6.7](https://github.com/rust-lang/socket2) / [libc 0.2.192](https://github.com/rust-lang/libc) | MIT OR Apache-2.0 | Guest 的 Linux / Android 监听器使用 `socket2` 的 `all` 功能提供 AF_VSOCK 地址、监听和收发接口，`libc` 提供 CID 常量。另仅在 Linux / Android 的 AppOS Binder 调试探针中通过 `libc` 发送、接收和校验 `SCM_RIGHTS` 辅助数据 |
-| AndroidX / Jetpack Compose / Material 3 / Kotlin Coroutines | Apache-2.0 | Android 宿主应用直接依赖 |
-| [AppOS 矢量图标](https://github.com/jacksonlin-labs/AppOS/tree/534fd482ab53791365a2f51b476595e8cfcac381/loader/app/res/drawable) | Apache-2.0 · Copyright 2026 AppOS contributors | [首页图标](host-app/app/src/main/res/drawable)使用该提交的 arrow_back、branch、chevron_right、import、install、phone、play、power、terminal、tune。将上游 color_text 改为由 Compose 着色，保留路径和[随包许可与声明](scripts/build-userspace-binder.sh#L107-L109)。首页装饰复用 Material 3 Expressive 的 Cookie9Sided 与 Sunny。 |
+| AndroidX / Jetpack Compose / Material 3 / Kotlin Coroutines | Apache-2.0 | Android 宿主应用直接依赖。导航、分组列表、动态配色和首页图形使用 Material 3 Expressive。 |
+| [Google Material Symbols Rounded](https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/android) | Apache-2.0 | [导航、设置和虚拟机控制图标](host-app/app/src/main/res/drawable)使用该提交的 Android 24 px 矢量资源。保留路径，移除主题 tint 属性，由 Compose 着色。[随包声明和许可证](host-app/app/src/main/assets/licenses/Material-Symbols.txt) |
+| [AppOS 矢量图标](https://github.com/jacksonlin-labs/AppOS/tree/534fd482ab53791365a2f51b476595e8cfcac381/loader/app/res/drawable) | Apache-2.0 · Copyright 2026 AppOS contributors | [操作图标](host-app/app/src/main/res/drawable)使用该提交的 arrow_back、branch、chevron_right、import、install、phone、play、power、terminal、tune。将上游 color_text 改为由 Compose 着色，保留路径和[随包许可与声明](scripts/build-userspace-binder.sh#L107-L109)。 |
 
 ### 受保护虚拟机
 
