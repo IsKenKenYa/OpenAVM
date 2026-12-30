@@ -9,6 +9,7 @@ import android.content.res.Resources;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Choreographer;
 import android.view.Display;
 import android.view.FrameMetrics;
 import android.view.Gravity;
@@ -20,6 +21,7 @@ import android.view.animation.LinearInterpolator;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.Locale;
 import java.util.LongSummaryStatistics;
@@ -36,7 +38,10 @@ public final class MainActivity extends Activity {
     private CheckBox peak;
     private float previousRate;
     private String policy, firstRates;
-    private LongSummaryStatistics gpuNs;
+    private LongSummaryStatistics gpuNs, stepNs;
+    private Choreographer.VsyncCallback timeline;
+    private long nextSample;
+    private int samples, budgeted, atBudget;
     private TextView result;
     private ObjectAnimator motion;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -80,13 +85,32 @@ public final class MainActivity extends Activity {
         result.setGravity(Gravity.CENTER);
         result.setTextColor(0xff172849);
         page.addView(result);
-        setContentView(page);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(page);
+        setContentView(scroll);
         update(false);
     }
 
     private static String rates(Display display) {
         return String.format(Locale.ROOT, "%.2f/%.2f",
                 display.getMode().getRefreshRate(), display.getRefreshRate());
+    }
+
+    // EventThread spaces the candidates of ONE callback by the app's period.
+    // Gaps between callbacks can also include missed frames. Reject ambiguous samples.
+    static long candidateStep(Choreographer.FrameTimeline[] choices) {
+        long step = 0;
+        for (int i = 1; i < choices.length; i++) {
+            long gap = choices[i].getExpectedPresentationTimeNanos()
+                    - choices[i - 1].getExpectedPresentationTimeNanos();
+            if (gap <= 0 || (i > 1 && gap != step)
+                    || gap != choices[i].getDeadlineNanos() - choices[i - 1].getDeadlineNanos()) {
+                return 0;
+            }
+            step = gap;
+        }
+        return step;
     }
 
     // The default run leaves Android's refresh policy untouched. The paired
@@ -124,7 +148,23 @@ public final class MainActivity extends Activity {
         final long end = start + 30_000_000_000L;
         frames = lost = 0;
         last = 0;
+        samples = budgeted = atBudget = 0;
+        LongSummaryStatistics steps = new LongSummaryStatistics();
+        stepNs = steps;
+        nextSample = start;
+        Choreographer choreographer = Choreographer.getInstance();
+        Choreographer.VsyncCallback sample = data -> {
+            if (timeline == null || stepNs != steps) return;
+            long time = data.getFrameTimeNanos();
+            nextSample = time + 500_000_000L;
+            if (time < start || time >= end) return;
+            samples++;
+            long step = candidateStep(data.getFrameTimelines());
+            if (step > 0) steps.accept(step);
+        };
+        timeline = sample;
         listener = (window, metrics, dropped) -> {
+            if (timeline != sample) return;
             long vsync = metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP);
             if (vsync < start || vsync >= end) return;
             lost += dropped;
@@ -132,6 +172,16 @@ public final class MainActivity extends Activity {
                 if (frames == 0) firstRates = rates(display);
                 long duration = metrics.getMetric(FrameMetrics.GPU_DURATION);
                 if (duration > 0) gpuNs.accept(duration);
+                long budget = metrics.getMetric(FrameMetrics.DEADLINE);
+                long total = metrics.getMetric(FrameMetrics.TOTAL_DURATION);
+                if (budget > 0 && total > 0) {
+                    budgeted++;
+                    if (total >= budget) atBudget++;
+                }
+                if (vsync >= nextSample) {
+                    nextSample = Long.MAX_VALUE; // at most one outstanding callback
+                    choreographer.postVsyncCallback(sample);
+                }
                 last = vsync;
                 frames++;
             }
@@ -155,6 +205,8 @@ public final class MainActivity extends Activity {
         ui.removeCallbacks(finishRun);
         getWindow().removeOnFrameMetricsAvailableListener(listener);
         listener = null;
+        Choreographer.getInstance().removeVsyncCallback(timeline);
+        timeline = null;
         String finalRates = complete ? rates(counter.getDisplay()) : "";
         if (peak.isChecked()) {
             WindowManager.LayoutParams params = getWindow().getAttributes();
@@ -172,6 +224,9 @@ public final class MainActivity extends Activity {
         }
         String gpu = gpuNs.getCount() == 0 ? "unavailable" :
                 String.format(Locale.ROOT, "%.2f ms (%d)", gpuNs.getAverage() / 1e6, gpuNs.getCount());
+        String step = stepNs.getCount() == 0 ? "unavailable" :
+                String.format(Locale.ROOT, "%.2f–%.2f ms", stepNs.getMin() / 1e6, stepNs.getMax() / 1e6);
+        String budget = budgeted == 0 ? "unavailable" : atBudget + "/" + budgeted;
         String snapshot = "?";
         int scale = getResources().getIdentifier("config_highResTaskSnapshotScale", "dimen", "android");
         if (scale != 0) {
@@ -182,9 +237,11 @@ public final class MainActivity extends Activity {
             }
         }
         result.setText(String.format(Locale.ROOT,
-                "%d UI frames · %.2f/s · %d lost reports\n%s\nMode/app Hz %s\nHWUI GPU %s\nSnapshot scale %s",
+                "%d UI frames · %.2f/s · %d lost reports\n%s\nMode/app Hz %s\n"
+                + "Timeline step %s (%d/%d)\nAt/over budget %s\nHWUI GPU %s\nSnapshot scale %s",
                 frames, frames / 30.0, lost, policy,
-                firstRates.equals(finalRates) ? firstRates : firstRates + " → " + finalRates, gpu, snapshot));
+                firstRates.equals(finalRates) ? firstRates : firstRates + " → " + finalRates,
+                step, stepNs.getCount(), samples, budget, gpu, snapshot));
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {

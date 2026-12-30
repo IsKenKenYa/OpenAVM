@@ -118,6 +118,13 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 3. 另测连续滚动和应用切换。使用下方命令采集**实际输出图层**，不要选中宿主控制栏或背景窗口。保持连续运动覆盖整个采样窗口。图层重建后重新选择。若采样不重叠，缩短间隔再测。另跑一轮 Perfetto 对照 `OpenAVM.*` 计数器，核对采样本身的开销。
 4. 单独检查最近任务与从主页恢复。检查缩略图是否正确、有无黑图，核对 `display_reads`、`buffer_reads`、`read_pixels` 的变化。还需覆盖二次启动、触控、窗口重绑、安装和联网。
 
+验收应用 1.3 增加两项读数。宿主和 Guest 使用同一版本，逐项对照。
+
+- `Timeline step` 每隔约半秒在动画期间取一次[候选时间线](https://developer.android.com/reference/android/view/Choreographer.FrameData#getFrameTimelines())，显示相邻候选的最小和最大间隔、有效次数与总次数。只比较同一次回调内的候选，至少两项，预期呈现时间和截止时间的差值须一致且为正。[Android 14](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android14-release/services/surfaceflinger/Scheduler/EventThread.cpp#597) 和 [Android 17](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/Scheduler/EventThread.cpp#712) 按应用周期生成这些候选。厂商实现可能不同。
+- `At/over budget` 统计总时长达到或超过[应用帧预算](https://developer.android.com/reference/android/view/FrameMetrics#DEADLINE)的帧数和有效帧数。总时长或预算非正的样本不参与。缺少有效数据时显示 `unavailable`。
+
+若应用每秒报告约 48 帧，候选间隔稳定在 20.83 ms，先查刷新策略。若间隔约 6.94 ms，优先对照超时、回调丢失、应用出帧和交换等待。这两项读数只代表测试窗口，设置页和桌面的实际呈现需单独采集。
+
 以下命令使用 Bash，先选定并核对 `serial`。将 `layer` 设为列表中完整的目标图层名，保留编号。含单引号的名称需要另行转义。原始采样和跟踪仅存本地。
 
 ```bash
