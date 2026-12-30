@@ -136,7 +136,16 @@
 +        s.renderer->setVsyncHz(hz);
 +    }
      s.lib->getGlesVersion(&s.glesMajor, &s.glesMinor);
-@@ -577,2 +543,12 @@
+@@ -553,6 +519,8 @@
+     for (char c : in) {
+         if (c == '"' || c == '\\') out += '\\';
+         out += (static_cast<unsigned char>(c) < 32) ? ' ' : c;
++        // Two escaped diagnostics share a 1 KiB header. Never split a JSON token.
++        if (out.size() > 320) return "[diagnostic too long]";
+     }
+     return out;
+ }
+@@ -577,2 +545,12 @@
          json += buf;
 +        json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
 +        json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
@@ -149,7 +158,7 @@
 +        json += "\"egl_lock_us\":" + std::to_string(sStats.swapLockUs.load()) + ",";
 +        json += "\"surface_fences\":" + std::to_string(sStats.surfaceFences.load()) + ",";
      }
-@@ -741,2 +717,45 @@
+@@ -741,2 +719,45 @@
 
 +// The address-space memfd is the only DMA target for this Guest.
 +extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void* ptr, uint32_t size) {
@@ -195,7 +204,7 @@
 +}
 +
  // 0, or -errno: the name is taken, or the socket could not be made.
-@@ -768,4 +787,3 @@
+@@ -768,4 +789,3 @@
      std::thread(acceptLoop).detach();
 -    logf(ANDROID_LOG_INFO, "listening on @%s, %dx%d", state->name.c_str(), host->width,
 -         host->height);
