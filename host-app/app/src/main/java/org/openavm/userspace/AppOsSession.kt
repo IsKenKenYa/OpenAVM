@@ -17,11 +17,17 @@ internal class AppOsSession {
     @Volatile private var live = false
     @Volatile private var fallback = false
     @Volatile private var disconnected = false
+    @Volatile private var leftForeground = false
 
     fun requestStop() = stop.set(true)
+    fun leavingForeground() { leftForeground = true }
     fun streamFrame() { live = true }
     fun fallbackFrame() { fallback = true }
     fun disconnect() { disconnected = true }
+
+    // A zero exit code or a generic coroutine cancellation alone says nothing about the display.
+    fun canRememberGpu(posted: Boolean, end: End?, cancelled: Boolean = false): Boolean =
+        posted && !disconnected && (if (cancelled) leftForeground && end == null else end == End.USER)
 
     // A static display can stay idle indefinitely. A broken control channel cannot.
     internal fun check(elapsedMs: Long, tooHot: Boolean): End? = when {

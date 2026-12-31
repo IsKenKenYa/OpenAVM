@@ -61,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import org.openavm.BuildConfig
 import org.openavm.R
+import org.openavm.userspace.GuestGpuSettings
 import org.openavm.userspace.GuestNetworkSettings
 import org.openavm.userspace.UserspaceGuest
 import org.openavm.userspace.inspectGsiInfo
@@ -220,9 +221,12 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var guestInput by remember { mutableStateOf<AppOsInput?>(null) }
     var activeSession by remember { mutableStateOf<AppOsSession?>(null) }
     var trimCached by remember(destination, revision, activeSession) { mutableStateOf(false) }
-    var nativeGpu by remember(destination, revision, activeSession) { mutableStateOf(false) }
-    var gpuDesktop by remember(destination, revision, activeSession) { mutableStateOf(false) }
-    var guestVulkan by remember(destination, revision, activeSession, gpuDesktop) { mutableStateOf(false) }
+    val savedGpu = remember { mutableStateMapOf<String, String>() }
+    var gpu by remember(destination, revision, activeSession, restoring) {
+        mutableStateOf(if (activeSession == null) GuestGpuSettings.read(savedGpu, destination) else null)
+    }
+    var rememberGpu by remember(destination, revision, activeSession, restoring) { mutableStateOf(gpu != null) }
+    val nativeGpu = gpu?.physical == true
     var networkPrefs by remember { mutableStateOf<SharedPreferences?>(null) }
     val networkChoices = remember { mutableStateMapOf<String, Boolean>() }
     val internet = GuestNetworkSettings.read(networkChoices, destination)
@@ -287,6 +291,15 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         frameCaps[destination] = cap
         displaySettings?.edit { putString(destination, cap.name) }
     }
+    fun forgetGpu(slot: String) {
+        val key = GuestGpuSettings.key(slot)
+        savedGpu.remove(key)
+        displaySettings?.edit { remove(key) }
+    }
+    fun rememberGpuForSystem(enabled: Boolean) {
+        rememberGpu = enabled
+        if (!enabled) forgetGpu(destination)
+    }
     val screen = if (fitScreen) previewScreen(startFullscreen) else AppOsScreen.LEGACY
     val rate = frameCap.windowRate(peakHz)
     val hz = if (frameCap.fps > 0) frameCap.fps else if (rate > 0f) kotlin.math.round(rate).toInt().coerceIn(10, 240) else 60
@@ -295,11 +308,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     }
     val window = LocalWindowInfo.current.containerSize
     val desktop = when {
-        !gpuDesktop -> null
+        gpu == null -> null
         nativeGpu && phone != null -> phone
         startFullscreen && fitScreen -> AppOsGpuDisplay.fitted(screen, hz).fitWindow(window.width, window.height)
         else -> AppOsGpuDisplay.fitted(screen, hz)
-    }?.copy(vulkan = guestVulkan)
+    }?.copy(vulkan = gpu?.vulkan == true)
     guestFrame?.let { frame ->
         // Starting a session clears the one-shot GPU switches. Only the running
         // session's direct surface frame (no bitmap) identifies a GPU desktop.
@@ -334,6 +347,10 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         val image = importedPaths[ImageSlot.SYSTEM_GSI]
         if (image == null && (!native || ota == null)) return
         if (apk != null && apkDestination != destination) return
+        val gpuKey = GuestGpuSettings.key(destination)
+        val saveGpu = if (native && apk == null && gpuMode != null && rememberGpu) {
+            GuestGpuSettings.selected(nativeGpu && phone != null, gpuMode.vulkan)
+        } else null
         val stopped = resources.getString(if (native) R.string.flow_vm_ended else R.string.flow_probe_stopped)
         isBusy = true
         installStatus = apk?.let { GuestInstallStatus.PENDING }
@@ -343,6 +360,21 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 if (native) {
                     val session = AppOsSession()
                     activeSession = session
+                    if (gpuMode != null) {
+                        gpu = null
+                        rememberGpu = false
+                    }
+                    // Consume the previous success before starting the renderer, including across process death.
+                    if (saveGpu != null) {
+                        savedGpu.remove(gpuKey)
+                        val prefs = requireNotNull(displaySettings)
+                        val consumed = withContext(Dispatchers.IO) {
+                            !prefs.contains(gpuKey) || prefs.edit().remove(gpuKey).commit()
+                        }
+                        check(consumed) {
+                            resources.getString(R.string.settings_gpu_reset_failed)
+                        }
+                    }
                     AppOsRuntime.run(
                         context.applicationContext, source,
                         session = session,
@@ -368,6 +400,12 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         },
                         apk = apk,
                         onInstall = { installStatus = it },
+                        onCleanGpuStop = {
+                            if (saveGpu != null) {
+                                displaySettings?.edit { putString(gpuKey, saveGpu.name) }
+                                savedGpu[gpuKey] = saveGpu.name
+                            }
+                        },
                     ) { userspace = if (it.running) it else it.stopped(native, stopped) }
                 } else {
                     UserspaceCheck.run(context.applicationContext, File(requireNotNull(image)), includePolicy, includeGraphics) { userspace = it }
@@ -449,6 +487,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 stopMicrodroid?.complete(Unit)
+                activeSession?.leavingForeground()
                 guestCheck?.cancel()
             }
         }
@@ -528,9 +567,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 }
             }
         }
-        val (prefs, saved) = withContext(Dispatchers.IO) {
+        val (prefs, saved, gpuAvailable) = withContext(Dispatchers.IO) {
             val preferences = context.getSharedPreferences("guest_display_rates", Context.MODE_PRIVATE)
-            preferences to preferences.all
+            Triple(preferences, preferences.all, BuildConfig.GFX_DESKTOP && GuestGpuSettings.hasBaseDriver(context.cacheDir))
         }
         val (netPrefs, choices) = withContext(Dispatchers.IO) {
             val preferences = context.getSharedPreferences("guest_network", Context.MODE_PRIVATE)
@@ -543,6 +582,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         displaySettings = prefs
         startFullscreen = saved[START_FULLSCREEN] == true
         for ((slot, value) in saved) {
+            if (gpuAvailable && slot.startsWith(GuestGpuSettings.PREFIX) && value is String) savedGpu[slot] = value
             AppOsFrameCap.entries.firstOrNull { it.name == value }?.let { frameCaps[slot] = it }
         }
         importedPaths.putAll(existing)
@@ -579,6 +619,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 .onSuccess { imported ->
                     importedPaths[targetSlot] = imported.localPath
                     if (targetSlot == ImageSlot.SYSTEM_GSI) {
+                        forgetGpu("gsi")
                         userspace = UserspaceState()
                         selectedOta = null
                         revision++
@@ -689,8 +730,13 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         trimCached, { trimCached = it }, internet.enabled,
                         { saveNetwork(internet.copy(enabled = it)) }, internet.regionalProbe,
                         { saveNetwork(internet.copy(regionalProbe = it)) },
-                        { gpuDesktop = it }, phone,
-                        nativeGpu, { nativeGpu = it }, { guestVulkan = it }, startFullscreen, { enabled ->
+                        { enabled ->
+                            gpu = if (enabled) GuestGpuSettings.FITTED else null
+                            if (!enabled) rememberGpuForSystem(false)
+                        }, phone,
+                        nativeGpu, { gpu = GuestGpuSettings.selected(it, gpu?.vulkan == true) },
+                        { gpu = GuestGpuSettings.selected(nativeGpu, it) },
+                        rememberGpu, ::rememberGpuForSystem, startFullscreen, { enabled ->
                             startFullscreen = enabled
                             displaySettings?.edit { putBoolean(START_FULLSCREEN, enabled) }
                         })

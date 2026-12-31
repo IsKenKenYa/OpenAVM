@@ -93,11 +93,13 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 1. 从有权使用的本地镜像提取 Vendor。将含 `bin`、`lib64`、`etc` 的目录作为 `VENDOR_ROOT`，用现有 NDK 的 `llvm-readelf` 运行 `python3 scripts/appos/goldfish-stage.py "$VENDOR_ROOT" "$LLVM_READELF"`。脚本离线检查[清单](../../scripts/appos/goldfish-17096306.txt)、43 个 ARM64 ELF 的依赖与 16 KiB LOAD 对齐、3 个 VINTF 片段和原始 NOTICE。检查未覆盖运行时动态加载或 16 KiB 页设备启动。
 2. 使用含[桌面补丁](../../scripts/appos/goldfish-display.patch)的 AppOS 运行时和下文的 `-PopenavmGfxProbe=true` Debug 变体。保留 DP11 及其非图形配套组件。虚拟机停止时，将 `target/goldfish-37.2/openavm-goldfish-17096306.tar` 作为 `BUNDLE`，仅执行下文的 `adb ... exec-in` 解包命令。原始 NOTICE 随缓存保留。46 个 Vendor 路径对应 16 个通知内容 ID，汇总 XML 有格式错误，路径匹配不能替代逐项授权核对。请勿发布此归档或将其加入 APK。
-3. 在「设置」的「显示与性能」分组中单次启用 GPU 桌面。启动时[核验缓存](../../scripts/appos/openavm_egl.rs)，选用该版本配套的 Ranchu 分配器、Mapper、[HWC3](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/) 与模拟 GLES 库，跳过普通预览服务。显示配置和请求频率通过 bootconfig 提供。普通启动继续使用原有图形栈。
+3. 在「设置」的「显示与性能」分组中启用 GPU 桌面，默认仅本次有效。启动时[核验缓存](../../scripts/appos/openavm_egl.rs)，选用该版本配套的 Ranchu 分配器、Mapper、[HWC3](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/) 与模拟 GLES 库，跳过普通预览服务。显示配置和请求频率通过 bootconfig 提供。普通启动继续使用原有图形栈。
 
 **可选 Ranchu Vulkan**　在第 1 步的命令末尾加 `--vulkan`，从相同 Vendor 验证 [Vulkan 驱动、zlib 和 Zstandard](../../scripts/appos/goldfish-vulkan-17096306.txt)。使用第 2 步的方式额外导入 `openavm-goldfish-17096306-vulkan.tar`。它有独立目录，共 50 个文件，含 46 个 ARM64 ELF。保留原来的 47 文件 GLES 缓存。两个归档都只用于本机调试。
 
-开启 GPU 桌面后可勾选「界面与应用使用 Vulkan」，仅对本次会话生效。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+开启 GPU 桌面后可勾选「界面与应用使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+
+选择「记住此实例的 GPU 设置」后，普通启动会在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。安装 APK 和诊断不会写入新的 GPU 偏好。
 
 图形进程注册与渲染指令走不同连接。[控制通道](../../scripts/appos/goldfish-vk-map.patch)等 gfxstream 建立进程序列号后再向 Guest 返回进程 ID。共享映射只接受本连接拥有的分配和唯一匹配长度的数据 FD。AHardwareBuffer 在 GPU 间共享时无需经 CPU 搬运像素。线性图片的显式主机访问、无法共享的格式和任务缩略图仍可能发生复制。用 `vk_submits`、`vk_cb_releases` 和 `vk_cb_wait_us` 核对实际工作与等待开销，另查 `gl_read_bytes`、`vk_staged_bytes`、`vk_linear_in/out`、`vk_to_gl_bytes` 和 `gl_to_vk_bytes`。仅声明扩展不能证明外部栅栏已正确传递。
 

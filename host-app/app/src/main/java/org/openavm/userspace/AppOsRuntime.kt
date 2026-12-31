@@ -451,6 +451,7 @@ internal object AppOsRuntime {
         regionalProbe: Boolean = false,
         apk: GuestApk? = null,
         onInstall: (GuestInstallStatus) -> Unit = {},
+        onCleanGpuStop: () -> Unit = {},
         update: (UserspaceState) -> Unit,
     ) = exclusiveSession {
         check(BuildConfig.APPOS_RUNTIME && context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
@@ -462,6 +463,7 @@ internal object AppOsRuntime {
             onFrame != null && onInput != null && apk == null && !trimCached))
         var gfxSummary: String? = null
         var gpuPosted = false
+        var initReturned = false
         var delivered = 0
         var streamed = 0
         var queued = 0
@@ -480,7 +482,7 @@ internal object AppOsRuntime {
             check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) { "此版加载器仅支持 4 KiB 页" }
             val base = context.dataDir.canonicalFile
             if (desktop != null) {
-                check(Files.isDirectory(context.cacheDir.resolve("openavm-goldfish-17096306").toPath(), NOFOLLOW_LINKS)) {
+                check(GuestGpuSettings.hasBaseDriver(context.cacheDir)) {
                     context.getString(org.openavm.R.string.start_gpu_missing)
                 }
             }
@@ -526,7 +528,7 @@ internal object AppOsRuntime {
                     suspend fun runInit() = collectGuestOutput(builder.start(), timeout, nativeInit = true, nativeStop = {
                         end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
                         end != null
-                    })
+                    }).also { initReturned = true }
                     if (desktop != null) {
                         withAppOsGfx(context, builder, id, screen, desktop, session,
                             requireNotNull(onInput), { report, posted ->
@@ -605,10 +607,16 @@ internal object AppOsRuntime {
             30_000L, ::checkedInitLibraries)
         status += "。已解析 init 的 26 个依赖库"
         progress("正在启动原版 init 并核对 Guest 策略…")
-        val init = withInitDiagnostics(log, id, ::frameReport) {
-            call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE) {
-                it.clean() && bootStep(it.stderr) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
+        val init = try {
+            withInitDiagnostics(log, id, ::frameReport) {
+                call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE) {
+                    it.clean() && bootStep(it.stderr) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
+                }
             }
+        } catch (cancelled: CancellationException) {
+            // A late ON_STOP must not turn an already returned PROCESS_EXIT into a user stop.
+            if (!initReturned && session.canRememberGpu(gpuPosted, end, cancelled = true)) onCleanGpuStop()
+            throw cancelled
         }
         val stop = buildString {
             if (init.stderr.contains("] init: critical process 'keystore2' exited 4 times before boot completed")) {
@@ -637,6 +645,7 @@ internal object AppOsRuntime {
             streamed == delivered -> "已接收 $streamed 帧连续画面"
             else -> "连续画面 $streamed 帧，低帧率回退 ${delivered - streamed} 帧"
         }
+        if (!init.timedOut && !init.pipeIncomplete && session.canRememberGpu(gpuPosted, end)) onCleanGpuStop()
         update(UserspaceState(
             nativeStatus = "$status。${bootStep(init.stderr).message}。$milestone。$frames。$stop。",
             notice = stop,

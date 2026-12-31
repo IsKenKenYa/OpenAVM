@@ -11,7 +11,10 @@
     <string name="settings_connectivity">Network</string>
     <string name="settings_resources">Memory and storage</string>
     <string name="settings_fit_native">Full resolution is in use</string>
-    <string name="settings_gpu_help">Experimental · For this launch only</string>
+    <string name="settings_gpu_help">Experimental · Applies to one launch by default</string>
+    <string name="settings_remember_gpu">Remember GPU settings for this system</string>
+    <string name="settings_remember_gpu_help">Reuse these choices after the GPU submits a frame and you stop the system or leave OpenAVM. After an unexpected exit, turn GPU mode on again manually.</string>
+    <string name="settings_gpu_reset_failed">Could not clear the previous GPU settings. Turn off GPU mode and try again.</string>
     <string name="settings_gpu_blocked">Turn off cache cleanup first</string>
     <string name="settings_trim_blocked">Unavailable in GPU mode</string>
     <string name="images_gsi_help">Choose a system.img file. Only Android 17 DP11 can start in the experimental engine.</string>

@@ -3,7 +3,7 @@
 <resources>
     <string name="start_gpu">GPU desktop</string>
     <string name="start_vulkan">Vulkan for UI and apps</string>
-    <string name="start_vulkan_help">Try Vulkan for this session. If components are missing or the host can’t start Vulkan, OpenGL ES is used instead.</string>
+    <string name="start_vulkan_help">Try Vulkan. If components are missing or the host can’t start Vulkan, OpenGL ES is used instead.</string>
     <string name="start_gpu_posted">The GPU submitted frames to the display.</string>
     <string name="start_gpu_no_frame">The GPU did not submit a frame.</string>
     <string name="start_gpu_missing">Prepare the matching Goldfish graphics components before using GPU mode.</string>

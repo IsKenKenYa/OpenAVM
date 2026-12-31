@@ -46,19 +46,21 @@ internal fun RunOptions(
     onGpu: (Boolean) -> Unit,
     phone: AppOsGpuDisplay?, nativeGpu: Boolean, onNativeGpu: (Boolean) -> Unit,
     onVulkan: (Boolean) -> Unit,
+    rememberGpu: Boolean, onRememberGpu: (Boolean) -> Unit,
     startFullscreen: Boolean, onFullscreen: (Boolean) -> Unit,
 ) {
     val gpuDesktop = desktop != null
     val native = phone?.takeIf { gpuDesktop && nativeGpu }
     val canChooseNative = BuildConfig.GFX_DESKTOP && gpuDesktop && phone != null
-    val canChooseVulkan = BuildConfig.GFX_DESKTOP && gpuDesktop
+    val showGpuOptions = BuildConfig.GFX_DESKTOP && gpuDesktop
     var showRates by rememberSaveable { mutableStateOf(false) }
 
     HomePanels(system = {
         ResolutionSummary(phone, desktop?.width ?: screen.width, desktop?.height ?: screen.height)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             SectionHeading(R.string.start_page_options)
-            val count = 3 + listOf(BuildConfig.GFX_DESKTOP, canChooseNative, canChooseVulkan).count { it }
+            val count = 3 + listOf(BuildConfig.GFX_DESKTOP, canChooseNative).count { it } +
+                if (showGpuOptions) 2 else 0
             SegmentedListItem(
                 onClick = { showRates = true }, enabled = !busy,
                 shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -80,10 +82,14 @@ internal fun RunOptions(
             if (canChooseNative) {
                 SettingSwitch(R.drawable.ic_phone, R.string.start_native_gpu, nativeGpu, !busy, onNativeGpu, 3, count)
             }
-            if (canChooseVulkan) {
+            if (showGpuOptions) {
                 SettingSwitch(
-                    R.drawable.ic_layers, R.string.start_vulkan, desktop?.vulkan == true, !busy,
-                    onVulkan, count - 2, count, hint = R.string.start_vulkan_help,
+                    R.drawable.ic_layers, R.string.start_vulkan, desktop.vulkan, !busy,
+                    onVulkan, count - 3, count, hint = R.string.start_vulkan_help,
+                )
+                SettingSwitch(
+                    R.drawable.ic_tune, R.string.settings_remember_gpu, rememberGpu, !busy,
+                    onRememberGpu, count - 2, count, hint = R.string.settings_remember_gpu_help,
                 )
             }
             SettingSwitch(

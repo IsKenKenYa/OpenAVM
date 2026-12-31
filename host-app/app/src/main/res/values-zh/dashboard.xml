@@ -11,7 +11,10 @@
     <string name="settings_connectivity">网络</string>
     <string name="settings_resources">内存与存储</string>
     <string name="settings_fit_native">已使用手机分辨率</string>
-    <string name="settings_gpu_help">实验功能，仅本次启动生效</string>
+    <string name="settings_gpu_help">实验功能，默认仅本次启动生效</string>
+    <string name="settings_remember_gpu">记住此实例的 GPU 设置</string>
+    <string name="settings_remember_gpu_help">GPU 提交画面后，手动停止或切到后台，下次启动会沿用以上选择。异常退出后需手动重新开启 GPU 桌面。</string>
+    <string name="settings_gpu_reset_failed">无法清除上次的 GPU 设置，请关闭 GPU 桌面后重试。</string>
     <string name="settings_gpu_blocked">请先关闭缓存进程清理</string>
     <string name="settings_trim_blocked">GPU 桌面开启时不可用</string>
     <string name="images_gsi_help">选择 system.img 文件。实验引擎目前仅可启动 Android 17 DP11。</string>

@@ -2,12 +2,33 @@
 package org.openavm.userspace
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.openavm.userspace.AppOsSession.End
 
 class AppOsSessionTest {
+    @Test fun rememberingRequiresAPostedFrameAndAnIntentionalStop() {
+        val session = AppOsSession()
+        assertFalse(session.canRememberGpu(false, End.USER))
+        assertTrue(session.canRememberGpu(true, End.USER))
+        assertFalse(session.canRememberGpu(true, End.USER, cancelled = true))
+        assertFalse(session.canRememberGpu(true, null))
+        assertFalse(session.canRememberGpu(true, null, cancelled = true))
+        session.leavingForeground()
+        assertFalse(session.canRememberGpu(false, null, cancelled = true))
+        assertTrue(session.canRememberGpu(true, null, cancelled = true))
+        assertFalse(session.canRememberGpu(true, null))
+        for (failure in End.entries.filterNot { it == End.USER }) {
+            assertFalse(session.canRememberGpu(true, failure, cancelled = true))
+        }
+        session.disconnect()
+        assertFalse(session.canRememberGpu(true, End.USER))
+        assertFalse(session.canRememberGpu(true, null, cancelled = true))
+    }
+
     @Test fun liveDisplayCanRemainIdleWithoutAFrameDeadline() {
         val session = AppOsSession()
         assertNull(session.check(59_999, false))
