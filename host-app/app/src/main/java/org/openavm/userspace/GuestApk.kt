@@ -88,6 +88,7 @@ internal suspend fun copyGuestApk(
     availableBytes: Long = Long.MAX_VALUE,
     sizeError: String? = null,
     spaceError: String? = null,
+    onProgress: (Int) -> Unit = {},
     write: (ByteArray, Int) -> Unit,
 ): Pair<Long, String> {
     if (declaredSize != -1L && declaredSize !in 1..APK_LIMIT) throw IllegalArgumentException(sizeError)
@@ -98,6 +99,7 @@ internal suspend fun copyGuestApk(
     val hash = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(128 * 1024)
     var size = 0L
+    var previous = 0
     val job = currentCoroutineContext()
     runInterruptible {
         while (true) {
@@ -112,9 +114,18 @@ internal suspend fun copyGuestApk(
             write(buffer, count)
             hash.update(buffer, 0, count)
             size += count
+            if (declaredSize > 0) {
+                // Reserve completion for EOF and the exact-length check, including pipe inputs.
+                val percent = (size * 100 / declaredSize).toInt()
+                if (percent in (previous + 1)..99) {
+                    previous = percent
+                    onProgress(percent)
+                }
+            }
         }
     }
     if (size == 0L || (declaredSize != -1L && size != declaredSize)) throw IllegalArgumentException(sizeError)
+    onProgress(100)
     return size to hash.digest().toHexString()
 }
 
@@ -210,7 +221,9 @@ private fun removeGuestApk(file: File, created: StructStat? = null) {
 }
 
 /** Only call for the URI returned by the user's OpenDocument selection. */
-internal suspend fun prepareGuestApk(context: Context, uri: Uri, source: AppOsSource): GuestApk {
+internal suspend fun prepareGuestApk(
+    context: Context, uri: Uri, source: AppOsSource, onProgress: (Int) -> Unit,
+): GuestApk {
     require(uri.scheme == "content" && !uri.authority.isNullOrBlank()) { "请从系统文件选择器选择 APK" }
     var created: Pair<String, StructStat>? = null
     try {
@@ -237,6 +250,7 @@ internal suspend fun prepareGuestApk(context: Context, uri: Uri, source: AppOsSo
                             input, inputFile.length, context.cacheDir.usableSpace,
                             context.getString(R.string.guest_apk_invalid_size, APK_LIMIT_MIB),
                             context.getString(R.string.guest_apk_no_space),
+                            onProgress,
                         ) { bytes, count ->
                             var offset = 0
                             while (offset < count) {

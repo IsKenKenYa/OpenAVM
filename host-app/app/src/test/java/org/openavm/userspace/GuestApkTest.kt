@@ -88,6 +88,34 @@ class GuestApkTest {
         }
     }
 
+    @Test fun readProgressTracksCommittedBytesAndFinishesOnlyAfterEof() {
+        val updates = mutableListOf<Int>()
+        val total = 512L * 1024
+        var written = 0L
+        runBlocking {
+            copyGuestApk(ZeroStream(total), total, onProgress = { percent ->
+                assertEquals((written * 100 / total).toInt(), percent)
+                updates += percent
+            }) { _, n -> written += n }
+        }
+        assertTrue(updates.zipWithNext().all { (first, next) -> first < next })
+        assertEquals(100, updates.last())
+        updates.clear()
+        runBlocking {
+            copyGuestApk(ZeroStream(total), -1L, onProgress = { updates += it }) { _, _ -> }
+        }
+        assertEquals(listOf(100), updates)
+        for (actual in listOf(total - 1, total + 1)) {
+            updates.clear()
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking {
+                    copyGuestApk(ZeroStream(actual), total, onProgress = { updates += it }) { _, _ -> }
+                }
+            }
+            assertTrue(100 !in updates)
+        }
+    }
+
     @Test fun aPipeWithoutLengthCanReachTheLimitButCannotCrossIt() {
         val limit = 512L * 1024 * 1024
         val count = runBlocking { copyGuestApk(ZeroStream(limit), -1L) { _, _ -> }.first }

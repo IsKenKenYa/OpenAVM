@@ -13,4 +13,6 @@
     <string name="apk_copy_digest">复制 SHA-256</string>
     <string name="apk_destination_online">%1$s · 联网</string>
     <string name="apk_destination_offline">%1$s · 离线</string>
+    <string name="apk_reading">正在读取 APK…</string>
+    <string name="apk_read_percent">读取 APK · %1$d%%</string>
 </resources>

@@ -214,6 +214,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val source = ota?.let { AppOsSource.Ota(it.id) } ?: AppOsSource.Gsi
     // A picker result must not silently install to a different instance after recreation.
     var apkDestination by rememberSaveable { mutableStateOf<String?>(null) }
+    var apkRead by remember { mutableStateOf<Job?>(null) }
+    var apkProgress by remember { mutableStateOf<Int?>(null) }
     var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = ota?.id ?: "gsi"
     var userspace by remember { mutableStateOf(UserspaceState()) }
@@ -449,17 +451,19 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             return@rememberLauncherForActivityResult
         }
         isBusy = true
-        userspace = UserspaceState(notice = resources.getString(R.string.flow_apk_check))
-        scope.launch {
+        userspace = UserspaceState()
+        apkProgress = 0
+        apkRead = scope.launch {
             try {
-                pendingApk = prepareGuestApk(context.applicationContext, uri, source)
-                userspace = UserspaceState()
+                pendingApk = prepareGuestApk(context.applicationContext, uri, source) { apkProgress = it }
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Exception) {
                 Log.e("OpenAVM", "APK 导入失败", err)
                 userspace = UserspaceState(error = resources.getString(R.string.flow_apk_error, err.message ?: err.javaClass.simpleName))
             } finally {
+                apkProgress = null
+                apkRead = null
                 isBusy = false
             }
         }
@@ -710,6 +714,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                             SetupGuide()
                         } else if (BuildConfig.APPOS_RUNTIME) {
                             HomeActions(isBusy, desktop?.width ?: screen.width, desktop?.height ?: screen.height, frameCap, peakHz,
+                                apkProgress = { apkProgress }, cancelRead = { apkRead?.cancel() },
                                 onSelectApk = {
                                     apkDestination = destination
                                     apkPicker.launch(arrayOf("application/vnd.android.package-archive"))

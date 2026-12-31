@@ -13,7 +13,7 @@
     <string name="flow_cancel">取消</string>
     <string name="flow_apk_cleanup">未能清理临时 APK。</string>
     <string name="flow_apk_target">目标实例已更改，请重新选择 APK。</string>
-    <string name="flow_apk_check">正在读取 APK 并检查签名信息…</string>
+    <string name="flow_apk_check">正在核对签名…</string>
     <string name="flow_apk_error">APK 导入失败 · %1$s</string>
     <string name="flow_probe_start">正在探测宿主虚拟化能力</string>
     <string name="flow_probe_stopped">检查已停止</string>

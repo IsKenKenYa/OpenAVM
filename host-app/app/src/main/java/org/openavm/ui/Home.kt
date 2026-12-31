@@ -186,11 +186,32 @@ internal fun ActionIcon(@DrawableRes icon: Int, active: Boolean = false) {
 @Composable
 internal fun HomeActions(
     busy: Boolean, width: Int, height: Int, frameCap: AppOsFrameCap, peakHz: Float, onSelectApk: () -> Unit,
+    apkProgress: () -> Int?, cancelRead: () -> Unit,
     network: Boolean, onNetwork: (Boolean) -> Unit, onFiles: () -> Unit, navigate: (HomePage) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SectionHeading(R.string.start_options)
-        SegmentedListItem(
+        val percent = apkProgress()
+        if (percent != null) {
+            SegmentedListItem(
+                shapes = ListItemDefaults.segmentedShapes(0, 4),
+                leadingContent = {
+                    if (percent in 1..99) {
+                        CircularProgressIndicator(progress = { percent / 100f }, modifier = Modifier.size(40.dp))
+                    } else CircularProgressIndicator(Modifier.size(40.dp))
+                },
+                supportingContent = {
+                    Text(when (percent) {
+                        0 -> stringResource(R.string.apk_reading)
+                        100 -> stringResource(R.string.flow_apk_check)
+                        else -> stringResource(R.string.apk_read_percent, percent)
+                    })
+                },
+                trailingContent = {
+                    TextButton(onClick = cancelRead) { Text(stringResource(R.string.flow_cancel)) }
+                },
+            ) { Text(stringResource(R.string.start_install)) }
+        } else SegmentedListItem(
             onClick = onSelectApk, enabled = !busy,
             shapes = ListItemDefaults.segmentedShapes(0, 4),
             leadingContent = { ActionIcon(R.drawable.ic_install) },

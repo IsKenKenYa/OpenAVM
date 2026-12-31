@@ -13,4 +13,6 @@
     <string name="apk_copy_digest">Copy SHA-256</string>
     <string name="apk_destination_online">%1$s · Online</string>
     <string name="apk_destination_offline">%1$s · Offline</string>
+    <string name="apk_reading">Reading APK…</string>
+    <string name="apk_read_percent">Reading APK · %1$d%%</string>
 </resources>

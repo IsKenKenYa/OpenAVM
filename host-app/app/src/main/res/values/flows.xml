@@ -13,7 +13,7 @@
     <string name="flow_cancel">Cancel</string>
     <string name="flow_apk_cleanup">Could not remove the temporary APK.</string>
     <string name="flow_apk_target">The target instance changed. Select the APK again.</string>
-    <string name="flow_apk_check">Reading the APK and checking its signature…</string>
+    <string name="flow_apk_check">Checking signature…</string>
     <string name="flow_apk_error">APK import failed · %1$s</string>
     <string name="flow_probe_start">Checking host virtualization support…</string>
     <string name="flow_probe_stopped">Check stopped</string>
