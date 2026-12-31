@@ -10,8 +10,15 @@ class GuestInstallTest {
 
     @Test fun requestBodyIsBoundedAsciiAndExcludesApkMetadata() {
         val data = guestInstallTicket(apk.copy(packageName = "bad;\n", versionName = "invalid file name"))
-        assertEquals("${apk.token} 134217728 ${apk.sha256}", data.toString(Charsets.US_ASCII))
+        assertEquals("${apk.token} 536870912 ${apk.sha256}", data.toString(Charsets.US_ASCII))
         assertEquals(107, data.size)
+    }
+
+    @Test fun largerStandalonePackagesUseTheSameTicketFormat() {
+        for (size in listOf(134_217_729L, 184L * 1024 * 1024)) {
+            val ticket = guestInstallTicket(apk.copy(size = size))
+            assertEquals("${apk.token} $size ${apk.sha256}", ticket.toString(Charsets.US_ASCII))
+        }
     }
 
     @Test fun cannotInsertPathsOrFlags() {

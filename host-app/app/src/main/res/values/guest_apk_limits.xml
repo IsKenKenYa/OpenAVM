@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="guest_apk_invalid_size">Choose a complete, nonempty APK no larger than %1$d MiB.</string>
+    <string name="guest_apk_no_space">Not enough storage to stage and install the APK. Free up space on your phone and try again.</string>
+</resources>

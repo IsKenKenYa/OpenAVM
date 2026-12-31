@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.openavm.R
 
 internal enum class GuestInstallStatus(val label: String) {
     PENDING("等待虚拟机安装"),
@@ -69,6 +70,9 @@ internal suspend fun <T> withGuestInstall(
     val result = context.cacheDir.resolve("$prefix.result")
     check(Files.notExists(result.toPath(), NOFOLLOW_LINKS))
     val bytes = guestInstallTicket(apk)
+    check(guestApkFits(apk.size, context.cacheDir.usableSpace, cached = true)) {
+        context.getString(R.string.guest_apk_no_space)
+    }
     val flags = OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
         OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
     val fd = Os.open(request.path, flags, OsConstants.S_IRUSR or OsConstants.S_IWUSR)

@@ -8,8 +8,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuestApkTest {
@@ -76,7 +78,7 @@ class GuestApkTest {
     }
 
     @Test fun truncatedOversizedAndEmptySelectionsFail() {
-        for (size in listOf(-2L, 0L, 2L, 4L, 134217729L)) {
+        for (size in listOf(-2L, 0L, 2L, 4L, APK_LIMIT + 1L, Long.MAX_VALUE)) {
             assertThrows(IllegalArgumentException::class.java) {
                 runBlocking { copyGuestApk("abc".byteInputStream(), size) { _, _ -> } }
             }
@@ -87,7 +89,7 @@ class GuestApkTest {
     }
 
     @Test fun aPipeWithoutLengthCanReachTheLimitButCannotCrossIt() {
-        val limit = 128L * 1024 * 1024
+        val limit = 512L * 1024 * 1024
         val count = runBlocking { copyGuestApk(ZeroStream(limit), -1L) { _, _ -> }.first }
         assertEquals(limit, count)
         var written = 0L
@@ -95,6 +97,33 @@ class GuestApkTest {
             runBlocking { copyGuestApk(ZeroStream(limit + 1), -1L) { _, n -> written += n } }
         }
         assertEquals(limit, written)
+    }
+
+    @Test fun storageBudgetIncludesCacheStagingAndTheInstalledCopy() {
+        for (bytes in listOf(1L, 184L * 1024 * 1024, APK_LIMIT)) {
+            assertTrue(guestApkFits(bytes, bytes * 3, cached = false))
+            assertFalse(guestApkFits(bytes, bytes * 3 - 1, cached = false))
+            assertTrue(guestApkFits(bytes, bytes * 2, cached = true))
+            assertFalse(guestApkFits(bytes, bytes * 2 - 1, cached = true))
+        }
+        assertFalse(guestApkFits(Long.MAX_VALUE, Long.MAX_VALUE, cached = false))
+    }
+
+    @Test fun lowSpaceRejectsKnownSizesBeforeReadingAndPipesBeforeWriting() {
+        val unreadable = object : InputStream() {
+            override fun read(): Int = throw AssertionError("unexpected read")
+        }
+        val noWrite: (ByteArray, Int) -> Unit = { _, _ -> throw AssertionError("unexpected write") }
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { copyGuestApk(unreadable, APK_LIMIT, APK_LIMIT * 3 - 1, write = noWrite) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { copyGuestApk(unreadable, APK_LIMIT + 1, write = noWrite) }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { copyGuestApk(ZeroStream(4), -1L, 9L, write = noWrite) }
+        }
+        assertEquals(3L, runBlocking { copyGuestApk(ZeroStream(3), -1L, 9L) { _, _ -> }.first })
     }
 
     @Test fun sinkErrorsAndCancellationStopCopying() {

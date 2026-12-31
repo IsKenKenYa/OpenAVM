@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="guest_apk_invalid_size">请选择完整、非空且不超过 %1$d MiB 的 APK。</string>
+    <string name="guest_apk_no_space">暂存和安装 APK 所需的空间不足，请释放手机存储空间后重试。</string>
+</resources>

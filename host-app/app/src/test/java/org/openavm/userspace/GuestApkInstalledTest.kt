@@ -67,6 +67,8 @@ class GuestApkInstalledTest {
             file.writeBytes(bytes.copyOf(32))
             name to 7L
         })
+        RandomAccessFile(base, "rw").use { it.setLength(APK_LIMIT) }
+        assertEquals(7L, installedGuestVersion(root, name) { name to 7L })
         RandomAccessFile(base, "rw").use { it.setLength(APK_LIMIT + 1L) }
         assertNull(installedGuestVersion(root, name) { error("oversized archive") })
     }

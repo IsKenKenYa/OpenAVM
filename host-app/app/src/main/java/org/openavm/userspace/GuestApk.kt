@@ -25,6 +25,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import org.openavm.R
 import org.xmlpull.v1.XmlPullParser
 
 internal data class GuestApk(
@@ -57,7 +58,8 @@ internal fun apkDisplayText(raw: String?): String? = raw?.takeIf { value ->
     }
 }?.trim()?.takeIf { it.isNotBlank() }
 
-internal const val APK_LIMIT = 128L * 1024 * 1024
+private const val APK_LIMIT_MIB = 512
+internal const val APK_LIMIT = APK_LIMIT_MIB * 1024L * 1024
 private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
 internal val apkName = Regex("[A-Za-z][A-Za-z0-9_]*(?:[.][A-Za-z][A-Za-z0-9_]*)+")
 private val apkToken = Regex("[0-9a-f]{32}")
@@ -75,12 +77,23 @@ internal fun validateGuestApkInfo(name: String, version: Long, signed: Boolean, 
     require(!split) { "请选择完整的独立 APK，不支持分包安装" }
 }
 
+// The private cache, Guest vendor staging and PackageInstaller share app storage.
+// Recheck after confirmation, when the cache copy is already accounted for.
+internal fun guestApkFits(size: Long, availableBytes: Long, cached: Boolean): Boolean =
+    size in 1..APK_LIMIT && size <= availableBytes / (if (cached) 2 else 3)
+
 internal suspend fun copyGuestApk(
     input: InputStream,
     declaredSize: Long,
+    availableBytes: Long = Long.MAX_VALUE,
+    sizeError: String? = null,
+    spaceError: String? = null,
     write: (ByteArray, Int) -> Unit,
 ): Pair<Long, String> {
-    require(declaredSize == -1L || declaredSize in 1..APK_LIMIT) { "请选择不超过 128 MiB 的非空 APK" }
+    if (declaredSize != -1L && declaredSize !in 1..APK_LIMIT) throw IllegalArgumentException(sizeError)
+    if (declaredSize != -1L && !guestApkFits(declaredSize, availableBytes, cached = false)) {
+        throw IllegalStateException(spaceError)
+    }
     val limit = if (declaredSize == -1L) APK_LIMIT else declaredSize
     val hash = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(128 * 1024)
@@ -91,14 +104,17 @@ internal suspend fun copyGuestApk(
             job.ensureActive()
             val count = input.read(buffer, 0, minOf(buffer.size.toLong(), limit - size + 1).toInt())
             if (count == -1) break
-            require(count > 0 && count <= buffer.size && count <= limit - size) { "APK 超出大小限制或长度异常" }
+            if (count <= 0 || count > buffer.size || count > limit - size) throw IllegalArgumentException(sizeError)
+            if (declaredSize == -1L && !guestApkFits(size + count, availableBytes, cached = false)) {
+                throw IllegalStateException(spaceError)
+            }
             job.ensureActive()
             write(buffer, count)
             hash.update(buffer, 0, count)
             size += count
         }
     }
-    require(size > 0 && (declaredSize == -1L || size == declaredSize)) { "所选 APK 为空或不完整" }
+    if (size == 0L || (declaredSize != -1L && size != declaredSize)) throw IllegalArgumentException(sizeError)
     return size to hash.digest().toHexString()
 }
 
@@ -217,7 +233,11 @@ internal suspend fun prepareGuestApk(context: Context, uri: Uri, source: AppOsSo
                     created = token to stat
                     check(stat.privateApk())
                     val copied = inputFile.createInputStream().use { input ->
-                        copyGuestApk(input, inputFile.length) { bytes, count ->
+                        copyGuestApk(
+                            input, inputFile.length, context.cacheDir.usableSpace,
+                            context.getString(R.string.guest_apk_invalid_size, APK_LIMIT_MIB),
+                            context.getString(R.string.guest_apk_no_space),
+                        ) { bytes, count ->
                             var offset = 0
                             while (offset < count) {
                                 val n = Os.write(fd, bytes, offset, count - offset)

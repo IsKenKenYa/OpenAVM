@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! No file names or shell fragments in the host request.
-pub const LIMIT: u64 = 128 * 1024 * 1024;
+pub const LIMIT: u64 = 512 * 1024 * 1024;
 
 pub struct Package<'a> {
     pub token: &'a str,
@@ -43,8 +43,10 @@ mod tests {
     fn bounded_single_file() {
         let token = "a".repeat(32);
         let digest = "0".repeat(64);
-        for length in [1, 8_413_221, LIMIT] {
+        assert_eq!(LIMIT, 536_870_912);
+        for length in [1, 8_413_221, 134_217_729, 184 * 1024 * 1024, LIMIT] {
             let s = format!("{token} {length} {digest}");
+            assert!(s.len() <= 107);
             let p = parse(&s).unwrap();
             assert_eq!(
                 (p.token, p.size, p.digest),
@@ -57,7 +59,7 @@ mod tests {
             "01",
             "-1",
             "+1",
-            "134217729",
+            "536870913",
             "2147483648",
             "1 ",
             "1a",
