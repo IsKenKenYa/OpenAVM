@@ -111,6 +111,20 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 
 异步合成样本的 1,428 个呈现间隔中，699 个约 16.67 ms，719 个约 25 ms，分别约为 120 Hz 下的两次和三次扫描。就绪间隔接近 144 Hz 三分频的 20.833 ms，整轮没有记录到 FrameBuffer 读取。优先验证 [Guest 渲染上限和栅栏](appos-graphics.md#guest-帧率与同步)，暂不能归因于 GPU 算力或缩略图回读。
 
+### 原分辨率与共享合成目标
+
+2026-12-31，PPG-AN00，Android 17 DP11。开启「GPU 桌面」「使用手机分辨率」和「全屏启动」，窗口和 Guest 都为 1264 × 2800，560 dpi。采用 [gfxstream 同步修复和 Android 共享合成目标](appos-graphics.md#共享缓冲和读回边界)。同一会话导入了 3 个目标，回退 0 次。
+
+| 负载 | 有效时长 | 去重呈现时刻 | 每秒呈现 | P95 间隔 | 颜色缓冲读取 / 其中整屏 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 设置首页交替滚动，第一轮 | 29.740 s | 3,553 | 119.47 | 8.32 ms | 0 / 0 |
+| 设置首页交替滚动，第二轮 | 29.738 s | 3,553 | 119.48 | 8.32 ms | 0 / 0 |
+| 测试应用动画，默认 | 29.588 s | 1,789 | 60.46 | 16.65 ms | 0 / 0 |
+| 测试应用动画，请求最高档 | 29.565 s | 1,792 | 60.61 | 16.65 ms | 0 / 0 |
+| 桌面、最近任务、恢复设置 | 29.710 s | 1,346 | 45.30 | 16.64 ms | 20 / 0 |
+
+每轮滚动交替上、下滑各 21 次，每次 600 ms，间隔 160 ms。滚动时显示模式采样为 120 Hz。动画两次各运行 30 秒，Guest UI 分别报告每秒 143.63 和 143.90 帧，宿主显示模式采样为 60 Hz。窗口请求 144 Hz，SurfaceFlinger 的应用请求范围上限为 120 Hz。任务切换含静止等待，读取面积合计 17,696,000 像素，平均每次为屏幕的四分之一。以上窗口没有观测到整屏读取。其他应用自行读取、驱动内部复制和长期负载仍需验证。不同负载、分辨率和采样方法的结果不可直接换算为优化幅度。
+
 ### 复测步骤
 
 1. 选定同一设备、GSI、亮度、温控状态、网络、屏幕尺寸和密度。先在 640 × 1136 复现旧负载，再分别测手机原分辨率下的宿主和 Guest。每档至少三轮，交替先后顺序。固定 120 Hz 与 144 Hz 分开测，记录宿主实际模式。不要修改手机全局设置。
@@ -133,7 +147,10 @@ adb -s "$serial" shell dumpsys SurfaceFlinger --list | grep org.openavm
 mkdir -p target/timing
 adb -s "$serial" shell -T "sh -s -- '$layer' 150" < scripts/appos/sample-layer.sh > target/timing/layer.txt
 python3 scripts/appos/layer-timing.py target/timing/layer.txt
-adb -s "$serial" shell -T perfetto -t 35s -b 16mb --app org.openavm -o - gfx > target/timing/gfx.pftrace
+adb -s "$serial" shell -T perfetto --txt -c - -o - < scripts/appos/frame-presentation.textproto > target/timing/gfx.pftrace
+trace_processor query -f scripts/appos/frame-presentation.sql target/timing/gfx.pftrace
 ```
+
+用 Bash 运行以上命令。Perfetto 跟踪可能包含其他图层信息，仅在本地保留。用 trace_processor v60 读取录制起止时间，在中间约 30 秒内对齐宿主计数轮询。按同一 SurfaceView 的帧号配对 Queue 与 PresentFenceSignaled，对呈现时刻去重。短录制、计数缺失、多个活动图层或数据丢失时不报告呈现率。检查丢失、重复和解析统计，计数缺失不可按零处理。
 
 [采样脚本](../../scripts/appos/sample-layer.sh)先排除旧记录，再每隔约 180 ms 取样。用第二列实际呈现时间去重，排除 0 和待定值。分母按手机端经过时间计算，间隔分位数取最近秩。首行刷新周期仅供核对，采样不验证每次内容都不同。[Perfetto](https://developer.android.com/tools/perfetto) 可查看各阶段累计计数，比较同一稳定区间的增量。144 FPS 要求屏幕实际运行在足够高的模式，并持续呈现对应数量的独立新帧。同负载吞吐损失按 `1 − Guest 吞吐 / 宿主吞吐` 计算，必须严格低于 30%。受刷新率封顶的单个 UI 负载不能代表整机损失。

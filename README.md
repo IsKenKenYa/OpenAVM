@@ -4,7 +4,7 @@ OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手
 
 ## 目前能做什么
 
-包含 [AppOS 原生运行时](docs/architecture/native-arm64.md#appos-运行环境构建)的 Debug 版已在 4 KiB 页设备上启动 Android 17 DP11 GSI，进入 Launcher3 桌面，安装并运行样例 APK。普通 Release 包不含该实验运行时。可选的 [GPU 桌面实验](docs/architecture/reuse-and-refresh.md#ppg-an00-gpu-桌面)已在 PPG-AN00 上使用 Adreno 830 显示 Android 17 桌面。切换应用时仍有整帧读取。其他系统镜像、16 KiB 页设备和长期稳定性仍待验证。
+包含 [AppOS 原生运行时](docs/architecture/native-arm64.md#appos-运行环境构建)的 Debug 版已在 4 KiB 页设备上启动 Android 17 DP11 GSI，进入 Launcher3 桌面，安装并运行样例 APK。普通 Release 包不含该实验运行时。可选的 [GPU 桌面实验](docs/architecture/reuse-and-refresh.md#ppg-an00-gpu-桌面)已在 PPG-AN00 上使用 Adreno 830 显示 Android 17 桌面。在该机原分辨率下，设置页连续滚动实测约每秒呈现 119 次。切换任务仍会读取缩略图。其他系统镜像、16 KiB 页设备和长期稳定性仍待验证。
 
 [功能与限制](docs/architecture/feature-map.md) · [兼容性与验收](docs/architecture/compatibility.md) · [图形与性能](docs/architecture/reuse-and-refresh.md)
 

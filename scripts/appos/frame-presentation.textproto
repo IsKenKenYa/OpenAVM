@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Keep traces private. Android frame events can include names of other layers.
+duration_ms: 35000
+buffers { size_kb: 163840 fill_policy: DISCARD }
+buffers { size_kb: 8192 fill_policy: DISCARD }
+data_sources { config {
+  name: "linux.ftrace"
+  target_buffer: 0
+  ftrace_config {
+    ftrace_events: "ftrace/print"
+    atrace_apps: "org.openavm"
+    atrace_apps: "org.openavm:gfx"
+  }
+} }
+data_sources { config {
+  name: "android.surfaceflinger.frame"
+  target_buffer: 1
+} }
