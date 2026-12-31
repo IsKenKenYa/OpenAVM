@@ -65,6 +65,8 @@ AppOS 依据已缓存的上游归档核对，SHA-256 与[登记值](../../THIRD_
 
 ### 软件 KeyMint 与全部 APEX
 
+- 离线核对其他镜像的 ABI 时，可对已校验的系统库目录运行 `bash scripts/build-keymint-probe.sh --check-abi <system/lib64>`。脚本读取 `libkeymint_fake_latest.so` 的依赖，选择与它匹配的 V5 或 V6 NDK 库，核对 ARM64、SONAME、探针运行时依赖和 16 KiB 对齐。输出仅在 `target/arm-runner/`，不执行目标文件，不改 APK 资源。正常构建仍要求 DP11 的固定摘要。
+- 两组额外的 Android 17 镜像均需要 V5 库，离线链接生成相同的探针。原 DP11 需要 V6 库，重链结果与已核验资产逐字节相同。库名中的版本不能用于判断运行时 Binder 接口版本。仍须验证链接命名空间、服务注册、实际接口和 keystore2。
 - 构建原生调试引擎前，按 [README](../../README.md) 用相同 GSI 构建现有的 [KeyMint 入口](../../scripts/userspace/keymint-probe.cpp)，并缓存 [uBPF 的固定源码归档](https://codeload.github.com/iovisor/ubpf/tar.gz/26ef162fc415c5d6a495290894ba29d436f7715a) 到 `target/appos/ubpf-26ef162fc415c5d6a495290894ba29d436f7715a.tar.gz`。构建完全离线，校验两者的 SHA-256，版本与许可见 [THIRD_PARTY](../../THIRD_PARTY.md)。
 - 调试内核启动时验证 [3 个附加文件](../../scripts/appos/openavm_extra.rs)，缓存到独立的 `store-1/extra`，在内存里合并到 AppOS 只读索引。遇到同名文件或内容不符即停止，不改原始 GSI、主索引或其 5,567 个 blob。使用 GSI 的 `libkeymint_fake_latest.so` 创建 SOFTWARE 实例，不连接宿主密钥服务，不宣称提供 TEE 或硬件证明。虚拟 Vendor 的补丁级别为空。沿用原版 init 的 early_hal 生命周期、框架清单 v5、nobody 身份和执行标签。策略的 noatsecure 决策与原有 UID/GID 条件共同决定 Guest 的 AT_SECURE。
 - 真实启动首次记录 `servicemanager` 识别 `u:r:hal_keymint_system:s0` 的框架 VINTF，Guest UID 9999。进程表同时出现 `openavm-keymint` 与 `keystore2`，原版 `vdc keymaster earlyBootEnded` 返回 0。仅据退出码不能确认所有 KeyMint 方法的语义。随后 `apexd` 报告 44 个包，`apexd.status=activated` 与 `keystore.module_hash.sent=true` 解除等待。激活耗时首次 7,862 ms，热缓存复测 114 ms。该计时仅对应包激活。其后 `perform_apex_config` 成功，`mainline_aconfigd_init`、`derive_sdk`、`derive_classpath`、`art_boot` 与 `apexd-snapshotde` 以 0 退出。odsign 曾被停止，不能推断签名流程或 ART 已完全可用。
