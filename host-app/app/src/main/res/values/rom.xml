@@ -20,7 +20,9 @@
     <string name="rom_failed">%1$s failed. %2$s</string>
     <string name="rom_check_access">Check file permissions, file integrity and available space.</string>
     <string name="rom_pick">Choose</string>
-    <string name="rom_verify">Verify entire payload</string>
+    <string name="rom_verify">Verify payload and ZIP signature if present</string>
+    <string name="rom_verifying_signature">Checking ZIP signature · %1$d%%</string>
+    <string name="rom_signature_failed">Could not verify the ZIP signature. Check the original package.</string>
     <string name="rom_storage_error">Cannot read extracted partitions. Extraction and removal are paused.</string>
     <string name="rom_retry">Reload partitions</string>
     <string name="rom_saved">OTA · %1$s</string>
@@ -42,6 +44,8 @@
     <string name="rom_report_payload_unchecked">Full payload unchecked</string>
     <string name="rom_report_payload_unconfirmed">Payload hash computed without a reference hash</string>
     <string name="rom_report_status">%1$s · Signature unchecked</string>
+    <string name="rom_report_signed">%1$s · Signature matches, source unverified</string>
+    <string name="rom_certificate_hash">Embedded certificate SHA-256</string>
     <string name="rom_report_build">Build</string>
     <string name="rom_report_dynamic">Dynamic partitions</string>
     <string name="rom_report_layout">%1$d partitions · %2$s · %3$d B blocks</string>

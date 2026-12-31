@@ -20,7 +20,9 @@
     <string name="rom_failed">%1$s失败。%2$s</string>
     <string name="rom_check_access">请检查文件访问权限、完整性与可用空间。</string>
     <string name="rom_pick">选择</string>
-    <string name="rom_verify">完整校验 payload</string>
+    <string name="rom_verify">完整校验（含可用的 ZIP 签名）</string>
+    <string name="rom_verifying_signature">校验 ZIP 签名 · %1$d%%</string>
+    <string name="rom_signature_failed">无法核对 ZIP 签名。请检查原始安装包。</string>
     <string name="rom_storage_error">无法读取已提取的分区，已暂停提取和移除。</string>
     <string name="rom_retry">重新读取分区</string>
     <string name="rom_saved">卡刷包 · %1$s</string>
@@ -42,6 +44,8 @@
     <string name="rom_report_payload_unchecked">未校验完整 payload</string>
     <string name="rom_report_payload_unconfirmed">已计算 payload 摘要，无声明值可比对</string>
     <string name="rom_report_status">%1$s · 未验签</string>
+    <string name="rom_report_signed">%1$s · 签名一致，来源未核实</string>
+    <string name="rom_certificate_hash">包内证书 SHA-256</string>
     <string name="rom_report_build">版本号</string>
     <string name="rom_report_dynamic">动态分区</string>
     <string name="rom_report_layout">%1$d 个分区 · %2$s · %3$d B 块</string>

@@ -6,6 +6,8 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 | 组件 / 规范 | 许可证 | 使用方式 |
 | --- | --- | --- |
+| Android SDK 37.2 [RecoverySystem](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/os/RecoverySystem.java#289) | Apache-2.0 | 通过平台公开接口校验 OTA 整包签名，未附带平台实现 |
+| [apksig](https://android.googlesource.com/platform/tools/apksig/)（SDK Build Tools 37.0.0）与 [avbtool](https://android.googlesource.com/platform/external/avb/+/761178607206f4cb2af79ed9eec52d8cbd814adb/avbtool.py) | Apache-2.0 与 MIT | 仅用于主机离线核对容器和部分镜像，未打入应用 |
 | Android Open Source Project (AOSP) AVF / Cuttlefish / VINTF / `include/lmkd.h` | Apache-2.0 | 遵循公开标准接口与虚拟设备架构规范 |
 | [Google Protocol Buffers Java 3.25.5](https://github.com/protocolbuffers/protobuf/tree/v25.5/java) | [BSD-3-Clause](host-app/app/src/main/assets/licenses/protobuf-java-3.25.5.txt) | 使用本地 Gradle 缓存。Debug 与 Release APK 均附许可证。仅用于读取限长的 OTA 清单，拒绝分组字段，限制分区数、操作数和字段总数。JVM 测试使用 CodedOutputStream 生成合成样本。 |
 | [AOSP update_engine 公开清单定义](https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto) | Apache-2.0 | 参考 blob `6d16da40e53720078b2e4f3689dbb296eb325bee` 的 v2 字段和操作编号。只读检查复用平台 ZipFile、SHA-256 和 Protobuf，无需携带刷机工具或厂商 ROM。 |

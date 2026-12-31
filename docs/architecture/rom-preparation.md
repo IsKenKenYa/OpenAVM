@@ -1,6 +1,6 @@
 # 卡刷包分区准备
 
-在「系统」页的「卡刷包检查」中点「选择」，通过系统文件选择器打开本机的 A/B OTA ZIP 或 payload.bin。默认只读取清单。「完整校验 payload」会额外读取整个文件。提取和临时检查都包含全文校验，通常不需要提前开启。
+在「系统」页的「卡刷包检查」中点「选择」，通过系统文件选择器打开本机的 A/B OTA ZIP 或 payload.bin。默认只读取清单。需要核对签名时，先打开「完整校验」再选包。检查会读取整个 payload，若 ZIP 自带 OTA 证书，还会单独读取整包校验签名。可随时取消。
 
 - **想检查另一个包**　已有提取结果时，含 AppOS 的 Debug 构建会提供「临时检查分区」。完成、失败或取消后释放临时分区，保留原有镜像和应用数据。原始文件不变。
 - **想保留分区**　只有全量候选且没有已保存的分区时，才可点「提取系统分区」。提取成功后，展开卡片可检查文件或移除分区。当前仅已适配的 Android 17 DP11 可以启动。
@@ -9,7 +9,8 @@
 
 - 通过 [SAF](../../host-app/app/src/main/java/org/openavm/storage/RomPackage.kt) 取得只读文档描述符，不申请持久授权。提取时重新打开同一 URI，复核头和清单的 SHA-256、属性及机型标识。检查过全文时再比对先前计算的 payload 摘要。
 - [提取器](../../host-app/app/src/main/java/org/openavm/storage/OtaWriter.kt) 按数据偏移依次读取，保留每个操作的原始目标块顺序。跳过的分区数据仍计入 payload 校验。不使用 ZIP 内的路径写盘。仅提取存在且有内容的 system、system_ext、product、vendor、odm、mi_ext。不会提取 boot、刷写固件、挂载宿主分区或执行包内脚本。
-- 接受 REPLACE、REPLACE_XZ、REPLACE_BZ 和 ZERO。按目标块限制解压输出，最多允许最后一块有零填充。XZ 主解码器限制 80 MiB。每个目标分区都必须提供 SHA-256。操作哈希和 FILE_HASH 在声明时核对，ZIP 另查 payload 的 CRC。包内摘要不能认证厂商身份，尚无签名链或 AVB 验证。
+- 接受 REPLACE、REPLACE_XZ、REPLACE_BZ 和 ZERO。按目标块限制解压输出，最多允许最后一块有零填充。XZ 主解码器限制 80 MiB。每个目标分区都必须提供 SHA-256。提取和临时检查总会核对整个 payload，操作哈希和 FILE_HASH 在声明时核对，ZIP 另查 payload 的 CRC。
+- 手动完整校验复用 [Android RecoverySystem.verifyPackage](https://developer.android.com/reference/android/os/RecoverySystem#verifyPackage(java.io.File,%20android.os.RecoverySystem.ProgressListener,%20java.io.File))。在同一 SAF 描述符上，用 ZIP 中的 `META-INF/com/android/otacert` 生成单证书临时列表，校验结束或取消后释放。签名匹配时，详情显示包内证书的 SHA-256 供独立核对。无证书或原始 payload 保持未验签。此检查无法认证厂商身份，不更改设备信任、启动条件或系统分区。提取时重新校验 payload，不沿用验签结果授予执行权限。
 - 只支持根目录未再次压缩的 payload.bin。文件上限 128 GiB，清单上限 16 MiB，目标分区合计最多 32 GiB。永久提取要求另留 1 GiB。拒绝需旧镜像的增量包、目标块重叠、缺失或越界，以及需额外生成校验树或纠错数据的分区。
 - 部分更新不能保存或启动。仅对明确标记为部分更新、minor 为 7–9、无源分区或快照合并依赖、所选分区可独立完整重建的包开放临时检查。要求包含 system，逐项验证目标摘要和块覆盖。旧版本依赖、清除数据、降级或回滚标记会阻止临时检查。详见 [AOSP 清单定义](https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto) 和[本地判定](../../host-app/app/src/main/java/org/openavm/storage/OtaManifest.kt)。
 - [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，永久提取通过全部校验后，才在同一文件系统内原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
@@ -53,6 +54,8 @@ V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组
 上述样本均找到平台 SELinux 策略及框架 VINTF 清单。真机检查结束后临时目录已移除。Cuttlefish 样本的 10 份同名候选均来自 vendor，涉及 Gatekeeper、Composer、KeyMint 和 Camera。保留这些文件，并逐个核对存储对象哈希，尚未根据硬件选择和激活。检查结果不能证明厂商签名可信、VINTF 兼容、策略可加载或 HAL 可以启动。真实厂商 ROM 还需要验证这些条件和设备代号，并分配独立可写层。
 
 两次厂商包临时检查均从 SAF 选择，手机和主机的 payload 摘要、各目标分区 SHA-256 及文件检查结果一致。两次检查前后，原 DP11 的已保存回执摘要相同。部分更新的其他分区未展开，该结果不覆盖整个设备系统。
+
+在 V2417A 上，两包均通过应用完整校验，详情中的证书指纹与单独校验结果一致。仅带证书、缺失签名的模拟 ZIP 校验失败。验签阶段取消后未留下临时证书。另用主机工具检查了这两包和 ext4 对照包的 116 个 APEX 及 53 个压缩容器，外层签名、各 APEX 内部公钥与哈希树匹配。Android 17 六分区样本另核对了 `vbmeta` 到 `vbmeta_system` 的公钥引用及 7 个分区的哈希树，包含只带占位属性的 `mi_product`。这些离线检查未覆盖完整引导链，应用内没有 AVB 验证。
 
 两个 Android 17 全量样本还做了离线策略编译。按 [DP11 的编译参数](../../host-app/app/src/main/java/org/openavm/userspace/NativePolicy.kt)分别使用各自的 system、system_ext 和 product 策略、202604 映射与固定虚拟 Vendor。保留 neverallow，两份结果都通过 Starnix 的加载及服务注册允许、拒绝用例。它们与 DP11 的策略摘要不同，运行时仍只接受原 DP11。软件 KeyMint 需要[按目标库单独检查链接](native-arm64.md#软件-keymint-与全部-apex)。
 

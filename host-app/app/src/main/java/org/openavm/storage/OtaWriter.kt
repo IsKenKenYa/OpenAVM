@@ -81,6 +81,7 @@ internal sealed interface OtaProgress {
     val percent: Int? get() = null
     data class Writing(val name: String, override val percent: Int) : OtaProgress
     data class Payload(override val percent: Int) : OtaProgress
+    data class Signature(override val percent: Int) : OtaProgress
     data class Verifying(val name: String, override val percent: Int) : OtaProgress
     data object Scanning : OtaProgress
 }

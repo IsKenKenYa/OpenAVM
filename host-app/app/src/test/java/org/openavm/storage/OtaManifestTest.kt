@@ -7,6 +7,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.CancellationException
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -47,7 +48,9 @@ class OtaManifestTest {
         return header.array() + manifest + metadataSignature + block + payloadSignature
     }
 
-    private fun archive(data: ByteArray, extra: String = "", props: String? = null): File {
+    private fun archive(
+        data: ByteArray, extra: String = "", props: String? = null, certificate: ByteArray? = null,
+    ): File {
         val file = temp.newFile()
         val length = ByteBuffer.wrap(data).getLong(12)
         val end = if (length in 1..(data.size - 24L)) 24 + length.toInt() else data.size
@@ -65,8 +68,56 @@ class OtaManifestTest {
             zip.write((props ?: defaults).toByteArray())
             zip.putNextEntry(ZipEntry("META-INF/com/android/metadata"))
             zip.write(("ota-type=AB\npre-device=demo\npost-build-incremental=TEST_ONLY\n" + extra).toByteArray())
+            if (certificate != null) {
+                zip.putNextEntry(ZipEntry("META-INF/com/android/otacert"))
+                zip.write(certificate)
+            }
         }
         return file
+    }
+
+    @Test fun zipVerificationIsOptInAndOnlyRunsAfterPayloadChecks() {
+        val cert = "unit-test".toByteArray()
+        val file = archive(payload(), certificate = cert)
+        assertNull(inspectRomPackage(file).embeddedCertificateSha256)
+        val progress = mutableListOf<Int>()
+        val result = readRomPackage(file, { progress += it }, verifyZip = { bytes ->
+            assertEquals(100, progress.last())
+            assertArrayEquals(cert, bytes)
+            sha256(bytes).toHexString()
+        })
+        assertTrue(result.checkedPayloadHash)
+        assertEquals(sha256(cert).toHexString(), result.embeddedCertificateSha256)
+        val invalid = archive(payload(), props = "FILE_HASH=invalid", certificate = cert)
+        assertThrows(IllegalArgumentException::class.java) {
+            readRomPackage(invalid, {}, verifyZip = { error("corrupt payload reached signature check") })
+        }
+    }
+
+    @Test fun noEmbeddedCertificateNeverReportsSignatureSuccess() {
+        val raw = temp.newFile().apply { writeBytes(payload()) }
+        for (file in listOf(raw, archive(payload()))) {
+            val report = readRomPackage(file, {}, verifyZip = { error("no certificate") })
+            assertNull(report.embeddedCertificateSha256)
+            assertEquals(sha256(payload()).toHexString(), report.payloadSha256)
+        }
+    }
+
+    @Test fun certificateSizeFailuresAndCancellationDoNotPublishAResult() {
+        for (size in listOf(0, 65537)) {
+            val file = archive(payload(), certificate = ByteArray(size))
+            val error = assertThrows(OtaSignatureFailure::class.java) {
+                readRomPackage(file, {}, verifyZip = { error("invalid certificate size") })
+            }
+            assertTrue(error.cause is IllegalArgumentException)
+        }
+        val file = archive(payload(), certificate = byteArrayOf(1))
+        assertThrows(OtaSignatureFailure::class.java) {
+            readRomPackage(file, {}, verifyZip = { throw java.security.SignatureException() })
+        }
+        assertThrows(CancellationException::class.java) {
+            readRomPackage(file, {}, verifyZip = { throw CancellationException() })
+        }
     }
 
     @Test fun fullCandidateIsReadOnlyAndCanAlsoInspectRawPayload() {

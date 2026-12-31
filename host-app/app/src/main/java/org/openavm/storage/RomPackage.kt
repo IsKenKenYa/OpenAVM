@@ -3,18 +3,23 @@ package org.openavm.storage
 
 import android.content.Context
 import android.net.Uri
+import android.os.RecoverySystem
 import java.io.DataInputStream
 import java.io.File
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.security.cert.CertificateFactory
 import java.util.Base64
 import java.util.zip.CRC32
 import java.util.zip.CheckedInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -40,6 +45,7 @@ internal data class RomPackageReport(
     val checkedPayloadHash: Boolean = false,
     val declaredSdk: Int? = null,
     private val auditBlocked: Boolean = false,
+    val embeddedCertificateSha256: String? = null,
 ) {
     val type = when {
         incremental -> RomPackageType.INCREMENTAL
@@ -67,9 +73,34 @@ private fun Map<String, String>.blocksIndependentAudit() = any { (key, value) ->
 // Open the exact document selected by the user. No persistent grant, image slot
 // or filesystem path supplied by a document provider is used.
 internal suspend fun inspectRomDocument(
-    context: Context, uri: Uri, verifyPayload: ((Int) -> Unit)? = null,
-): RomPackageReport =
-    withRomDocument(context, uri) { inspectRomPackage(it, verifyPayload) }
+    context: Context, uri: Uri, progress: ((OtaProgress) -> Unit)? = null,
+): RomPackageReport = withRomDocument(context, uri) { file ->
+    if (progress == null) return@withRomDocument inspectRomPackage(file)
+    readRomPackage(file, { progress(OtaProgress.Payload(it)) }, verifyZip = { certificate ->
+        verifyOtaZip(context.cacheDir, certificate) { certs ->
+            RecoverySystem.verifyPackage(file, { progress(OtaProgress.Signature(it)) }, certs)
+        }
+    })
+}
+
+internal class OtaSignatureFailure(cause: Exception) : Exception(cause)
+
+// A package may carry its own public certificate. Check consistency only.
+// Never use the host's OTA trust store or grant this certificate installation rights.
+internal fun verifyOtaZip(cache: File, certificate: ByteArray, verify: (File) -> Unit): String {
+    val der = CertificateFactory.getInstance("X.509").generateCertificate(certificate.inputStream()).encoded
+    val list = File.createTempFile("openavm-otacert-", ".zip", cache)
+    try {
+        ZipOutputStream(list.outputStream()).use {
+            it.putNextEntry(ZipEntry("embedded.x509"))
+            it.write(der)
+        }
+        verify(list)
+        return MessageDigest.getInstance("SHA-256").digest(der).toHexString()
+    } finally {
+        Files.deleteIfExists(list.toPath())
+    }
+}
 
 internal suspend fun <T> withRomDocument(context: Context, uri: Uri, read: (File) -> T): T =
     runRomIo {
@@ -99,9 +130,10 @@ internal fun inspectRomPackage(file: File, verifyPayload: ((Int) -> Unit)? = nul
 // writes to staging only, until the trailing CRC and payload hash also pass.
 internal fun readRomPackage(
     file: File, verifyPayload: ((Int) -> Unit)?,
+    verifyZip: ((ByteArray) -> String)? = null,
     consume: ((RomPackageReport, InputStream) -> Unit)? = null,
 ): RomPackageReport {
-    require(consume == null || verifyPayload != null)
+    require(verifyPayload != null || (consume == null && verifyZip == null))
     val size = file.length()
     require(size in HEADER.toLong()..MAX_PACKAGE) { "卡刷包大小异常，检查上限为 128 GiB" }
     file.inputStream().use { stream ->
@@ -129,17 +161,34 @@ internal fun readRomPackage(
             payload.size in HEADER.toLong()..size) { "payload.bin 长度异常或采用了不支持的压缩方式" }
         val props = zip.properties(entries["payload_properties.txt"])
         val ota = zip.properties(entries["META-INF/com/android/metadata"])
-        zip.getInputStream(payload).use { readOta(it, payload.size, props, ota, verifyPayload, consume, payload.crc) }
+        val result = zip.getInputStream(payload).use {
+            readOta(it, payload.size, props, ota, verifyPayload, consume, payload.crc)
+        }
+        val certificate = entries["META-INF/com/android/otacert"]
+        if (verifyZip == null || certificate == null) return@use result
+        checkRomCancellation()
+        try {
+            result.copy(embeddedCertificateSha256 = verifyZip(zip.smallEntry(certificate)))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw OtaSignatureFailure(failure)
+        }
     }
 }
 
-private fun ZipFile.properties(entry: ZipEntry?): Map<String, String> {
-    if (entry == null) return emptyMap()
+private fun ZipFile.smallEntry(entry: ZipEntry): ByteArray {
     require(entry.size in 1..65536 && entry.compressedSize in 1..131072) { "OTA 属性文件大小异常" }
     val bytes = getInputStream(entry).use { it.readNBytes(entry.size.toInt() + 1) }
     require(bytes.size.toLong() == entry.size && CRC32().apply { update(bytes) }.value == entry.crc) {
         "OTA 属性文件不完整"
     }
+    return bytes
+}
+
+private fun ZipFile.properties(entry: ZipEntry?): Map<String, String> {
+    if (entry == null) return emptyMap()
+    val bytes = smallEntry(entry)
     val fields = mutableMapOf<String, String>()
     for (line in bytes.toString(Charsets.UTF_8).lineSequence()) {
         if (line.isBlank() || line.startsWith('#')) continue

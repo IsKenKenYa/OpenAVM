@@ -71,6 +71,7 @@ import kotlinx.coroutines.withContext
 import org.openavm.BuildConfig
 import org.openavm.R
 import org.openavm.storage.OtaProgress
+import org.openavm.storage.OtaSignatureFailure
 import org.openavm.storage.PartitionAudit
 import org.openavm.storage.PreparedRom
 import org.openavm.storage.RomPackageReport
@@ -142,9 +143,7 @@ internal class RomPanelState(
     fun closeResult() { auditResult = null }
 
     fun inspect(uri: Uri, full: Boolean) = start(RomAction.CHECK) {
-        val progress: ((Int) -> Unit)? = if (full) {
-            { percent -> phase = OtaProgress.Payload(percent) }
-        } else null
+        val progress: ((OtaProgress) -> Unit)? = if (full) { { phase = it } } else null
         selected = uri to inspectRomDocument(context, uri, progress)
         status = ""
     }
@@ -211,7 +210,11 @@ internal class RomPanelState(
                 status = context.getString(R.string.rom_cancelled, context.getString(action.label))
                 throw cancelled
             } catch (problem: Exception) {
-                val reason = if (problem is IllegalArgumentException) problem.message?.take(160) else null
+                val reason = when (problem) {
+                    is OtaSignatureFailure -> context.getString(R.string.rom_signature_failed)
+                    is IllegalArgumentException -> problem.message?.take(160)
+                    else -> null
+                }
                 status = context.getString(
                     R.string.rom_failed, context.getString(action.label),
                     reason ?: context.getString(R.string.rom_check_access),
@@ -401,6 +404,7 @@ internal fun RomPackagePanel(
             val status = when (phase) {
                 is OtaProgress.Writing -> stringResource(R.string.rom_writing_partition, phase.name, phase.percent)
                 is OtaProgress.Payload -> stringResource(R.string.rom_verifying, phase.percent)
+                is OtaProgress.Signature -> stringResource(R.string.rom_verifying_signature, phase.percent)
                 is OtaProgress.Verifying -> stringResource(R.string.rom_check_partition, phase.name, phase.percent)
                 OtaProgress.Scanning -> stringResource(R.string.rom_auditing)
                 null -> state.status
@@ -468,7 +472,9 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
                 Text(stringResource(if (expanded) R.string.rom_report_hide else R.string.rom_report_details))
             }
         }
-        Text(stringResource(R.string.rom_report_status, stringResource(payload)),
+        val summary = if (report.embeddedCertificateSha256 == null) R.string.rom_report_status
+            else R.string.rom_report_signed
+        Text(stringResource(summary, stringResource(payload)),
             style = type.bodySmall, color = colors.onSurfaceVariant)
         if (expanded) RomTechnicalDetails(report)
     }
@@ -545,6 +551,7 @@ private fun RomTechnicalDetails(report: RomPackageReport) {
                 else R.string.rom_report_metadata_absent), style = type.bodySmall)
             RomField(R.string.rom_report_metadata_hash, report.metadataSha256, digest = true)
             report.payloadSha256?.let { RomField(R.string.rom_report_payload_hash, it, digest = true) }
+            report.embeddedCertificateSha256?.let { RomField(R.string.rom_certificate_hash, it, digest = true) }
         }
     }
 }
