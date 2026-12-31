@@ -404,7 +404,9 @@ internal object AppOsRuntime {
         put("PATH", "/system/bin")
         put("APPOS_GUEST_DIR", source.guest)
         put("APPOS_EXPECT_BUILD", BUILD)
-        if (stage == "store" && source is AppOsSource.Ota) put("OPENAVM_PREPARED_ID", source.id)
+        if ((stage == "store" || stage == "files") && source is AppOsSource.Ota) {
+            put("OPENAVM_PREPARED_ID", source.id)
+        }
         if (network && stage == "init") {
             put("APPOS_GUEST_NET", "1")
             if (regionalProbe) put("OPENAVM_REGION_PROBE", "cn")

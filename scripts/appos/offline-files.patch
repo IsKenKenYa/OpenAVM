@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM adapts AppOS 534fd482 to reuse its file service with the guest stopped.
+--- a/service/src/main.rs
++++ b/service/src/main.rs
+@@ -41,6 +41,7 @@
+ mod evdev;
+ mod fsfake;
+ mod fileio;
++mod openavm_files;
+ mod fuse;
+ #[allow(dead_code, unused_variables)] mod gfxabi;
+ mod gfxdev;
+@@ -191,6 +192,9 @@
+         eprintln!("appos-kernel: PR_SET_DUMPABLE: {}", std::io::Error::last_os_error());
+         return ExitCode::FAILURE;
+     }
++    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--openavm-files")) {
++        return openavm_files::run();
++    }
+     let options = match parse_args(std::env::args().skip(1)) {
+         Ok(options) => options,
+         Err(message) => {

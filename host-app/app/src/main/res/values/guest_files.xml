@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="guest_files_title">File transfer</string>
+    <string name="guest_files_subtitle">Copy files to or from the VM’s Downloads folder</string>
+    <string name="guest_files_folder">%1$s · Downloads</string>
+    <string name="guest_files_empty">Downloads is empty. Import a file from your phone to copy it here.</string>
+    <string name="guest_files_more">Some files are hidden. Check their names or move old downloads into a subfolder.</string>
+    <string name="guest_files_import">Import file</string>
+    <string name="guest_files_save">Save as</string>
+    <string name="guest_files_close">Close</string>
+    <string name="guest_files_retry">Reload</string>
+    <string name="guest_files_imported">Imported as %1$s</string>
+    <string name="guest_files_saved">File saved to the selected location.</string>
+    <string name="guest_files_cancelled">Cancelled. Check both folders before trying again.</string>
+    <string name="guest_files_not_ready">Start this VM once, then stop it before transferring files.</string>
+    <string name="guest_files_no_space">Free up space on your phone and try again.</string>
+    <string name="guest_files_too_large">Choose a file no larger than 2 GiB.</string>
+    <string name="guest_files_bad_name">Rename the file with a shorter, simpler name and try again.</string>
+    <string name="guest_files_changed">The file or VM changed. Reopen file transfer and select the file again.</string>
+    <string name="guest_files_io">Cannot access the file. Check permissions and try again.</string>
+</resources>

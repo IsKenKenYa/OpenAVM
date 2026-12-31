@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="guest_files_title">文件传输</string>
+    <string name="guest_files_subtitle">与虚拟系统的下载目录互传文件</string>
+    <string name="guest_files_folder">%1$s · 下载</string>
+    <string name="guest_files_empty">下载目录还没有文件。点「导入文件」，从手机复制一份到这里。</string>
+    <string name="guest_files_more">部分文件已隐藏。请检查文件名，或将旧文件移至子文件夹。</string>
+    <string name="guest_files_import">导入文件</string>
+    <string name="guest_files_save">另存为</string>
+    <string name="guest_files_close">收起</string>
+    <string name="guest_files_retry">重新加载</string>
+    <string name="guest_files_imported">已导入为 %1$s</string>
+    <string name="guest_files_saved">文件已保存到所选位置。</string>
+    <string name="guest_files_cancelled">已取消。重试前请检查两边的文件。</string>
+    <string name="guest_files_not_ready">请先启动一次此虚拟系统，停止后再传输文件。</string>
+    <string name="guest_files_no_space">手机空间不足，请释放空间后重试。</string>
+    <string name="guest_files_too_large">请选择不超过 2 GiB 的文件。</string>
+    <string name="guest_files_bad_name">请用简短的名称重命名文件后重试。</string>
+    <string name="guest_files_changed">文件或虚拟系统已变化，请重新打开文件传输并选择文件。</string>
+    <string name="guest_files_io">无法访问文件，请检查文件权限后重试。</string>
+</resources>

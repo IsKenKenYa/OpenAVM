@@ -186,20 +186,20 @@ internal fun ActionIcon(@DrawableRes icon: Int, active: Boolean = false) {
 @Composable
 internal fun HomeActions(
     busy: Boolean, width: Int, height: Int, frameCap: AppOsFrameCap, peakHz: Float, onSelectApk: () -> Unit,
-    network: Boolean, onNetwork: (Boolean) -> Unit, navigate: (HomePage) -> Unit,
+    network: Boolean, onNetwork: (Boolean) -> Unit, onFiles: () -> Unit, navigate: (HomePage) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         SectionHeading(R.string.start_options)
         SegmentedListItem(
             onClick = onSelectApk, enabled = !busy,
-            shapes = ListItemDefaults.segmentedShapes(0, 3),
+            shapes = ListItemDefaults.segmentedShapes(0, 4),
             leadingContent = { ActionIcon(R.drawable.ic_install) },
             supportingContent = { Text(stringResource(R.string.home_pick_apk)) },
             trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), null) },
         ) { Text(stringResource(R.string.start_install)) }
         SegmentedListItem(
             onClick = { navigate(HomePage.OPTIONS) },
-            shapes = ListItemDefaults.segmentedShapes(1, 3),
+            shapes = ListItemDefaults.segmentedShapes(1, 4),
             leadingContent = { ActionIcon(R.drawable.ic_tune) },
             supportingContent = {
                 val size = stringResource(R.string.start_resolution, width, height)
@@ -210,11 +210,18 @@ internal fun HomeActions(
         SegmentedListItem(
             checked = network, onCheckedChange = onNetwork, enabled = !busy,
             modifier = Modifier.semantics { role = Role.Switch },
-            shapes = ListItemDefaults.segmentedShapes(2, 3),
+            shapes = ListItemDefaults.segmentedShapes(2, 4),
             leadingContent = { ActionIcon(R.drawable.ic_wifi, active = network && !busy) },
             supportingContent = { Text(stringResource(if (network) R.string.home_online else R.string.home_offline)) },
             trailingContent = { Switch(checked = network, onCheckedChange = null, enabled = !busy) },
         ) { Text(stringResource(R.string.start_network)) }
+        SegmentedListItem(
+            onClick = onFiles, enabled = !busy,
+            shapes = ListItemDefaults.segmentedShapes(3, 4),
+            leadingContent = { ActionIcon(R.drawable.ic_import) },
+            supportingContent = { Text(stringResource(R.string.guest_files_subtitle)) },
+            trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), null) },
+        ) { Text(stringResource(R.string.guest_files_title)) }
     }
 }
 

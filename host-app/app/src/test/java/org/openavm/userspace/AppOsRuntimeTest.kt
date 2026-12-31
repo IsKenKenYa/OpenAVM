@@ -72,17 +72,18 @@ class AppOsRuntimeTest {
         assertTrue(cancelled.suppressed.any { it is IOException })
     }
 
-    @Test fun everyStageUsesTheSameSlotAndOnlyStoreSeesPreparationIdentity() {
+    @Test fun onlyStoreAndOfflineFilesSeeTheSelectedPreparationIdentity() {
         val ota = AppOsSource.Ota("e2e27012-d6cc-4013-b6fc-47213de2167b")
         assertTrue(ota.image == "no_backup/ota-images/ready/system.img")
         assertTrue(AppOsSource.Gsi.image == "files/images/system-gsi.img")
-        for (stage in listOf("loader", "store", "linker", "secilc", "boot-link", "init")) {
+        for (stage in listOf("loader", "store", "files", "linker", "secilc", "boot-link", "init")) {
             val original = AppOsRuntime.launchEnvironment(stage, false)
             val alternate = AppOsRuntime.launchEnvironment(stage, false, source = ota)
             assertTrue(original["APPOS_GUEST_DIR"] == "no_backup/appos-guest")
             assertTrue(alternate["APPOS_GUEST_DIR"] == "no_backup/appos-ota")
             assertFalse("OPENAVM_PREPARED_ID" in original)
-            assertTrue(alternate["OPENAVM_PREPARED_ID"] == if (stage == "store") ota.id else null)
+            assertTrue(alternate["OPENAVM_PREPARED_ID"] == if (stage == "store" || stage == "files") ota.id else null)
+            if (stage == "files") assertFalse("APPOS_GUEST_NET" in AppOsRuntime.launchEnvironment(stage, true))
         }
     }
 

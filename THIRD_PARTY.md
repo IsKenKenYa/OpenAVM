@@ -151,6 +151,8 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 [原生 ARM64 构建](scripts/build-appos-runtime.sh)复用同一固定 AppOS 提交的 Apache-2.0 [加载器和包装程序](https://github.com/jacksonlin-labs/AppOS/tree/534fd482ab53791365a2f51b476595e8cfcac381/loader)和[完整内核服务与解包器](https://github.com/jacksonlin-labs/AppOS/tree/534fd482ab53791365a2f51b476595e8cfcac381/ukernel)。按上游 Cargo.lock 离线构建，保留 LICENSE、NOTICE 及 THIRD_PARTY_LICENSES.txt。固定归档的 SHA-256 为 `e51dbc3d3b21fa3259063d685ba67411869d3ee20660c81401c64377893803fd`。适配工具发现与段布局，另在临时源码目录通过 [apply-gsi.sh](scripts/appos/apply-gsi.sh) 应用 [GSI 读取](scripts/userspace/appos-gsi.patch)、[存储与布局校验](scripts/appos/gsi-store.patch)、[存储入口](scripts/appos/openavm_gsi.rs)和[单分区挂载](scripts/appos/gsi-root.patch)修改。仅显式启用的 Debug 包包含四个实验程序及 `assets/appos/` 下的三份许可文件。详见[适配范围](docs/architecture/native-arm64.md#appos-运行环境构建)。
 
+[停机文件传输](scripts/appos/openavm_files.rs)通过[命令入口](scripts/appos/offline-files.patch)调用同一版 AppOS 的 [Files 服务](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/ukernel/service/src/fileio.rs)和 `appos_proto::fileio`（Apache-2.0）。沿用上游的文件名、大小限制、元数据和防覆盖逻辑。宿主使用 Android 系统文件选择器及已有 Apache Commons IO 流式复制。
+
 [Goldfish 同步补丁](scripts/appos/goldfish-sync.patch)修改同一 Apache-2.0 版 AppOS 的 [gfxdev.rs](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/ukernel/service/src/gfxdev.rs) 和 [m3_05_sync 测试](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/loader/tests/cases/m3_05_gfxdev.c)，修复失败的栅栏提交占用时间点及等待记录的问题。
 
 **卡刷包独立实例**　复用同一 AppOS 版本的目录布局、存储生成器、ARM64 加载器和内核服务。[固定输入选择](scripts/appos/openavm_source.rs)为本项目的 Apache-2.0 适配。文件系统识别复用本仓 `openavm-storage` 的有界镜像头检查。实例切换未新增第三方运行时依赖。测试用系统镜像和合成 OTA 均不随构建分发。

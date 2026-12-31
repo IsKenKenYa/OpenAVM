@@ -70,3 +70,5 @@ patch --batch --forward --fuzz=0 -p1 < "$here/goldfish-display.patch"
 patch --batch --forward --fuzz=0 -p1 < "$here/goldfish-sync.patch"
 patch --batch --forward --fuzz=0 -p1 < "$here/goldfish-vk-map.patch"
 patch --batch --forward --fuzz=0 -p1 < "$here/goldfish-asg.patch"
+cp "$here/openavm_files.rs" "$here/openavm_source.rs" service/src/
+patch --batch --forward --fuzz=0 -p1 < "$here/offline-files.patch"

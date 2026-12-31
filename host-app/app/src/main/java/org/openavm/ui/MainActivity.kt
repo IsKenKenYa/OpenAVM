@@ -214,6 +214,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val source = ota?.let { AppOsSource.Ota(it.id) } ?: AppOsSource.Gsi
     // A picker result must not silently install to a different instance after recreation.
     var apkDestination by rememberSaveable { mutableStateOf<String?>(null) }
+    var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = ota?.id ?: "gsi"
     var userspace by remember { mutableStateOf(UserspaceState()) }
     var guestCheck by remember { mutableStateOf<Job?>(null) }
@@ -468,6 +469,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             pendingApk?.let { releaseApk(it) }
         }
     }
+    if (fileDestination == destination && (hasGsi || ota != null) && BuildConfig.APPOS_RUNTIME) {
+        GuestFilesDialog(source) { fileDestination = null }
+    }
     pendingApk?.let { apk ->
         GuestApkConfirmation(
             apk,
@@ -707,6 +711,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                                     apkDestination = destination
                                     apkPicker.launch(arrayOf("application/vnd.android.package-archive"))
                                 },
+                                onFiles = { fileDestination = destination },
                                 network = internet.enabled,
                                 onNetwork = { saveNetwork(internet.copy(enabled = it)) },
                                 navigate = ::navigate,
