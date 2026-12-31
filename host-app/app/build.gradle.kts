@@ -21,6 +21,9 @@ val appOsBuild = providers.gradleProperty("openavmAppOs").orNull?.let { id ->
 
 val gfxProbe = providers.gradleProperty("openavmGfxProbe").orNull == "true"
 require(!gfxProbe || appOsBuild != null) { "The graphics probe needs the debug AppOS runtime" }
+val gfxAsg = providers.gradleProperty("openavmGfxAsg").orNull ?: "auto"
+require(gfxAsg in setOf("auto", "true", "false")) { "openavmGfxAsg accepts auto, true or false" }
+require(gfxAsg != "true" || gfxProbe) { "ASG needs the debug graphics runtime" }
 
 android {
     namespace = "org.openavm"
@@ -52,6 +55,7 @@ android {
         debug {
             if (appOsBuild != null) buildConfigField("boolean", "APPOS_RUNTIME", "true")
             if (gfxProbe) buildConfigField("boolean", "GFX_DESKTOP", "true")
+            buildConfigField("String", "GFX_ASG", "\"$gfxAsg\"")
         }
         release {
             isMinifyEnabled = false

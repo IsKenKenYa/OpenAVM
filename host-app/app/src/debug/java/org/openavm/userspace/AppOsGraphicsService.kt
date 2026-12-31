@@ -4,6 +4,7 @@ package org.openavm.userspace
 import android.app.Application
 import android.app.Service
 import android.content.Intent
+import android.os.Build
 import android.os.IBinder
 import android.os.Process
 import android.view.Surface
@@ -19,7 +20,8 @@ class AppOsGraphicsService : Service() {
             window: Surface, width: Int, height: Int, hz: Int, density: Int, vulkan: Boolean,
         ): String = try {
             require(window.isValid && width > 0 && height > 0 && density > 0 && hz in 10..240)
-            val name = desktopHost(hz, vulkan, UUID.randomUUID())
+            val asg = vulkan && requestAsg(BuildConfig.GFX_ASG, Build.MODEL, Build.DEVICE, Build.SOC_MODEL)
+            val name = desktopHost(hz, vulkan, UUID.randomUUID(), asg)
             System.loadLibrary("apposgfx")
             check(Main.gfxStart(window, width, height, density, name) == 0)
             name

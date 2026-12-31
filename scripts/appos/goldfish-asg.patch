@@ -1,0 +1,525 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM adapts AppOS 534fd482 after goldfish-vk-map.patch. ASG uses a dedicated memfd per open.
+--- a/ukernel/service/src/gfxwire.rs
++++ b/ukernel/service/src/gfxwire.rs
+@@ -40,6 +40,7 @@
+ /// Header arg = session token, then area offset and length. The reply is a
+ /// single zero byte for the regular area, or the exported Android BLOB.
+ pub const KIND_VK_MAP: u32 = 5;
++pub const KIND_ASG: u32 = 6;
+ pub const GESTURE_STEPS: usize = 64;
+
+ pub const GESTURE_DOWN: u32 = 0;
+@@ -64,6 +65,7 @@
+ /// After DISPLAY: mask and value of the renderer's boxed VkSemaphore type.
+ pub const REC_VK_SYNC: u32 = 21;
+ pub const HELLO_VK_SYNC: u64 = 8;
++pub const HELLO_ASG: u64 = 16;
+
+ pub const HELLO_GLES: u64 = 1;
+ pub const HELLO_VULKAN: u64 = 4;
+@@ -653,6 +655,7 @@
+             ("APPOS_GFX_KIND_QUERY", u64::from(KIND_QUERY)),
+             ("APPOS_GFX_KIND_GESTURE", u64::from(KIND_GESTURE)),
+             ("APPOS_GFX_KIND_VK_MAP", u64::from(KIND_VK_MAP)),
++            ("APPOS_GFX_KIND_ASG", u64::from(KIND_ASG)),
+             ("APPOS_GFX_GESTURE_STEPS", GESTURE_STEPS as u64),
+             ("APPOS_GFX_GESTURE_DOWN", u64::from(GESTURE_DOWN)),
+             ("APPOS_GFX_GESTURE_MOVE", u64::from(GESTURE_MOVE)),
+@@ -675,6 +678,7 @@
+             ("APPOS_GFX_REC_PROCESS_READY", u64::from(REC_PROCESS_READY)),
+             ("APPOS_GFX_REC_VK_SYNC", u64::from(REC_VK_SYNC)),
+             ("APPOS_GFX_HELLO_VK_SYNC", HELLO_VK_SYNC),
++            ("APPOS_GFX_HELLO_ASG", HELLO_ASG),
+             ("APPOS_GFX_HELLO_GLES", HELLO_GLES),
+             ("APPOS_GFX_HELLO_VULKAN", HELLO_VULKAN),
+             ("APPOS_GFX_HELLO_NATIVE_SYNC", HELLO_NATIVE_SYNC),
+--- a/ukernel/service/src/bootconfig.rs
++++ b/ukernel/service/src/bootconfig.rs
+@@ -29,6 +29,32 @@
+
+ pub fn goldfish_vulkan() -> bool {
+     GOLDFISH.get().is_some_and(|&(_, _, _, _, flags)| flags & crate::gfxwire::HELLO_VULKAN != 0)
++}
++
++// Driver files are authenticated after attaching the renderer but before
++// opening /proc/bootconfig. Failed Vulkan verification must retain pipe for GLES.
++static ASG_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++
++fn use_asg(flags: u64, verified_vk: bool, page_size: libc::c_long) -> bool {
++    use crate::gfxwire::{HELLO_ASG, HELLO_VULKAN};
++    verified_vk && page_size == 4096 && flags & (HELLO_ASG | HELLO_VULKAN) == (HELLO_ASG | HELLO_VULKAN)
++}
++
++pub fn confirm_goldfish_driver(verified_vk: bool) {
++    ASG_READY.get_or_init(|| {
++        GOLDFISH.get().is_some_and(|&(_, _, _, _, flags)| {
++            use_asg(flags, verified_vk, unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
++        })
++    });
++}
++
++pub fn goldfish_asg() -> bool {
++    ASG_READY.get() == Some(&true)
++}
++
++fn asg_bootconfig(text: &str) -> String {
++    text.replace("androidboot.hardware.gltransport = \"pipe\"", "androidboot.hardware.gltransport = \"asg\"")
++        .replace("androidboot.qemu.gltransport.name = \"pipe\"", "androidboot.qemu.gltransport.name = \"asg\"")
+ }
+
+ pub fn goldfish_hz() -> Option<u32> {
+@@ -87,6 +113,9 @@
+                         // HWC3 DisplayFinder consumes id:width:height:xdpi:ydpi.
+                         let mut text = with_disp.replace("androidboot.qemu.vsync = \"60\"",
+                             &format!("androidboot.qemu.vsync = \"{hz}\""));
++                        if goldfish_asg() {
++                            text = asg_bootconfig(&text);
++                        }
+                         text.push_str(&format!(
+                             "androidboot.qemu.lcd_density = \"{dpi}\"\n\
+                              androidboot.qemu.display.0.configs = \"0:{w}:{h}:{dpi}:{dpi}\"\n"
+@@ -111,6 +140,26 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn command_ring_needs_both_ends_and_a_supported_page_size() {
++        use crate::gfxwire::{HELLO_ASG, HELLO_GLES, HELLO_VULKAN};
++        let flags = HELLO_ASG | HELLO_GLES | HELLO_VULKAN;
++        assert!(use_asg(flags, true, 4096));
++        assert!(!use_asg(flags, false, 4096));
++        assert!(!use_asg(flags, true, 16384));
++        assert!(!use_asg(HELLO_VULKAN, true, 4096));
++        assert!(!use_asg(HELLO_ASG, true, 4096));
++    }
++
++    #[test]
++    fn only_the_two_goldfish_transport_keys_change() {
++        let original = crate::layoutfacts::bootconfig_text(None, true);
++        let text = asg_bootconfig(&original);
++        assert_eq!(text.matches("\"asg\"").count(), 2);
++        assert_eq!(text.replace("\"asg\"", "\"pipe\""), original);
++        assert_eq!(asg_bootconfig(&text), text);
++    }
+     use appos_unpack::facts::GOLDEN_AOSP34_JSON;
+
+     const GOLDEN_BOOTCONFIG: &str = include_str!("../golden/aosp34-bootconfig.txt");
+--- a/ukernel/service/src/gfxhost.rs
++++ b/ukernel/service/src/gfxhost.rs
+@@ -10,6 +10,8 @@
+ //!   processes and refcount's last references are told as they happen.
+ //! - one PIPE connection per guest `opengles` pipe. The App may reply directly
+ //!   through the attached peer, or use the connection as before.
++//! - one optional ASG connection per Graphics address space. Only SET_VERSION
++//!   passes a sealed, fixed-size memfd. Subsequent bytes are wakeups, EOF is close.
+ //! - M4-01: right after HELLO the App says what display it gives the guest (DISPLAY);
+ //!   the density reaches the guest as `qemu.sf.lcd_density` over qemud's
+ //!   `boot-properties`, as the emulator tells it. The App's touches and keys come as
+@@ -60,8 +62,12 @@
+
+ /// A stream to the App's socket, refused unless the listener is this uid.
+ fn connect(name: &str) -> Result<UnixStream, i32> {
++    connect_with_flags(name, 0)
++}
++
++fn connect_with_flags(name: &str, flags: i32) -> Result<UnixStream, i32> {
+     let (addr, len) = gfxwire::abstract_addr(name)?;
+-    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
++    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | flags, 0) };
+     if raw < 0 {
+         return Err(errno());
+     }
+@@ -117,6 +123,34 @@
+         }
+         return Err(if n < 0 { errno() } else { libc::EIO });
+     }
++}
++
++fn open_asg(name: &str, token: u64, mem: &OwnedFd, timeout: Duration) -> Result<Sock, i32> {
++    // A full AF_UNIX listen backlog must not stall an ioctl. The fresh
++    // connection has only one small header to send before the first reply.
++    let stream = connect_with_flags(name, libc::SOCK_NONBLOCK)?;
++    send_header(&stream, Header { kind: gfxwire::KIND_ASG, arg: token }, Some(mem.as_raw_fd()))?;
++    stream.set_nonblocking(false).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
++    stream.set_write_timeout(Some(timeout)).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
++    let channel = Sock::from(OwnedFd::from(stream));
++    let until = std::time::Instant::now() + timeout;
++    let mut status = [0; 4];
++    let mut used = 0;
++    while used < status.len() {
++        let ms = until.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
++        if ms <= 0 || channel.wait(None, ms).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))? != Ready::Sock {
++            return Err(libc::ETIMEDOUT);
++        }
++        match channel.try_recv(&mut status[used..]).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))? {
++            Some(0) => return Err(libc::ECONNRESET),
++            Some(n) => used += n,
++            None => continue,
++        }
++    }
++    if u32::from_le_bytes(status) != 0 {
++        return Err(libc::EIO);
++    }
++    Ok(channel)
+ }
+
+ /// One instance's attachment to the App.
+@@ -334,6 +368,14 @@
+ }
+
+ impl SyncHost for Host {
++    fn asg_enabled(&self) -> bool {
++        crate::bootconfig::goldfish_asg()
++    }
++
++    fn open_asg(&self, mem: &OwnedFd) -> Result<Sock, i32> {
++        open_asg(&self.name, self.token, mem, Duration::from_secs(2))
++    }
++
+     fn vk_semaphore_tag(&self) -> Option<(u64, u64)> {
+         self.semaphore
+     }
+@@ -785,6 +827,36 @@
+     }
+
+     #[test]
++    fn asg_header_carries_one_sealed_fd_and_waits_for_status() {
++        let name = format!("appos.test.asg.{}", std::process::id());
++        let listener = listen(&name);
++        let mem = crate::openavm_shared::backing(c"goldfish_asg", 12288 + 1048576, false).unwrap();
++        for status in [0u32, 1, 0x01000000] {
++            let client = std::thread::scope(|scope| {
++                let pending = scope.spawn(|| open_asg(&name, 77, &mem, Duration::from_secs(2)));
++                let (mut app, _) = listener.accept().unwrap();
++                let (header, fd) = read_header(&mut app);
++                assert_eq!(header, Header { kind: 6, arg: 77 });
++                let fd = fd.unwrap();
++                let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
++                let required = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
++                assert!(seals >= 0 && seals & required == required);
++                let reply = status.to_le_bytes();
++                app.write_all(&reply[..2]).unwrap();
++                app.write_all(&reply[2..]).unwrap();
++                pending.join().unwrap()
++            });
++            if status == 0 {
++                assert!(client.is_ok());
++            } else {
++                assert_eq!(client.err(), Some(libc::EIO));
++            }
++        }
++        // The listening backlog accepts the connection but sends no response.
++        assert_eq!(open_asg(&name, 77, &mem, Duration::from_millis(30)).err(), Some(libc::ETIMEDOUT));
++    }
++
++    #[test]
+     fn pipe_reply_peer_preserves_legacy_header_and_fallback_order() {
+         let (stream, mut app) = UnixStream::pair().unwrap();
+         let ready = Sock::from(OwnedFd::from(stream.try_clone().unwrap()));
+--- a/ukernel/service/src/gfxdev.rs
++++ b/ukernel/service/src/gfxdev.rs
+@@ -20,6 +20,7 @@
+
+ use crate::channel::Call;
+ use crate::gfxabi::{self, *};
++use crate::net::Sock;
+ use crate::shm::NodeAttrs;
+ use crate::vfs::{self, mkdev, File, Mapping, MmapReq, Node, OpenFile, Vfs};
+ use std::any::Any;
+@@ -600,11 +601,103 @@
+ // ---------------------------------------------------------------------------------
+ // Address space.
+
++// gfxstream address_space_graphics_types.h, non-virtio ASG v1. Only the
++// renderer and Guest touch the rings. The AS driver routes control PINGs.
++const ASG_GRAPHICS: u64 = 0;
++const ASG_GET_RING: u64 = 0;
++const ASG_GET_BUFFER: u64 = 1;
++const ASG_SET_VERSION: u64 = 2;
++const ASG_NOTIFY_AVAILABLE: u64 = 3;
++const ASG_GET_CONFIG: u64 = 4;
++const ASG_RING: u64 = 12288;
++const ASG_BUFFER: u64 = 1048576;
++
++struct Asg {
++    mem: OwnedFd,
++    pending: Option<Arc<dyn SyncHost>>,
++    channel: Option<Sock>,
++}
++
++impl Asg {
++    fn region(off: u64, len: u64) -> bool {
++        matches!((off, len), (0, ASG_RING) | (ASG_RING, ASG_BUFFER))
++    }
++
++    fn ping(&mut self, p: &mut Ping) -> Result<(), i32> {
++        match p.metadata {
++            ASG_GET_RING => (p.metadata, p.size) = (0, ASG_RING),
++            ASG_GET_BUFFER => (p.metadata, p.size) = (ASG_RING, ASG_BUFFER),
++            ASG_SET_VERSION if (1..=u32::MAX as u64).contains(&p.size) => {
++                // Even a timed-out handshake may have transferred the fd.
++                // Never let a second consumer attach to this ring.
++                let host = self.pending.take().ok_or(libc::EALREADY)?;
++                self.channel = Some(host.open_asg(&self.mem)?);
++                p.size = 1;
++            }
++            ASG_NOTIFY_AVAILABLE => {
++                self.channel.as_ref().ok_or(libc::ENOTCONN)?
++                    .send_bytes(&[ASG_NOTIFY_AVAILABLE as u8])
++                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
++                p.metadata = 0;
++            }
++            ASG_GET_CONFIG => p.metadata = 0,
++            _ => return Err(libc::EINVAL),
++        }
++        p.offset = p.offset.wrapping_add(AREA_PHYS);
++        Ok(())
++    }
++
++    fn mapping(&self, claimed: &Ranges, req: &MmapReq) -> Result<Mapping, i64> {
++        if !Self::region(req.off, req.len) || !claimed.covers(req.off, req.len) {
++            return Err(err(libc::EPERM));
++        }
++        if req.prot & !(libc::PROT_READ | libc::PROT_WRITE) != 0
++            || req.flags & (libc::MAP_TYPE | libc::MAP_ANONYMOUS) != libc::MAP_SHARED
++        {
++            return Err(err(libc::EACCES));
++        }
++        let fd = self.mem.try_clone().map_err(|e| err(e.raw_os_error().unwrap_or(libc::EIO)))?;
++        Ok(Mapping { fd, off: req.off, prot: req.prot, flags: req.flags, notify: false, dontfork: false })
++    }
++}
++
+ #[derive(Default)]
+ struct AsState {
+     subdevice: Option<u64>,
+     owned: Ranges,
+     claimed: Ranges,
++    asg: Option<Asg>,
++}
++
++impl AsState {
++    fn ping(&mut self, p: &mut Ping, host: &Mutex<Arc<dyn SyncHost>>) -> Result<(), i32> {
++        if let Some(asg) = &mut self.asg {
++            return asg.ping(p);
++        }
++        if self.subdevice.is_none() && p.metadata == ASG_GRAPHICS {
++            let host = host.lock().map_err(|_| libc::EIO)?.clone();
++            if host.asg_enabled() {
++                if self.owned.len() != 0 || self.claimed.len() != 0 {
++                    return Err(libc::EBUSY);
++                }
++                let mem = crate::openavm_shared::backing(c"goldfish_asg", ASG_RING + ASG_BUFFER, false)
++                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
++                self.asg = Some(Asg { mem, pending: Some(host), channel: None });
++            }
++        }
++        gfxabi::ping(&mut self.subdevice, p, AREA_PHYS);
++        Ok(())
++    }
++
++    fn claim(&mut self, c: ClaimShared) -> Result<(), i32> {
++        if self.asg.is_some() && !Asg::region(c.offset, c.size) {
++            return Err(libc::EINVAL);
++        }
++        if c.offset.checked_add(c.size).map_or(true, |end| end > AREA_SIZE) {
++            return Err(libc::EINVAL);
++        }
++        self.claimed.insert(c.offset, c.size)
++    }
+ }
+
+ pub struct AsFile {
+@@ -618,6 +711,11 @@
+             Ok(b) => AllocateBlock::decode(&b),
+             Err(errno) => return errno,
+         };
++        // Serialize selection of Graphics with allocation on this descriptor.
++        let Ok(mut st) = self.st.lock() else { return err(libc::EIO) };
++        if st.asg.is_some() {
++            return err(libc::EPERM);
++        }
+         if let Err(errno) = self.gfx.area() {
+             return errno;
+         }
+@@ -625,7 +723,6 @@
+             Ok(block) => block,
+             Err(errno) => return err(errno),
+         };
+-        let mut st = self.st.lock().expect("as file");
+         st.owned.insert(offset, size).expect("a fresh block is nobody's");
+         let reply = AllocateBlock { size, offset, phys_addr: AREA_PHYS + offset };
+         if let Err(errno) = call.write_mem(arg, &reply.encode()) {
+@@ -654,7 +751,11 @@
+             Ok(b) => Ping::decode(&b),
+             Err(errno) => return errno,
+         };
+-        gfxabi::ping(&mut self.st.lock().expect("as file").subdevice, &mut p, AREA_PHYS);
++        let Ok(mut st) = self.st.lock() else { return err(libc::EIO) };
++        if let Err(errno) = st.ping(&mut p, &self.gfx.host) {
++            return err(errno);
++        }
++        drop(st);
+         call.write_mem(arg, &p.encode()).map_or_else(|errno| errno, |()| 0)
+     }
+
+@@ -663,10 +764,8 @@
+             Ok(b) => ClaimShared::decode(&b),
+             Err(errno) => return errno,
+         };
+-        if c.offset.checked_add(c.size).map_or(true, |end| end > AREA_SIZE) {
+-            return err(libc::EINVAL);
+-        }
+-        match self.st.lock().expect("as file").claimed.insert(c.offset, c.size) {
++        let Ok(mut st) = self.st.lock() else { return err(libc::EIO) };
++        match st.claim(c) {
+             Ok(()) => 0,
+             Err(errno) => err(errno),
+         }
+@@ -716,6 +815,9 @@
+         // The bounded renderer lookup never calls back into the address
+         // space driver. No global allocator lock is held across it.
+         let st = self.st.lock().map_err(|_| err(libc::EIO))?;
++        if let Some(asg) = &st.asg {
++            return asg.mapping(&st.claimed, req);
++        }
+         let owned = st.owned.covers(req.off, len);
+         if !owned && !st.claimed.covers(req.off, len) {
+             return Err(err(libc::EPERM));
+@@ -738,7 +840,13 @@
+
+     /// `as_release`: the blocks go back to the host with the file.
+     fn on_last_close(&self) {
+-        let owned = self.st.lock().expect("as file").owned.drain();
++        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(asg) = &mut st.asg {
++            asg.pending = None;
++            asg.channel = None; // EOF terminates this renderer consumer.
++        }
++        let owned = st.owned.drain();
++        drop(st);
+         for (offset, _) in owned {
+             self.gfx.release(offset);
+         }
+@@ -754,6 +862,14 @@
+
+ /// What waits for a guest's GL fences.
+ pub trait SyncHost: Send + Sync {
++    fn asg_enabled(&self) -> bool {
++        false
++    }
++
++    fn open_asg(&self, _mem: &OwnedFd) -> Result<Sock, i32> {
++        Err(libc::ENODEV)
++    }
++
+     fn vk_semaphore_tag(&self) -> Option<(u64, u64)> {
+         None
+     }
+@@ -771,6 +887,104 @@
+ pub struct HeldHost;
+ impl SyncHost for HeldHost {
+     fn trigger_wait(&self, _glsync: u64, _thread: u64, _timeline: TimelineRef) {}
++}
++
++#[cfg(test)]
++mod asg_tests {
++    use super::*;
++
++    struct Renderer(Mutex<Option<Sock>>);
++    impl SyncHost for Renderer {
++        fn asg_enabled(&self) -> bool { true }
++        fn open_asg(&self, _mem: &OwnedFd) -> Result<Sock, i32> {
++            self.0.lock().unwrap().take().ok_or(libc::EIO)
++        }
++        fn trigger_wait(&self, _: u64, _: u64, _: TimelineRef) {}
++    }
++
++    fn graphics(host: &Mutex<Arc<dyn SyncHost>>) -> AsState {
++        let mut st = AsState::default();
++        st.ping(&mut Ping::default(), host).unwrap();
++        assert_eq!(st.subdevice, Some(0));
++        st
++    }
++
++    #[test]
++    fn graphics_requires_opt_in_and_an_unused_address_space() {
++        let host: Mutex<Arc<dyn SyncHost>> = Mutex::new(Arc::new(HeldHost));
++        let mut legacy = graphics(&host);
++        assert!(legacy.asg.is_none());
++        let mut p = Ping::default();
++        legacy.ping(&mut p, &host).unwrap();
++        assert_eq!(p.metadata, PING_FAIL);
++        *host.lock().unwrap() = Arc::new(Renderer(Mutex::new(None)));
++        let mut st = AsState::default();
++        st.claim(ClaimShared { offset: 0, size: PAGE }).unwrap();
++        assert_eq!(st.ping(&mut Ping::default(), &host), Err(libc::EBUSY));
++        assert!(st.asg.is_none());
++        let mut p = Ping { metadata: SUBDEVICE_HOST_MEMORY_ALLOCATOR, ..Ping::default() };
++        st.ping(&mut p, &host).unwrap();
++        assert!(st.asg.is_none());
++        p.metadata = HMA_ALLOCATE;
++        p.size = PAGE;
++        st.ping(&mut p, &host).unwrap();
++        assert_eq!(p.metadata, 0);
++    }
++
++    #[test]
++    fn asg_only_maps_its_own_two_claimed_regions() {
++        use std::os::unix::fs::MetadataExt;
++        let host: Mutex<Arc<dyn SyncHost>> = Mutex::new(Arc::new(Renderer(Mutex::new(None))));
++        let mut st = graphics(&host);
++        let other = graphics(&host);
++        let other = std::fs::File::from(other.asg.unwrap().mem).metadata().unwrap();
++        for (cmd, off, len) in [(0, 0, 12288), (1, 12288, 1048576)] {
++            let mut p = Ping { metadata: cmd, ..Ping::default() };
++            st.ping(&mut p, &host).unwrap();
++            assert_eq!((p.metadata, p.size, p.offset), (off, len, AREA_PHYS));
++            let req = MmapReq { off, len, flags: libc::MAP_SHARED, prot: libc::PROT_READ | libc::PROT_WRITE };
++            assert!(st.asg.as_ref().unwrap().mapping(&st.claimed, &req).is_err());
++            st.claim(ClaimShared { offset: off, size: len }).unwrap();
++            let asg = st.asg.as_ref().unwrap();
++            let map = asg.mapping(&st.claimed, &req).unwrap();
++            assert_eq!(map.off, off);
++            let metadata = std::fs::File::from(map.fd).metadata().unwrap();
++            assert_ne!(metadata.ino(), other.ino());
++            assert_eq!(metadata.len(), 12288 + 1048576);
++            assert!(asg.mapping(&st.claimed, &MmapReq { prot: libc::PROT_EXEC, ..req }).is_err());
++            assert!(asg.mapping(&st.claimed, &MmapReq { flags: libc::MAP_PRIVATE, ..req }).is_err());
++            assert!(asg.mapping(&st.claimed, &MmapReq { len: PAGE, ..req }).is_err());
++        }
++        for (offset, size) in [(0, 12288 + 1048576), (12288 + 1048576, PAGE), (u64::MAX, PAGE)] {
++            assert_eq!(st.claim(ClaimShared { offset, size }), Err(libc::EINVAL));
++        }
++        let both = MmapReq { off: 0, len: 12288 + 1048576, flags: libc::MAP_SHARED, prot: libc::PROT_READ };
++        assert!(st.asg.unwrap().mapping(&st.claimed, &both).is_err());
++    }
++
++    #[test]
++    fn asg_only_connects_on_set_version_and_notifies_until_close() {
++        let (sender, peer) = crate::net::pair();
++        let host: Mutex<Arc<dyn SyncHost>> = Mutex::new(Arc::new(Renderer(Mutex::new(Some(sender)))));
++        let mut st = graphics(&host);
++        let mut p = Ping { metadata: 3, ..Ping::default() };
++        assert_eq!(st.ping(&mut p, &host), Err(libc::ENOTCONN));
++        p.metadata = 2;
++        assert_eq!(st.ping(&mut p, &host), Err(libc::EINVAL));
++        p.size = 2;
++        st.ping(&mut p, &host).unwrap();
++        assert_eq!((p.metadata, p.size), (2, 1));
++        assert_eq!(st.ping(&mut p, &host), Err(libc::EALREADY));
++        p.metadata = 3;
++        st.ping(&mut p, &host).unwrap();
++        assert_eq!(p.metadata, 0);
++        let mut byte = [0];
++        assert_eq!(peer.try_recv(&mut byte).unwrap(), Some(1));
++        assert_eq!(byte, [3]);
++        let file = AsFile { gfx: Gfx::new(Vfs::new(false).unwrap()), st: Mutex::new(st) };
++        file.on_last_close();
++        assert_eq!(peer.try_recv(&mut byte).unwrap(), Some(0));
++    }
+ }
+
+ struct TlState {

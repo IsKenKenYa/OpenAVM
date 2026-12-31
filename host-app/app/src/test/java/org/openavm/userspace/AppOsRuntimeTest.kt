@@ -170,10 +170,13 @@ class AppOsRuntimeTest {
         val selected = "Guest Goldfish 17096306 graphics verified vulkan=true"
         val fallback = "Goldfish Vulkan verification failed (13), using GLES"
         val old = "Guest Goldfish 17096306 graphics verified"
-        val log = listOf(old, selected, signal, "$signal fd=52", fallback, "$selected /private/file",
+        val ring = "$selected asg=true"
+        val pipe = "$old vulkan=false asg=false"
+        val log = listOf(old, selected, signal, ring, pipe, "$signal fd=52", fallback, "$selected /private/file",
+            "$selected asg=unknown", "$old vulkan=false asg=true", "$ring fd=54",
             fallback.replace("13", "12345"), selected.replace("true", "assumed"))
             .joinToString("\n") { "appos-kernel: $it" }
-        assertTrue(AppOsRuntime.displayEvents(log, "a".repeat(32)) == listOf(old, selected, signal, fallback))
+        assertTrue(AppOsRuntime.displayEvents(log, "a".repeat(32)) == listOf(old, selected, signal, ring, pipe, fallback))
     }
 
     @Test fun displayEvidenceMustBeBoundedAndSpecificToOneRun() {

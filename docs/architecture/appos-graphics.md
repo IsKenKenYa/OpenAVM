@@ -55,6 +55,14 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 短回复复用 AppOS 的 `KIND_PIPE` 握手和 `SCM_RIGHTS`。服务可附带已打开图形管道的套接字副本。渲染端按当前会话校验服务连接的进程和 UID，另查副本为同 UID 的匿名 Unix 流套接字。创建副本对应套接字对的是 Guest 的 `loader/shim/vfd.c`，其 PID 与服务不同。直写只用 `MSG_DONTWAIT`，不改变共享文件状态。首次短写或背压后，未写尾部与后续回复都经原服务队列返回，避免乱序。旧端或无副本时仍使用原路径。渲染端只关闭副本，管道生命周期由 VFS 管理。 回程线程在收到首段数据前用 AppOS 的 `Sock.wait` 等待读事件。直写完整回复时无需唤醒该线程。出现回退后继续使用原读取循环，挂断时先读完积压数据。
 
+**共享命令缓冲（ASG，实验）**　在带图形引擎的 Debug 构建中，勾选「界面与应用使用 Vulkan」后，默认仅在已验证的 V2417A（PD2417、MT6989）请求 ASG。其他设备和 GLES 继续用 pipe。显式传 `-PopenavmGfxAsg=true` 或 `false` 可对照两种传输，默认值为 `auto`。启用仍需 4 KiB 页、宿主声明 ASG 与 Vulkan 均可用、Guest 驱动校验完整。缺少任一条件就不启用 ASG。已经建立的连接若断开，需重启会话。
+
+[地址空间设备](../../scripts/appos/goldfish-asg.patch)按文件分配独立的带封印 memfd，只允许映射该文件的 12 KiB 环和 1 MiB 数据区。[宿主入口](../../scripts/appos/gfx-asg.patch)通过会话认证后交给 gfxstream 的 Renderer、RingStream 和 RenderThread。进程管理、DMA 和同步仍用现有 AppOS 通道。ASG 传递命令与回复，像素共享仍由 AHardwareBuffer 负责。
+
+`asg_created` 统计已成功握手的连接，`asg_notifications` 统计提醒次数，`asg_errors` 统计连接与通知错误。旧版 pipe 的字节和 `composes` 扫描计数不能覆盖 ASG，实际出帧需同时检查 `compose_posts`、`native_swaps` 与宿主呈现轨迹。
+
+[环形缓冲测试](../../scripts/appos/asg-stream-test.cpp)与当前补丁后的 `host/ring_stream.cpp`、上游 `host/address_space/ring_buffer_unittest.cpp` 一起用 NDK GoogleTest 编译。沿用宿主的 GLES、快照开关和头文件路径，链接 gfxstream 的 `host_address_space`、`host_common`、`common_base` 和 `common_logging` 静态库，Android ARM64 链接使用 `-Wl,-z,max-page-size=16384`。在两台设备上验证并发、唤醒和退出，性能用下面的桌面负载单独测量。
+
 [Android 合成目标](../../scripts/appos/gfx-android-target.patch)在主屏尺寸的 RGBA8 合成目标首次使用时申请 [AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer)。复用 gfxstream 的 EGLImage 导入流程，使用 [EGL_NATIVE_BUFFER_ANDROID](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_image_native_buffer.txt) 绑定纹理。合成会覆盖目标像素，导入时无需保存旧图。按 [EGL 客户端缓冲生命周期](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_get_native_client_buffer.txt)释放分配方的引用。分配、导入或首次帧缓冲检查失败时沿用普通 GL 存储，同一目标不逐帧重试。
 
 宿主仍经过 gfxstream 的 GL 绘制和 EGL 窗口交换。没有把同一缓冲直接交给屏幕扫描，也未消除驱动内部可能发生的复制。

@@ -1,0 +1,570 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM adapts AppOS 534fd482 and gfxstream b09afb62 after gfx-vulkan.patch. Optional Goldfish ASG.
+--- a/entry/appos_gfx_wire.h
++++ b/entry/appos_gfx_wire.h
+@@ -38,6 +38,7 @@
+ #define APPOS_GFX_KIND_QUERY 3
+ #define APPOS_GFX_KIND_GESTURE 4
+ #define APPOS_GFX_KIND_VK_MAP 5              /* session token, u64 offset, u64 length */
++#define APPOS_GFX_KIND_ASG 6                 /* session token, sealed fd, u32 status then byte notifications */
+ #define APPOS_GFX_GESTURE_STEPS 64
+
+ #define APPOS_GFX_GESTURE_DOWN 0
+@@ -61,6 +62,7 @@
+ #define APPOS_GFX_REC_PROCESS_READY 20     /* a puid; replies to PROCESS_CREATE with b=1 */
+ #define APPOS_GFX_REC_VK_SYNC 21            /* a handle mask; b VkSemaphore bits; c reserved */
+ #define APPOS_GFX_HELLO_VK_SYNC 8           /* REC_VK_SYNC follows DISPLAY */
++#define APPOS_GFX_HELLO_ASG 16              /* Goldfish ASG v1 enabled for this session */
+ #define APPOS_GFX_HELLO_VULKAN 4            /* gfxstream initialized both Vulkan and GLES */
+ #define APPOS_GFX_HELLO_NATIVE_SYNC 2        /* ANDROID_EMU_native_sync_v2 is offered */
+
+--- a/entry/appos_gfx.cpp
++++ b/entry/appos_gfx.cpp
+@@ -14,6 +14,7 @@
+ //            goldfish_sync's TRIGGER_WAIT one way and TIMELINE_INC back, GLProcessPipe's
+ //            process create/cleanup, and refcount's last-reference ColorBuffer close.
+ //   PIPE     one per guest `opengles` connection: a RenderChannel, bytes pumped both ways.
++//   ASG      one sealed command buffer per graphics open. Only wakeups use the socket.
+ //   QUERY    status JSON plus Surface pixels read back through the App's PixelCopy.
+ //   GESTURE  (M4-01) touches and keys the App plays on its own window, so a test drives
+ //            the same path a finger does: the App's handlers turn them into INPUT records
+@@ -39,6 +40,7 @@
+
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdint>
+ #include <map>
+ #include <memory>
+@@ -53,6 +55,8 @@
+ #include "appos_gfx_reply.h"
+ #include "frame_buffer.h"
+ #include "gfxstream/common/logging.h"
++#include "gfxstream/host/address_space_device.h"
++#include "gfxstream/host/address_space_graphics_types.h"
+ #include "gfxstream/host/features.h"
+ #include "gfxstream/memory/UdmabufCreator.h"
+ #include "gfxstream/system/System.h"
+@@ -102,6 +106,7 @@
+
+ struct Stats {
+     std::atomic<uint64_t> sessions{0}, pipes{0}, pipesOpen{0}, bytesIn{0};
++    std::atomic<uint64_t> asgCreated{0}, asgOpen{0}, asgNotifications{0}, asgErrors{0};
+     std::atomic<uint64_t> pipeReads{0}, replyDirect{0}, replyRelayed{0};
+     std::atomic<uint64_t> triggers{0}, incs{0}, unanswered{0}, dma{0}, dmaMiss{0};
+     std::atomic<uint64_t> processes{0}, cleanups{0}, orphanCleanups{0}, cbCloses{0}, refused{0}, queries{0};
+@@ -132,7 +137,12 @@
+     // The Vulkan allocation owns the buffer. Never retain it past vkFreeMemory.
+     std::map<uint64_t, std::weak_ptr<AHardwareBuffer>> blobs;
+     std::set<uint64_t> puids;    // GLProcessPipe processes not yet cleaned up
+-    bool send(uint32_t type, uint64_t a, uint64_t b, uint64_t c) {
++    // Under State::lock. A single consumer owns each command mapping.
++    std::map<std::pair<dev_t, ino_t>, int> asgSockets;
++    std::condition_variable asgDrained;
++    bool closing = false;
++    bool asg = false;
++    bool send(uint32_t type, uint64_t a, uint64_t b, uint64_t c, int flags = 0) {
+         uint8_t rec[APPOS_GFX_RECORD_SIZE] = {};
+         memcpy(rec, &type, 4);
+         memcpy(rec + 8, &a, 8);
+@@ -141,7 +151,7 @@
+         std::lock_guard<std::mutex> hold(writeLock);
+         size_t done = 0;
+         while (done < sizeof(rec)) {
+-            ssize_t n = ::send(fd, rec + done, sizeof(rec) - done, MSG_NOSIGNAL);
++            ssize_t n = ::send(fd, rec + done, sizeof(rec) - done, MSG_NOSIGNAL | flags);
+             if (n < 0 && errno == EINTR) continue;
+             if (n <= 0) return false;
+             done += static_cast<size_t>(n);
+@@ -380,24 +390,31 @@
+             if (sState->hasGl) flags |= APPOS_GFX_HELLO_GLES;
+             if (sState->hasGl && sState->hasVk && sState->vulkanFeature)
+                 flags |= APPOS_GFX_HELLO_VULKAN | APPOS_GFX_HELLO_VK_SYNC;
++            session->asg = (flags & APPOS_GFX_HELLO_VULKAN) && getpagesize() == 4096 &&
++                           sState->name.find(".vk.asg.") != std::string::npos;
++            if (session->asg) flags |= APPOS_GFX_HELLO_ASG;
+             flags |= APPOS_GFX_HELLO_NATIVE_SYNC;
+         }
+     }
+-    sStats.sessions++;
+-    if (!session->send(APPOS_GFX_REC_HELLO, static_cast<uint64_t>(status), flags, session->areaSize)) return;
+-    if (status) return;   // the session's destructor closes fd
+-    if (!session->send(APPOS_GFX_REC_DISPLAY, static_cast<uint64_t>(sState->host.width),
+-                       static_cast<uint64_t>(sState->host.height),
+-                       static_cast<uint64_t>(sState->host.density))) return;
+-    // Only a typed semaphore gets Mesa's explicit SIGNAL. Other sync handles
+-    // (including real VkFence and queue-signal-release images) go to gfxstream.
+-    if ((flags & APPOS_GFX_HELLO_VK_SYNC) &&
+-        !session->send(APPOS_GFX_REC_VK_SYNC, openavmVkSemaphoreBits(true),
+-                       openavmVkSemaphoreBits(false), 0)) return;
+-    // Input and sync callbacks must not interleave with attach's fixed prefix.
+-    // Failed handshakes release the local Session (including its mapping and fd).
+     {
++        // One renderer per boot. Publish only after the complete handshake so a
++        // racing CONTROL cannot replace the DMA resolver or drain a live stream.
+         std::lock_guard<std::mutex> hold(sState->lock);
++        if (sState->current) {
++            session->send(APPOS_GFX_REC_HELLO, static_cast<uint64_t>(-EBUSY), 0, 0, MSG_DONTWAIT);
++            return;
++        }
++        sStats.sessions++;
++        if (!session->send(APPOS_GFX_REC_HELLO, static_cast<uint64_t>(status), flags, session->areaSize, MSG_DONTWAIT)) return;
++        if (status) return;   // the session's destructor closes fd
++        if (!session->send(APPOS_GFX_REC_DISPLAY, static_cast<uint64_t>(sState->host.width),
++                           static_cast<uint64_t>(sState->host.height),
++                           static_cast<uint64_t>(sState->host.density), MSG_DONTWAIT)) return;
++        // Only a typed semaphore gets Mesa's explicit SIGNAL. Other sync handles
++        // (including real VkFence and queue-signal-release images) go to gfxstream.
++        if ((flags & APPOS_GFX_HELLO_VK_SYNC) &&
++            !session->send(APPOS_GFX_REC_VK_SYNC, openavmVkSemaphoreBits(true),
++                           openavmVkSemaphoreBits(false), 0, MSG_DONTWAIT)) return;
+         sState->current = session;
+     }
+     logf(ANDROID_LOG_INFO, "instance %llu attached, area %zu bytes", (unsigned long long)token,
+@@ -461,13 +478,21 @@
+     }
+     // The instance is gone: whatever its processes left is cleaned up as if each had
+     // closed its GLProcessPipe (an emulator guest reboot does the same).
++    {
++        std::lock_guard<std::mutex> hold(sState->lock);
++        session->closing = true;
++        for (const auto& entry : session->asgSockets) shutdown(entry.second, SHUT_RDWR);
++    }
+     for (uint64_t puid : session->puids) {
+         sStats.cleanups++;
+         sStats.orphanCleanups++;
+         sState->renderer->cleanupProcGLObjects(puid);
+     }
+     session->puids.clear();
+-    std::lock_guard<std::mutex> hold(sState->lock);
++    // cleanupProcGLObjects signals guest death. Vulkan waits in RenderThread
++    // need that signal before consumer destruction can join those threads.
++    std::unique_lock<std::mutex> hold(sState->lock);
++    session->asgDrained.wait(hold, [&] { return session->asgSockets.empty(); });
+     if (sState->current == session) sState->current.reset();
+     for (auto it = sState->waits.begin(); it != sState->waits.end();) {
+         if (it->second.session == session) it = sState->waits.erase(it);
+@@ -620,6 +645,10 @@
+         json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
+         json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
+         json += "\"pipe_reads\":" + std::to_string(sStats.pipeReads.load()) + ",";
++        json += "\"asg_created\":" + std::to_string(sStats.asgCreated.load()) + ",";
++        json += "\"asg_open\":" + std::to_string(sStats.asgOpen.load()) + ",";
++        json += "\"asg_notifications\":" + std::to_string(sStats.asgNotifications.load()) + ",";
++        json += "\"asg_errors\":" + std::to_string(sStats.asgErrors.load()) + ",";
+         json += "\"reply_direct_bytes\":" + std::to_string(direct) + ",";
+         json += "\"vk_submits\":" + std::to_string(sStats.vkSubmits.load()) + ",";
+         json += "\"vk_cb_imports\":" + std::to_string(sStats.vkCbImports.load()) + ",";
+@@ -726,10 +755,10 @@
+     close(fd);
+ }
+
+-// One optional fd: the CONTROL mapping or the PIPE reply peer.
++// One optional fd: the CONTROL mapping, PIPE reply peer or ASG command buffer.
+ bool readHeader(int fd, uint32_t* kind, uint64_t* arg, int* memfd) {
+     uint8_t header[APPOS_GFX_HEADER_SIZE];
+-    char control[CMSG_SPACE(sizeof(int))];
++    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
+     struct iovec iov = {header, sizeof(header)};
+     struct msghdr msg = {};
+     msg.msg_iov = &iov;
+@@ -740,6 +769,7 @@
+     do n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC); while (n < 0 && errno == EINTR);
+     if (n <= 0) return false;
+     *memfd = -1;
++    bool excess = (msg.msg_flags & MSG_CTRUNC) != 0;
+     for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+             int count = static_cast<int>((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+@@ -747,7 +777,10 @@
+             memcpy(fds, CMSG_DATA(c), sizeof(int) * (count < 4 ? count : 4));
+             for (int i = 0; i < count && i < 4; i++) {
+                 if (*memfd < 0) *memfd = fds[i];
+-                else close(fds[i]);
++                else {
++                    close(fds[i]);
++                    excess = true;
++                }
+             }
+         }
+     }
+@@ -760,6 +793,10 @@
+     memcpy(&magic, header, 4);
+     memcpy(kind, header + 4, 4);
+     memcpy(arg, header + 8, 8);
++    if (*kind == APPOS_GFX_KIND_ASG && excess && *memfd >= 0) {
++        close(*memfd);
++        *memfd = -1;
++    }
+     if (magic != APPOS_GFX_MAGIC) {
+         if (*memfd >= 0) close(*memfd);
+         return false;
+@@ -796,6 +833,118 @@
+     sStats.vkMaps++;
+ }
+
++bool asgPeer(int fd, uint64_t token) {
++    ucred peer{};
++    socklen_t len = sizeof(peer);
++    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
++           len == sizeof(peer) && peer.uid == getuid() && peer.pid > 0 &&
++           static_cast<uint64_t>(peer.pid) == token;
++}
++
++// Goldfish supplies the storage. The renderer owns its normal RingStream and
++// RenderThread. No guest address or Vulkan allocation is used for this transport.
++void serveAsg(int fd, uint64_t token, int memfd) {
++    constexpr size_t ringSize = gfxstream::kAsgConsumerRingStorageSize;
++    constexpr size_t total = ringSize + gfxstream::host::kAsgWriteBufferSize;
++    static_assert(ringSize == 12288 && total == 1060864 &&
++                  gfxstream::host::kAsgWriteStepSize == 262144);
++    constexpr int required = F_SEAL_SHRINK | F_SEAL_GROW;
++    const int seals = memfd < 0 ? -1 : fcntl(memfd, F_GET_SEALS);
++    struct stat st{};
++    const auto refuse = [fd] {
++        ++sStats.asgErrors;
++        const uint32_t failed = 1;
++        writeFully(fd, &failed, sizeof(failed));
++    };
++    // Check the seals before the size so it cannot change under the mapping.
++    if (getpagesize() != 4096 || !asgPeer(fd, token) || seals < 0 ||
++        (seals & required) != required || fstat(memfd, &st) || !S_ISREG(st.st_mode) ||
++        st.st_nlink != 0 || st.st_size != static_cast<off_t>(total)) {
++        return refuse();
++    }
++    const auto key = std::make_pair(st.st_dev, st.st_ino);
++    RendererPtr renderer;
++    std::shared_ptr<Session> session;
++    {
++        std::lock_guard<std::mutex> hold(sState->lock);
++        session = sState->current;
++        if (session && session->asg && !session->closing && session->token == token &&
++            asgPeer(session->fd, token) && sState->renderer &&
++            session->asgSockets.emplace(key, fd).second) {
++            renderer = sState->renderer;
++        }
++    }
++    if (!renderer) return refuse();
++
++    void* mapping = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
++    if (mapping == MAP_FAILED) {
++        refuse();
++    } else {
++        // Same wake predicate as AddressSpaceGraphicsContext. A notify received
++        // before the render thread parks must persist until its next wait.
++        std::mutex mutex;
++        std::condition_variable wake;
++        bool pending = false, exiting = false;
++        gfxstream::AsgConsumerCreateInfo info{};
++        info.version = 1;
++        info.ring_storage = static_cast<char*>(mapping);
++        info.buffer = info.ring_storage + ringSize;
++        info.buffer_size = gfxstream::host::kAsgWriteBufferSize;
++        info.buffer_flush_interval = gfxstream::host::kAsgWriteStepSize;
++        info.callbacks.onUnavailableRead = [&] {
++            std::unique_lock<std::mutex> hold(mutex);
++            wake.wait(hold, [&] { return pending || exiting; });
++            pending = false;
++            return exiting ? gfxstream::AsgOnUnavailableReadStatus::kExit
++                           : gfxstream::AsgOnUnavailableReadStatus::kContinue;
++        };
++        // Obtain the view before the consumer starts. Creating a view resets
++        // the indices, so never do this again after acknowledging SET_VERSION.
++        auto view = asg_context_create(info.ring_storage, info.buffer, info.buffer_size);
++        auto consumer = renderer->addressSpaceGraphicsConsumerCreate(info, nullptr);
++        if (!consumer) {
++            refuse();
++        } else {
++            const uint32_t ready = 0;
++            ++sStats.asgOpen;
++            if (writeFully(fd, &ready, sizeof(ready))) {
++                ++sStats.asgCreated;
++                for (;;) {
++                    uint8_t command;
++                    const ssize_t n = read(fd, &command, 1);
++                    if (n < 0 && errno == EINTR) continue;
++                    if (n == 0) break;
++                    if (n < 0 || command != ASG_NOTIFY_AVAILABLE) {
++                        ++sStats.asgErrors;
++                        break;
++                    }
++                    ++sStats.asgNotifications;
++                    {
++                        std::lock_guard<std::mutex> hold(mutex);
++                        pending = true;
++                    }
++                    wake.notify_one();
++                }
++            } else {
++                ++sStats.asgErrors;
++            }
++            // Also interrupt a stalled large transfer or a full reply ring.
++            __atomic_store_n(&view.ring_config->in_error, 1, __ATOMIC_RELEASE);
++            {
++                std::lock_guard<std::mutex> hold(mutex);
++                exiting = true;
++            }
++            wake.notify_one();
++            renderer->addressSpaceGraphicsConsumerDestroy(consumer);
++            --sStats.asgOpen;
++        }
++        munmap(mapping, total);
++    }
++    std::lock_guard<std::mutex> hold(sState->lock);
++    session->asgSockets.erase(key);
++    if (session->asgSockets.empty()) session->asgDrained.notify_all();
++}
++
+ void serveConnection(int fd) {
+     uint32_t kind = 0;
+     uint64_t arg = 0;
+@@ -807,6 +956,11 @@
+     }
+     switch (kind) {
+         case APPOS_GFX_KIND_CONTROL: serveControl(fd, arg, memfd); return;
++        case APPOS_GFX_KIND_ASG:
++            serveAsg(fd, arg, memfd);
++            if (memfd >= 0) close(memfd);
++            close(fd);
++            return;
+         case APPOS_GFX_KIND_PIPE:
+             servePipe(fd, arg, memfd);
+             return;
+--- a/.deps/gfxstream/host/ring_stream.cpp
++++ b/.deps/gfxstream/host/ring_stream.cpp
+@@ -12,10 +12,26 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+
++// OpenAVM: backport gfxstream 44d82925 (bounded pause and notification handshake).
++// Interrupt blocked replies and transfers when a Goldfish peer disconnects.
+ #include "ring_stream.h"
+
+ #include <assert.h>
+ #include <memory.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
+
+ #include "gfxstream/host/dma_device.h"
+ #include "gfxstream/common/logging.h"
+@@ -123,7 +139,8 @@
+
+         // Check if the guest process crashed.
+         if (!avail) {
+-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
++            if (__atomic_load_n(mContext.host_state, __ATOMIC_ACQUIRE) == ASG_HOST_STATE_EXIT ||
++                __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) {
+                 return sent;
+             } else {
+                 ring_buffer_yield();
+@@ -163,11 +180,24 @@
+     uint32_t ringAvailable = 0;
+     uint32_t ringLargeXferAvailable = 0;
+
+-    const uint32_t maxSpins = 30;
+-    uint32_t spins = 0;
++    constexpr auto kSpinSliceDuration = std::chrono::microseconds(6);
++    std::chrono::steady_clock::time_point spinStart{};
++    bool spinning = false;
+     bool inLargeXfer = true;
+
+-    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++    auto cpuPause = []() {
++#if defined(_WIN32)
++        YieldProcessor();
++#elif defined(__aarch64__)
++        __asm__ __volatile__("yield" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++        __asm__ __volatile__("pause" ::: "memory");
++#else
++        ring_buffer_yield();
++#endif
++    };
++
++    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
+
+     while (count < wanted) {
+
+@@ -188,11 +218,10 @@
+             break;
+         }
+
+-        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
+-
+         if (mShouldExit) {
+             return nullptr;
+         }
++        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
+
+         ringAvailable =
+             ring_buffer_available_read(mContext.to_host, 0);
+@@ -205,27 +234,28 @@
+         auto ptrEnd = dst + wanted;
+
+         if (ringAvailable) {
++            spinning = false;
++            mUnavailableReadCount = 0;
+             inLargeXfer = false;
+             uint32_t transferMode =
+-                mContext.ring_config->transfer_mode;
++                __atomic_load_n(&mContext.ring_config->transfer_mode, __ATOMIC_ACQUIRE);
+             switch (transferMode) {
+                 case 1:
++                    if (ringAvailable % sizeof(asg_type1_xfer)) {
++                        __atomic_store_n(&mContext.ring_config->in_error, 1, __ATOMIC_RELEASE);
++                        return nullptr;
++                    }
+                     type1Read(ringAvailable, dst, &count, &current, ptrEnd);
+                     break;
+-                case 2:
+-                    type2Read(ringAvailable, &count, &current, ptrEnd);
+-                    break;
+-                case 3:
+-                    // emugl::emugl_crash_reporter(
+-                    //     "Guest should never set to "
+-                    //     "transfer mode 3 with ringAvailable != 0\n");
+                 default:
+-                    // emugl::emugl_crash_reporter(
+-                    //     "Unknown transfer mode %u\n",
+-                    //     transferMode);
+-                    break;
++                    // Type 2 is unimplemented. Type 3 uses the large ring only.
++                    GFXSTREAM_ERROR("Unsupported ASG descriptor mode %u", transferMode);
++                    __atomic_store_n(&mContext.ring_config->in_error, 1, __ATOMIC_RELEASE);
++                    return nullptr;
+             }
+         } else if (ringLargeXferAvailable) {
++            spinning = false;
++            mUnavailableReadCount = 0;
+             type3Read(ringLargeXferAvailable,
+                       &count, &current, ptrEnd);
+             inLargeXfer = true;
+@@ -233,6 +263,11 @@
+                 inLargeXfer = false;
+             }
+         } else {
++            // Drain published commands first, but never wait for a dead peer.
++            if (__atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) {
++                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_EXIT, __ATOMIC_RELEASE);
++                return nullptr;
++            }
+             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
+                 continue;
+             }
+@@ -241,12 +276,27 @@
+                 inLargeXfer = false;
+             }
+
+-            if (++spins < maxSpins) {
+-                ring_buffer_yield();
++            if (!spinning) {
++                spinStart = std::chrono::steady_clock::now();
++                spinning = true;
++            }
++            bool dataArrived = false;
++            for (int outer = 0; outer < 8; ++outer) {
++                for (int i = 0; i < 32; ++i) {
++                    cpuPause();
++                }
++                if (ring_buffer_available_read(mContext.to_host, 0) ||
++                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                               &mContext.to_host_large_xfer.view)) {
++                    dataArrived = true;
++                    break;
++                }
++            }
++            if (dataArrived ||
++                std::chrono::steady_clock::now() - spinStart < kSpinSliceDuration) {
+                 continue;
+-            } else {
+-                spins = 0;
+-            }
++            }
++            spinning = false;
+
+             if (mShouldExit) {
+                 return nullptr;
+@@ -258,18 +308,29 @@
+
+             ++mUnavailableReadCount;
+             if (mUnavailableReadCount >= kMaxUnavailableReads) {
+-                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
++                // Close the race between an empty read and
++                // publishing NEED_NOTIFY. Producers may skip the wakeup.
++                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
++                if (ring_buffer_available_read(mContext.to_host, 0) ||
++                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                               &mContext.to_host_large_xfer.view)) {
++                    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME,
++                                     __ATOMIC_RELEASE);
++                    continue;
++                }
+
+                 bool sleeping = false;
+                 do {
+                     const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
+                     switch (status) {
+                         case AsgOnUnavailableReadStatus::kContinue: {
+-                            *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
++                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME,
++                                             __ATOMIC_RELEASE);
+                             break;
+                         }
+                         case AsgOnUnavailableReadStatus::kExit: {
+-                            *(mContext.host_state) = ASG_HOST_STATE_EXIT;
++                            __atomic_store_n(mContext.host_state, ASG_HOST_STATE_EXIT,
++                                             __ATOMIC_RELEASE);
+                             mShouldExit = true;
+                             break;
+                         }
+@@ -290,13 +351,18 @@
+             }
+             continue;
+         }
++        // Invalid descriptors set in_error without advancing the ring.
++        if (!count && !mReadBufferLeft &&
++            __atomic_load_n(&mContext.ring_config->in_error, __ATOMIC_ACQUIRE)) {
++            return nullptr;
++        }
+     }
+
+     *inout_len = count;
+     ++mXmits;
+     mTotalRecv += count;
+
+-    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
++    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_RENDERING, __ATOMIC_RELEASE);
+     return (const unsigned char*)buf;
+ }
+
+@@ -411,11 +477,13 @@
+     // to the next time the guest sets transfer_size
+     __atomic_fetch_sub(&mContext.ring_config->transfer_size, actuallyRead, __ATOMIC_RELEASE);
+
+-    ring_buffer_read_fully_with_abort(
+-            mContext.to_host_large_xfer.ring,
+-            &mContext.to_host_large_xfer.view,
+-            *current, actuallyRead,
+-            1, &mContext.ring_config->in_error);
++    // Only consume data already published by the single writer. The
++    // abortable helper can return halfway through a full ring on disconnect.
++    auto& tx = mContext.to_host_large_xfer;
++    if (!actuallyRead || ring_buffer_view_read(tx.ring, &tx.view, *current, actuallyRead, 1) != 1) {
++        __atomic_store_n(&mContext.ring_config->in_error, 1, __ATOMIC_RELEASE);
++        return;
++    }
+
+     *current += actuallyRead;
+     *count += actuallyRead;

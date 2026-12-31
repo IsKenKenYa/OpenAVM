@@ -129,7 +129,7 @@ fn gfx_host_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: 
             let nonce = if prefix == GOLDFISH_HOST {
                 let Some((hz, id)) = nonce.split_once('.') else { return false };
                 if !matches!(hz.parse::<u32>(), Ok(10..=240)) { return false; }
-                id.strip_prefix("vk.").unwrap_or(id)
+                id.strip_prefix("vk.asg.").or_else(|| id.strip_prefix("vk.")).unwrap_or(id)
             } else {
                 nonce
             };
@@ -186,6 +186,12 @@ fn gfx_modes_need_one_dedicated_host() {
     let desktop = "--gfx-host=openavm.desktop.144.1234567890abcdef1234567890abcdef";
     let vulkan = desktop.replace("144.", "144.vk.");
     assert!(gfx_host_requested([&vulkan], GOLDFISH_HOST));
+    let asg = vulkan.replace(".vk.", ".vk.asg.");
+    assert!(gfx_host_requested([&asg], GOLDFISH_HOST));
+    assert!(!gfx_host_requested([&asg, &vulkan], GOLDFISH_HOST));
+    for mode in [".asg.", ".asg.vk.", ".vk.asg.asg."] {
+        assert!(!gfx_host_requested([vulkan.replace(".vk.", mode)], GOLDFISH_HOST));
+    }
     assert!(!gfx_host_requested([&vulkan], PROBE_HOST));
     assert!(!gfx_host_requested([vulkan.replace(".vk.", ".vk.vk.")], GOLDFISH_HOST));
     assert!(!gfx_host_requested([vulkan.replace(".vk.", ".other.")], GOLDFISH_HOST));
@@ -398,7 +404,9 @@ fn stage_goldfish(dir: &str) -> Result<Services, i32> {
     stage_dir(dir, "etc/displayconfig", "vendor_configs_file")?;
     put(dir, "etc/displayconfig/display_port_0.xml", config.as_bytes())?;
     put(dir, "etc/init/openavm-goldfish.rc", include_bytes!("goldfish.rc"))?;
-    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan}");
+    crate::bootconfig::confirm_goldfish_driver(vulkan);
+    let asg = crate::bootconfig::goldfish_asg();
+    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan} asg={asg}");
     Ok(services)
 }
 

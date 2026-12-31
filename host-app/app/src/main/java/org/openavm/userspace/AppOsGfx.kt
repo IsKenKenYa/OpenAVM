@@ -29,10 +29,24 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
+// MT6989 alone also matches devices on which this transport was never measured.
+internal fun isV2417A(model: String, device: String, soc: String): Boolean =
+    model.trim().equals("V2417A", ignoreCase = true) &&
+        device.trim().equals("PD2417", ignoreCase = true) &&
+        soc.trim().equals("MT6989", ignoreCase = true)
+
+// A request only. The runtime checks the page size, both peers and the Guest driver at boot.
+internal fun requestAsg(mode: String, model: String, device: String, soc: String): Boolean =
+    mode == "true" || (mode == "auto" && isV2417A(model, device, soc))
+
 // AppOS permits 64 characters for this private socket. Keep the full nonce.
-internal fun desktopHost(hz: Int, vulkan: Boolean, nonce: UUID): String {
+internal fun desktopHost(hz: Int, vulkan: Boolean, nonce: UUID, asg: Boolean = false): String {
     require(hz in 10..240)
-    val mode = if (vulkan) "vk." else ""
+    val mode = when {
+        !vulkan -> ""
+        asg -> "vk.asg."
+        else -> "vk."
+    }
     return "openavm.desktop.$hz.$mode" + nonce.toString().replace("-", "")
 }
 
@@ -86,6 +100,7 @@ internal fun JSONObject.newDesktopPost(before: JSONObject): Boolean =
         (!before.optBoolean("posted") || (delta(before, "compose_posts") ?: 0) > 0)
 
 private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "pipe_reads", "reply_direct_bytes",
+    "asg_created", "asg_notifications", "asg_errors",
     "dma", "dma_miss",
     "composes", "compose_posts", "compose_post_fails", "scan_broken", "inputs", "input_drops",
     "buffer_reads", "display_reads", "read_pixels",

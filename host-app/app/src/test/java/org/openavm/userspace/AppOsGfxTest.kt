@@ -19,6 +19,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppOsGfxTest {
+    @Test fun sharedCommandRingIsAutomaticOnlyForTheMeasuredDevice() {
+        assertTrue(requestAsg("auto", " V2417A", "pd2417", "MT6989"))
+        assertFalse(requestAsg("auto", "V2417A", "PD2417", "unknown"))
+        assertFalse(requestAsg("auto", "V2417A", "other", "MT6989"))
+        assertFalse(requestAsg("auto", "other", "PD2417", "MT6989"))
+        assertFalse(requestAsg("auto", "PPG-AN00", "HNPPG", "SM8750"))
+        assertTrue(requestAsg("true", "PPG-AN00", "HNPPG", "SM8750"))
+        assertFalse(requestAsg("false", "V2417A", "PD2417", "MT6989"))
+    }
+
     @Test fun vulkanIsExplicitAndFitsTheExistingAppOsSocketLimit() {
         val nonce = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
         val display = AppOsGpuDisplay(640, 1136, 280, 144)
@@ -28,6 +38,10 @@ class AppOsGfxTest {
         val requested = desktopHost(240, true, nonce)
         assertEquals("openavm.desktop.240.vk.1234567890abcdef1234567890abcdef", requested)
         assertTrue(requested.length <= 64)
+        val asg = desktopHost(240, true, nonce, asg = true)
+        assertEquals("openavm.desktop.240.vk.asg.1234567890abcdef1234567890abcdef", asg)
+        assertTrue(asg.length <= 64)
+        assertEquals(desktopHost(144, false, nonce), desktopHost(144, false, nonce, asg = true))
         assertThrows(IllegalArgumentException::class.java) { desktopHost(241, true, nonce) }
     }
 
@@ -52,6 +66,16 @@ class AppOsGfxTest {
         assertTrue(report.contains("pipe_reads=3 "))
         assertTrue(report.contains("display_reads=0 "))
         assertTrue(end.gfxReport(JSONObject(), 144).contains("pipe_reads=unknown "))
+    }
+
+    @Test fun commandRingCreationIsNotAFrame() {
+        val before = JSONObject().put("asg_created", 1).put("asg_errors", 0).put("asg_notifications", 10)
+        val after = JSONObject().put("asg_created", 3).put("asg_errors", 0).put("asg_notifications", 20)
+        assertFalse(after.newDesktopPost(before))
+        val report = after.gfxReport(before, 144, true)
+        assertTrue(report.contains("asg_created=2"))
+        assertTrue(report.contains("asg_notifications=10"))
+        assertTrue(report.contains("asg_errors=0"))
     }
 
     @Test fun directReplyBytesArePartOfTotalAndOptionalForOlderBackends() {

@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM adapts gfxstream b09afb62 after gfx-vulkan.patch and gfx-asg.patch.
+# Reset wait backoff from google/gfxstream ec470966, acquire wakeup from d4f45500.
+# Keep synchronous return values and abort failed submissions without owning an invalid fence.
+--- a/.deps/gfxstream/host/vulkan/device_op_tracker.cpp
++++ b/.deps/gfxstream/host/vulkan/device_op_tracker.cpp
+@@ -197,11 +197,14 @@
+     VkResult result = mTracker.mDeviceDispatch->vkCreateFence(mTracker.mDevice, &fenceCreateInfo,
+                                                               nullptr, &fence);
+
+-    mCreatedFence = fence;
+-    if (result != VK_SUCCESS) {
++    if (result != VK_SUCCESS || fence == VK_NULL_HANDLE) {
++        // On failure the driver's output is undefined. The caller aborts
++        // with VK_NULL_HANDLE and the builder owns no fence to destroy.
++        mCreatedFence.reset();
+         GFXSTREAM_ERROR("DeviceOpBuilder failed to create VkFence!");
+         return VK_NULL_HANDLE;
+     }
++    mCreatedFence = fence;
+     return fence;
+ }
+
+--- a/.deps/gfxstream/host/vulkan/vk_decoder_global_state.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_decoder_global_state.cpp
+@@ -30,11 +30,13 @@
+ #include <vulkan/vulkan_core.h>
+
+ #include <algorithm>
++#include <chrono>
+ #include <climits>
+ #include <functional>
+ #include <list>
+ #include <memory>
+ #include <mutex>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+
+@@ -4578,9 +4580,13 @@
+
+                 if (fenceInfo.latestUse) {
+                     if (!IsDone(*fenceInfo.latestUse)) {
++                        // Keep the dependency visible to destroyFenceWithExclusiveInfo
++                        // if process teardown interrupts polling. A later submission
++                        // replaces the completed waitable.
+                         pendingUses.emplace_back(*fenceInfo.latestUse);
++                    } else {
++                        fenceInfo.latestUse.reset();
+                     }
+-                    fenceInfo.latestUse.reset();
+                 }
+
+                 if (fenceInfo.external) {
+@@ -4595,7 +4601,16 @@
+
+         // Ensure that any host operations that reference this fence have completed
+         // before resetting.
++        const auto processResources = pendingUses.empty() ? nullptr : getCurrentProcessResources();
++        uint32_t spinCount = 0;
+         while (!pendingUses.empty()) {
++            if (processResources && processResources->isGuestProcessDead()) {
++                // This decoder sends the result back synchronously. No reset was
++                // performed, and guest exit does not mean the GPU was lost.
++                GFXSTREAM_WARNING("on_vkResetFences: guest exited with %zu pending uses",
++                                  pendingUses.size());
++                return VK_ERROR_UNKNOWN;
++            }
+             {
+                 std::lock_guard<std::mutex> lock(mMutex);
+
+@@ -4621,7 +4636,13 @@
+                                }),
+                 pendingUses.end());
+
+-            std::this_thread::yield();
++            if (!pendingUses.empty()) {
++                if (++spinCount > 100) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                } else {
++                    std::this_thread::yield();
++                }
++            }
+         }
+
+         if (!cleanedFences.empty()) {
+@@ -8042,11 +8063,18 @@
+             return VK_ERROR_INITIALIZATION_FAILED;
+         }
+
++        if (!deviceInfo->deviceOpTracker || !imageInfo->anbInfo) {
++            return VK_ERROR_INITIALIZATION_FAILED;
++        }
+         DeviceOpBuilder builder(*deviceInfo->deviceOpTracker);
+
+         VkFence usedFence = fence;
+         if (usedFence == VK_NULL_HANDLE) {
+             usedFence = builder.CreateFenceForOp();
++            if (usedFence == VK_NULL_HANDLE) {
++                builder.OnQueueSubmissionAborted(usedFence);
++                return VK_ERROR_UNKNOWN;
++            }
+         }
+
+         AndroidNativeBufferInfo* anbInfo = imageInfo->anbInfo.get();
+@@ -8055,6 +8083,7 @@
+             anbInfo->on_vkAcquireImageANDROID(m_vkEmulation, vk, device, defaultQueue, defaultQueueFamilyIndex,
+                                               defaultQueueMutex, semaphore, usedFence);
+         if (result != VK_SUCCESS) {
++            builder.OnQueueSubmissionAborted(usedFence);
+             return result;
+         }
+
+@@ -8078,7 +8107,9 @@
+             auto fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (fenceInfo != nullptr) {
+                 fenceInfo->latestUse = aniCompletedWaitable;
++                fenceInfo->state = FenceInfo::State::kWaitable;
++                mFenceStateChanged.notify_all();
+             }
+         }
+
+         deviceInfo->deviceOpTracker->PollAndProcessGarbage();
