@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
     <string name="start_gpu">GPU 桌面</string>
-    <string name="start_vulkan">界面与应用使用 Vulkan</string>
-    <string name="start_vulkan_help">尝试使用 Vulkan。组件缺失或宿主无法初始化时使用 OpenGL ES。</string>
+    <string name="start_vulkan">优先使用 Vulkan</string>
+    <string name="start_vulkan_help">不可用时使用 OpenGL ES</string>
     <string name="start_gpu_posted">GPU 已提交画面</string>
     <string name="start_gpu_no_frame">GPU 未提交画面</string>
     <string name="start_gpu_missing">请先准备与此版本匹配的 Goldfish 图形组件。</string>
@@ -31,14 +31,14 @@
     <string name="start_guest_render">虚拟系统渲染</string>
     <string name="start_size_unknown">不可用</string>
     <string name="start_native_gpu">使用手机分辨率</string>
-    <string name="start_network_on">可访问公网 80、443 端口。按系统保存，可能产生流量费用。</string>
-    <string name="start_network_off">此系统保持离线，直到你重新开启联网。</string>
+    <string name="start_network_on">端口 80、443 · 可能消耗流量</string>
+    <string name="start_network_off">此系统保持离线</string>
     <string name="start_network">虚拟机联网</string>
 
     <string name="start_android">Android 17</string>
     <string name="start_fullscreen">进入全屏</string>
     <string name="start_fullscreen_default">全屏启动</string>
-    <string name="start_fullscreen_help">全屏时使用返回手势或返回键可显示控制栏。</string>
+    <string name="start_fullscreen_help">全屏时，返回手势可唤出控制栏。</string>
     <string name="display_waiting">等待首帧</string>
     <string name="display_resize">%1$d × %2$d · 已重绑 %3$d 次</string>
     <string name="display_timing">%1$s · VSync %2$d 毫秒</string>
@@ -49,23 +49,23 @@
     <string name="start_home">主页</string>
     <string name="start_recents">最近任务</string>
     <string name="start_pending">等待虚拟机安装</string>
-    <string name="start_command_ok">安装命令成功 · 上滑找应用</string>
+    <string name="start_command_ok">已安装 · 上滑查看应用</string>
     <string name="start_rejected">虚拟机拒绝安装</string>
     <string name="start_unconfirmed">未确认安装结果</string>
-    <string name="start_verified">已核对虚拟机包记录和 APK 内容</string>
-    <string name="start_mismatch">安装命令成功，未能核对安装文件</string>
+    <string name="start_verified">安装已验证</string>
+    <string name="start_mismatch">已安装，文件校验未通过</string>
 
     <string name="start_fit">适应手机屏幕</string>
     <string name="start_rate">帧率上限</string>
-    <string name="start_rate_help">跟随屏幕会请求当前分辨率的最高刷新率。固定档限制传输帧率。工具栏显示手机系统报告的刷新率，游戏实际帧率可能不同。若画面运动时刷新率仍偏低，可检查手机对 OpenAVM 的高刷和省电设置。</string>
+    <string name="start_rate_help">跟随屏幕会请求最高刷新率。实际帧率取决于手机和负载。</string>
     <string name="start_display_current_hz">屏幕 %1$d\u00A0Hz</string>
     <string name="start_rate_auto">跟随屏幕</string>
     <string name="start_rate_hz">跟随屏幕 · %1$d\u00A0Hz</string>
     <string name="start_rate_fps">%1$d\u00A0FPS</string>
     <string name="start_region">中国大陆网络检测</string>
     <string name="start_trim">清理缓存进程</string>
-    <string name="start_trim_help">仅本次普通启动生效，后台应用可能重新加载。</string>
-    <string name="start_limits">首次准备需要 5 GiB 可用空间。切到后台、设备过热或连接中断会停止系统。低帧率回退最长 120 秒。</string>
+    <string name="start_trim_help">仅本次生效，后台应用可能重载</string>
+    <string name="start_limits">首次启动需 5 GiB。切到后台、过热或断开连接会停止运行。低帧率回退最长 120 秒。</string>
 
     <string name="start_check">系统启动检查</string>
     <string name="start_check_gsi">切回 GSI 实例可运行启动检查。</string>

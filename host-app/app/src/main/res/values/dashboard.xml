@@ -11,18 +11,18 @@
     <string name="settings_connectivity">Network</string>
     <string name="settings_resources">Memory and storage</string>
     <string name="settings_fit_native">Full resolution is in use</string>
-    <string name="settings_gpu_help">Experimental · Applies to one launch by default</string>
-    <string name="settings_remember_gpu">Remember GPU settings for this system</string>
-    <string name="settings_remember_gpu_help">Reuse these choices after the GPU submits a frame and you stop the system or leave OpenAVM. After an unexpected exit, turn GPU mode on again manually.</string>
+    <string name="settings_gpu_help">Experimental · This session only</string>
+    <string name="settings_remember_gpu">Remember for this system</string>
+    <string name="settings_remember_gpu_help">Saved after a clean stop. Resets on failure.</string>
     <string name="settings_gpu_reset_failed">Could not clear the previous GPU settings. Turn off GPU mode and try again.</string>
     <string name="settings_gpu_blocked">Turn off cache cleanup first</string>
     <string name="settings_trim_blocked">Unavailable in GPU mode</string>
-    <string name="images_gsi_help">Choose a system.img file. Only Android 17 DP11 can start in the experimental engine.</string>
-    <string name="images_gsi_ready">GSI image imported</string>
+    <string name="images_gsi_help">system.img · Android 17 DP11</string>
+    <string name="images_gsi_ready">GSI image</string>
     <string name="images_gsi_pick">Choose GSI image</string>
-    <string name="images_gsi_use">Use GSI on Home</string>
-    <string name="images_gsi_replace">Replace GSI image</string>
-    <string name="images_rom_title">ROM update package</string>
+    <string name="images_gsi_use">Use on Home</string>
+    <string name="images_gsi_replace">Replace image</string>
+    <string name="images_rom_title">Inspect OTA</string>
     <string name="setup_heading">Before you start</string>
     <string name="setup_source">System image</string>
     <string name="setup_compatible">Choose an ARM64 GSI or a matching ROM package for Android 17 DP11.</string>
@@ -34,4 +34,10 @@
     <string name="setup_checks">Device checks</string>
     <string name="setup_diagnostics">Open Checks to review AVF support and permissions.</string>
     <string name="settings_region_hint" translatable="false">gstatic.cn</string>
+    <string name="images_current">Current</string>
+    <string name="images_show_actions">Show system actions</string>
+    <string name="images_hide_actions">Hide system actions</string>
+    <string name="settings_screen">Screen</string>
+    <string name="settings_graphics">Graphics</string>
+    <string name="settings_notes">Session limits</string>
 </resources>

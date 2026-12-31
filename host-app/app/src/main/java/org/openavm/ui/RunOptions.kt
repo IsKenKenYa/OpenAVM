@@ -58,44 +58,50 @@ internal fun RunOptions(
     HomePanels(system = {
         ResolutionSummary(phone, desktop?.width ?: screen.width, desktop?.height ?: screen.height)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            SectionHeading(R.string.start_page_options)
-            val count = 3 + listOf(BuildConfig.GFX_DESKTOP, canChooseNative).count { it } +
-                if (showGpuOptions) 2 else 0
+            SectionHeading(R.string.settings_screen)
             SegmentedListItem(
                 onClick = { showRates = true }, enabled = !busy,
-                shapes = ListItemDefaults.segmentedShapes(0, count),
+                shapes = ListItemDefaults.segmentedShapes(0, 3),
                 leadingContent = { Icon(painterResource(R.drawable.ic_speed), null) },
                 supportingContent = { Text(frameCap.displayLabel(peakHz)) },
                 trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), null) },
             ) { Text(stringResource(R.string.start_rate)) }
             SettingSwitch(
                 R.drawable.ic_open_in_full, R.string.start_fit, fitScreen && native == null,
-                !busy && native == null, onFitScreen, 1, count,
+                !busy && native == null, onFitScreen, 1, 3,
                 hint = if (native != null) R.string.settings_fit_native else null,
             )
-            if (BuildConfig.GFX_DESKTOP) {
-                SettingSwitch(
-                    R.drawable.ic_memory, R.string.start_gpu, gpuDesktop, !busy && !trimCached,
-                    onGpu, 2, count, hint = if (trimCached) R.string.settings_gpu_blocked else R.string.settings_gpu_help,
-                )
-            }
-            if (canChooseNative) {
-                SettingSwitch(R.drawable.ic_phone, R.string.start_native_gpu, nativeGpu, !busy, onNativeGpu, 3, count)
-            }
-            if (showGpuOptions) {
-                SettingSwitch(
-                    R.drawable.ic_layers, R.string.start_vulkan, desktop.vulkan, !busy,
-                    onVulkan, count - 3, count, hint = R.string.start_vulkan_help,
-                )
-                SettingSwitch(
-                    R.drawable.ic_tune, R.string.settings_remember_gpu, rememberGpu, !busy,
-                    onRememberGpu, count - 2, count, hint = R.string.settings_remember_gpu_help,
-                )
-            }
             SettingSwitch(
                 R.drawable.ic_crop_square, R.string.start_fullscreen_default, startFullscreen, !busy,
-                onFullscreen, count - 1, count, hint = R.string.start_fullscreen_help,
+                onFullscreen, 2, 3,
             )
+        }
+        if (BuildConfig.GFX_DESKTOP) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SectionHeading(R.string.settings_graphics)
+                val count = if (!showGpuOptions) 1 else if (canChooseNative) 4 else 3
+                SettingSwitch(
+                    R.drawable.ic_memory, R.string.start_gpu, gpuDesktop, !busy && !trimCached, onGpu, 0, count,
+                    hint = when {
+                        trimCached -> R.string.settings_gpu_blocked
+                        rememberGpu && gpuDesktop -> null
+                        else -> R.string.settings_gpu_help
+                    },
+                )
+                if (canChooseNative) {
+                    SettingSwitch(R.drawable.ic_phone, R.string.start_native_gpu, nativeGpu, !busy, onNativeGpu, 1, count)
+                }
+                if (showGpuOptions) {
+                    SettingSwitch(
+                        R.drawable.ic_layers, R.string.start_vulkan, desktop.vulkan, !busy, onVulkan, count - 2, count,
+                        hint = if (desktop.vulkan) R.string.start_vulkan_help else null,
+                    )
+                    SettingSwitch(
+                        R.drawable.ic_tune, R.string.settings_remember_gpu, rememberGpu, !busy, onRememberGpu, count - 1, count,
+                        hint = if (rememberGpu) R.string.settings_remember_gpu_help else null,
+                    )
+                }
+            }
         }
     }, details = {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -117,8 +123,21 @@ internal fun RunOptions(
             )
             GuestStorageDetails(busy)
         }
-        Text(stringResource(R.string.start_limits), Modifier.padding(horizontal = 8.dp),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        var showNotes by rememberSaveable { mutableStateOf(false) }
+        Column {
+            TextButton(onClick = { showNotes = !showNotes }) {
+                Icon(painterResource(R.drawable.ic_info), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.settings_notes))
+            }
+            if (showNotes) {
+                Text(
+                    stringResource(R.string.start_fullscreen_help) + "\n" + stringResource(R.string.start_limits),
+                    Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     })
     if (showRates && !busy) {
         FrameRatePicker(frameCap, peakHz, onFrameCap, onDismiss = { showRates = false })
@@ -161,7 +180,7 @@ private fun SettingSwitch(
         shapes = ListItemDefaults.segmentedShapes(index, count),
         leadingContent = { Icon(painterResource(icon), null) },
         trailingContent = { Switch(checked = checked, onCheckedChange = null, enabled = enabled) },
-        supportingContent = hint?.let { { Text(stringResource(it)) } },
+        supportingContent = hint?.let { { Text(stringResource(it), style = MaterialTheme.typography.bodySmall) } },
     ) { Text(stringResource(title)) }
 }
 

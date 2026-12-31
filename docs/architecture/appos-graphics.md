@@ -55,7 +55,7 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 短回复复用 AppOS 的 `KIND_PIPE` 握手和 `SCM_RIGHTS`。服务可附带已打开图形管道的套接字副本。渲染端按当前会话校验服务连接的进程和 UID，另查副本为同 UID 的匿名 Unix 流套接字。创建副本对应套接字对的是 Guest 的 `loader/shim/vfd.c`，其 PID 与服务不同。直写只用 `MSG_DONTWAIT`，不改变共享文件状态。首次短写或背压后，未写尾部与后续回复都经原服务队列返回，避免乱序。旧端或无副本时仍使用原路径。渲染端只关闭副本，管道生命周期由 VFS 管理。 回程线程在收到首段数据前用 AppOS 的 `Sock.wait` 等待读事件。直写完整回复时无需唤醒该线程。出现回退后继续使用原读取循环，挂断时先读完积压数据。
 
-**共享命令缓冲（ASG，实验）**　在带图形引擎的 Debug 构建中，勾选「界面与应用使用 Vulkan」后，默认仅在已验证的 V2417A（PD2417、MT6989）请求 ASG。其他设备和 GLES 继续用 pipe。显式传 `-PopenavmGfxAsg=true` 或 `false` 可对照两种传输，默认值为 `auto`。启用仍需 4 KiB 页、宿主声明 ASG 与 Vulkan 均可用、Guest 驱动校验完整。缺少任一条件就不启用 ASG。已经建立的连接若断开，需重启会话。
+**共享命令缓冲（ASG，实验）**　在带图形引擎的 Debug 构建中，勾选「优先使用 Vulkan」后，默认仅在已验证的 V2417A（PD2417、MT6989）请求 ASG。其他设备和 GLES 继续用 pipe。显式传 `-PopenavmGfxAsg=true` 或 `false` 可对照两种传输，默认值为 `auto`。启用仍需 4 KiB 页、宿主声明 ASG 与 Vulkan 均可用、Guest 驱动校验完整。缺少任一条件就不启用 ASG。已经建立的连接若断开，需重启会话。
 
 [地址空间设备](../../scripts/appos/goldfish-asg.patch)按文件分配独立的带封印 memfd，只允许映射该文件的 12 KiB 环和 1 MiB 数据区。[宿主入口](../../scripts/appos/gfx-asg.patch)通过会话认证后交给 gfxstream 的 Renderer、RingStream 和 RenderThread。进程管理、DMA 和同步仍用现有 AppOS 通道。ASG 传递命令与回复，像素共享仍由 AHardwareBuffer 负责。
 
@@ -105,9 +105,9 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 **可选 Ranchu Vulkan**　在第 1 步的命令末尾加 `--vulkan`，从相同 Vendor 验证 [Vulkan 驱动、zlib 和 Zstandard](../../scripts/appos/goldfish-vulkan-17096306.txt)。使用第 2 步的方式额外导入 `openavm-goldfish-17096306-vulkan.tar`。它有独立目录，共 50 个文件，含 46 个 ARM64 ELF。保留原来的 47 文件 GLES 缓存。两个归档都只用于本机调试。
 
-开启 GPU 桌面后可勾选「界面与应用使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+开启 GPU 桌面后可勾选「优先使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
 
-选择「记住此实例的 GPU 设置」后，普通启动会在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。安装 APK 和诊断不会写入新的 GPU 偏好。
+选择「记住图形设置」后，普通启动会在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。安装 APK 和诊断不会写入新的 GPU 偏好。
 
 图形进程注册与渲染指令走不同连接。[控制通道](../../scripts/appos/goldfish-vk-map.patch)等 gfxstream 建立进程序列号后再向 Guest 返回进程 ID。共享映射只接受本连接拥有的分配和唯一匹配长度的数据 FD。AHardwareBuffer 在 GPU 间共享时无需经 CPU 搬运像素。线性图片的显式主机访问、无法共享的格式和任务缩略图仍可能发生复制。用 `vk_submits`、`vk_cb_releases` 和 `vk_cb_wait_us` 核对实际工作与等待开销，另查 `gl_read_bytes`、`vk_staged_bytes`、`vk_linear_in/out`、`vk_to_gl_bytes` 和 `gl_to_vk_bytes`。仅声明扩展不能证明外部栅栏已正确传递。
 

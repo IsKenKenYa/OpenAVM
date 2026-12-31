@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
-    <string name="apk_named_version">版本 %1$s · 版本号 %2$s</string>
-    <string name="apk_update">升级安装 · 已安装版本号 %1$s</string>
-    <string name="apk_same_version">同版本覆盖 · 已安装版本号 %1$s</string>
-    <string name="apk_downgrade">已安装版本号 %1$s 更高，Android 可能拒绝降级。</string>
+    <string name="apk_declared_name">APK 声明的名称 · %1$s</string>
+    <string name="apk_named_version">版本 %1$s (%2$s)</string>
+    <string name="apk_version_and_size">%1$s · %2$s</string>
+    <string name="apk_update">升级安装 · 当前版本号 %1$s</string>
+    <string name="apk_same_version">同版本覆盖 · 版本号 %1$s</string>
+    <string name="apk_downgrade">从版本号 %1$s 降级，Android 可能拒绝安装。</string>
+    <string name="apk_source_warning">虚拟机隔离尚在测试，请仅安装来源可信的 APK。</string>
+    <string name="apk_show_digest">查看 SHA-256</string>
+    <string name="apk_hide_digest">收起 SHA-256</string>
+    <string name="apk_copy_digest">复制 SHA-256</string>
 </resources>

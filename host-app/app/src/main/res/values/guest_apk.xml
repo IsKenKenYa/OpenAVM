@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
-    <string name="apk_named_version">Version %1$s · Code %2$s</string>
+    <string name="apk_declared_name">APK label · %1$s</string>
+    <string name="apk_named_version">Version %1$s (%2$s)</string>
+    <string name="apk_version_and_size">%1$s · %2$s</string>
     <string name="apk_update">Update from version code %1$s</string>
-    <string name="apk_same_version">Same version code as the installed app (%1$s)</string>
-    <string name="apk_downgrade">The installed version code is %1$s. Android may reject this downgrade.</string>
+    <string name="apk_same_version">Reinstall version code %1$s</string>
+    <string name="apk_downgrade">Downgrade from version code %1$s. Android may block this.</string>
+    <string name="apk_source_warning">VM isolation is experimental. Only install APKs you trust.</string>
+    <string name="apk_show_digest">View SHA-256</string>
+    <string name="apk_hide_digest">Hide SHA-256</string>
+    <string name="apk_copy_digest">Copy SHA-256</string>
 </resources>

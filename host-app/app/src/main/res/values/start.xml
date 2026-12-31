@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
     <string name="start_gpu">GPU desktop</string>
-    <string name="start_vulkan">Vulkan for UI and apps</string>
-    <string name="start_vulkan_help">Try Vulkan. If components are missing or the host can’t start Vulkan, OpenGL ES is used instead.</string>
+    <string name="start_vulkan">Prefer Vulkan</string>
+    <string name="start_vulkan_help">Falls back to OpenGL ES if unavailable</string>
     <string name="start_gpu_posted">The GPU submitted frames to the display.</string>
     <string name="start_gpu_no_frame">The GPU did not submit a frame.</string>
     <string name="start_gpu_missing">Prepare the matching Goldfish graphics components before using GPU mode.</string>
@@ -31,14 +31,14 @@
     <string name="start_guest_render">Guest rendering</string>
     <string name="start_size_unknown">Unavailable</string>
     <string name="start_native_gpu">Use phone resolution</string>
-    <string name="start_network_on">Web access on ports 80 and 443. Saved per system. Data charges may apply.</string>
-    <string name="start_network_off">This system stays offline until you enable Internet access.</string>
+    <string name="start_network_on">Ports 80, 443 · Data charges may apply</string>
+    <string name="start_network_off">This system stays offline</string>
     <string name="start_network">Internet access</string>
 
     <string name="start_android">Android 17</string>
     <string name="start_fullscreen">Enter full screen</string>
     <string name="start_fullscreen_default">Start in full screen</string>
-    <string name="start_fullscreen_help">Use Back to show the controls again.</string>
+    <string name="start_fullscreen_help">Use Back in full screen to show the controls.</string>
     <string name="display_waiting">Waiting for the first frame</string>
     <string name="display_resize">%1$d × %2$d · Rebinds %3$d</string>
     <string name="display_timing">%1$s · VSync %2$d ms</string>
@@ -49,23 +49,23 @@
     <string name="start_home">Home</string>
     <string name="start_recents">Recents</string>
     <string name="start_pending">Waiting for installation</string>
-    <string name="start_command_ok">Install command succeeded. Swipe up to find the app.</string>
+    <string name="start_command_ok">Installed · Swipe up for apps</string>
     <string name="start_rejected">Installation rejected</string>
     <string name="start_unconfirmed">Installation unconfirmed</string>
-    <string name="start_verified">Package record and APK verified</string>
-    <string name="start_mismatch">Install command succeeded. Unable to verify installed files.</string>
+    <string name="start_verified">Installation verified</string>
+    <string name="start_mismatch">Installed, but files could not be verified</string>
 
     <string name="start_fit">Fit phone screen</string>
     <string name="start_rate">Frame rate limit</string>
-    <string name="start_rate_help">Match display requests the highest rate at this resolution. A fixed rate limits frame delivery. The toolbar shows the refresh rate reported by Android, which can differ from game FPS. If it stays low during motion, check your phone’s high refresh rate and battery settings for OpenAVM.</string>
+    <string name="start_rate_help">Follow display requests the highest refresh rate. The actual frame rate depends on the phone and workload.</string>
     <string name="start_display_current_hz">Display %1$d\u00A0Hz</string>
     <string name="start_rate_auto">Match display</string>
     <string name="start_rate_hz">Match display · %1$d\u00A0Hz</string>
     <string name="start_rate_fps">%1$d\u00A0FPS</string>
     <string name="start_region">Mainland China connectivity check</string>
     <string name="start_trim">Clear cached processes</string>
-    <string name="start_trim_help">For this launch only. Background apps may reload.</string>
-    <string name="start_limits">Initial setup requires 5 GiB of free space. The system stops if OpenAVM goes into the background, the device overheats or the connection drops. The low frame rate fallback lasts up to 120 seconds.</string>
+    <string name="start_trim_help">This session only. Apps may reload.</string>
+    <string name="start_limits">Allow 5 GiB for first start. Backgrounding, overheating or disconnecting stops the system. Low frame rate fallback lasts up to 120 seconds.</string>
 
     <string name="start_check">System boot check</string>
     <string name="start_check_gsi">Switch back to the GSI instance to check startup.</string>
