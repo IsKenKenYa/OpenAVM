@@ -136,7 +136,13 @@ fn installed_probe(path: &str) -> bool {
     }
     let Some(parts) = path
         .strip_prefix("/data/app/~~")
-        .and_then(|s| s.strip_suffix("/base.apk!/lib/arm64-v8a/libopenavm_binder_probe.so"))
+        // AppOS Debug uses package-managed extracted libraries. Regular Debug
+        // runs the same signed probe from the uncompressed APK entry.
+        .and_then(|s| s.strip_suffix("/libopenavm_binder_probe.so"))
+        .and_then(|s| {
+            s.strip_suffix("/base.apk!/lib/arm64-v8a")
+                .or_else(|| s.strip_suffix("/lib/arm64"))
+        })
         .and_then(|s| s.split_once("/org.openavm-"))
     else {
         return false;
@@ -169,6 +175,16 @@ fn child_command() -> Result<Command> {
 fn only_the_installed_debug_probe_is_accepted() {
     let apk = "/data/app/~~A123456789_b12345678-Z==/org.openavm-Abc1234567890123456789==/base.apk!/lib/arm64-v8a/libopenavm_binder_probe.so";
     assert!(installed_probe(apk));
+    let extracted = apk.replace("base.apk!/lib/arm64-v8a", "lib/arm64");
+    assert!(installed_probe(&extracted));
+    for invalid in [
+        "lib/arm",
+        "lib/arm64-v8a",
+        "lib/../lib/arm64",
+        "files/lib/arm64",
+    ] {
+        assert!(!installed_probe(&extracted.replace("lib/arm64", invalid)));
+    }
     for (old, new) in [
         ("org.openavm-", "org.openavm.fake-"),
         ("/data/app/", "/data/local/tmp/"),
@@ -178,6 +194,9 @@ fn only_the_installed_debug_probe_is_accepted() {
         ("A1234", "/tmp/"),
     ] {
         assert!(!installed_probe(&apk.replace(old, new)));
+        if extracted.contains(old) {
+            assert!(!installed_probe(&extracted.replace(old, new)));
+        }
     }
 }
 
