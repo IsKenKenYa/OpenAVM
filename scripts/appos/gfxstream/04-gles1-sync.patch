@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/google/gfxstream/commit/d48e0ae26e7f69fb3b428a0927ae6cbd5a2dd984
+# Backported to gfxstream b09afb62 for the OpenAVM Android host build.
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -1320,6 +1320,93 @@ TEST_F(FrameBufferTest, CrossVersionTranslatorCallRejected) {
+     mFb->destroyEmulatedEglWindowSurface(surface);
+ }
+
++TEST_F(FrameBufferTest, EglFenceSyncWithGles1Context) {
++    if (!mFb->hasEmulationGl()) {
++        GTEST_SKIP() << "GL emulation not enabled.";
++    }
++
++    HandleType ctx1 = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_CM);
++    ASSERT_NE((HandleType)0, ctx1);
++    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
++    ASSERT_NE((HandleType)0, surface);
++
++    auto& glDec = mRenderThreadInfo->m_glInfo->m_glDec;
++    auto& gl2Dec = mRenderThreadInfo->m_glInfo->m_gl2Dec;
++    EXPECT_TRUE(mFb->bindContext(ctx1, surface, surface));
++    (void)glDec.glGetError();
++
++    // EGL_KHR_fence_sync / EGL_KHR_wait_sync are valid with a GLES 1.1 context current,
++    // even though the EGL translator routes them through the GLESv2 iface's internal_gl*Sync.
++    constexpr uint64_t kWaitTimeoutNs = 5'000'000'000ULL;
++    uint64_t syncHandle = 0;
++    mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, false, &syncHandle);
++    EXPECT_NE(0u, syncHandle);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++
++    if (syncHandle != 0) {
++        auto fenceSync = gl::EmulatedEglFenceSync::acquireFromHandle(syncHandle);
++        ASSERT_NE(nullptr, fenceSync);
++
++        fenceSync->waitAsync();
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++
++        EXPECT_EQ(EGL_CONDITION_SATISFIED_KHR, fenceSync->wait(kWaitTimeoutNs));
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++
++        EXPECT_TRUE(fenceSync->isSignaled());
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++
++        fenceSync->releaseGuestRef();
++        fenceSync.reset();
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++    }
++
++    // Also call eglGetSyncAttribKHR directly since EmulatedEglFenceSync::isSignaled()
++    // returns true on EGL_FALSE.
++    const EGLDispatch* egl = LazyLoadedEGLDispatch::get();
++    EGLDisplay dpy = mFb->getEmulationGl()->getEglDisplay();
++    EGLSyncKHR eglSync = egl->eglCreateSyncKHR(dpy, EGL_SYNC_FENCE_KHR, nullptr);
++    EXPECT_NE(EGL_NO_SYNC_KHR, eglSync);
++    EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++    if (eglSync != EGL_NO_SYNC_KHR) {
++        EXPECT_EQ(EGL_CONDITION_SATISFIED_KHR,
++                  egl->eglClientWaitSyncKHR(dpy, eglSync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,
++                                            kWaitTimeoutNs));
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++
++        EGLint status = EGL_NONE;
++        EXPECT_EQ((EGLBoolean)EGL_TRUE,
++                  egl->eglGetSyncAttribKHR(dpy, eglSync, EGL_SYNC_STATUS_KHR, &status));
++        EXPECT_EQ(EGL_SIGNALED_KHR, status);
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++
++        EXPECT_EQ((EGLBoolean)EGL_TRUE, egl->eglDestroySyncKHR(dpy, eglSync));
++        EXPECT_EQ((GLenum)GL_NO_ERROR, glDec.glGetError());
++    }
++
++    // Guest-facing GLES 3.0 sync entry points must still reject a GLES 1.1 context.
++    EXPECT_EQ(nullptr, gl2Dec.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
++
++    EXPECT_EQ((GLenum)GL_WAIT_FAILED, gl2Dec.glClientWaitSync(nullptr, 0, 0));
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
++
++    gl2Dec.glWaitSync(nullptr, 0, GL_TIMEOUT_IGNORED);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
++
++    gl2Dec.glDeleteSync(nullptr);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
++
++    GLint syncVal = -1;
++    gl2Dec.glGetSynciv(nullptr, GL_SYNC_STATUS, sizeof(syncVal), nullptr, &syncVal);
++    EXPECT_EQ((GLenum)GL_INVALID_OPERATION, glDec.glGetError());
++    EXPECT_EQ(-1, syncVal);
++
++    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
++    mFb->destroyEmulatedEglContext(ctx1);
++    mFb->destroyEmulatedEglWindowSurface(surface);
++}
++
+ TEST_F(FrameBufferTest, DeletedVboInVertexPointerDoesNotUaf) {
+     if (!mFb->hasEmulationGl()) {
+         GTEST_SKIP() << "GL emulation not enabled.";
+--- a/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v30_imp.cpp
+@@ -461,8 +461,14 @@ static GuestSyncs* sSyncs() {
+     return s;
+ }
+
++// These internal helpers are exported via s_glesIface and called by the EGL
++// translator (e.g. eglCreateSyncKHR, eglWaitSyncKHR, eglSetImageFenceANDROID),
++// which may run with any client API context current, including GLES 1.1
++// (GLEScmContext). They only use GLEScontext::dispatcher(), so use GET_CTX
++// instead of GET_CTX_V2; the guest-facing GLES 3.0 gl*Sync entry points below
++// continue to enforce GET_CTX_V2.
+ static GLsync internal_glFenceSync(GLenum condition, GLbitfield flags) {
+-    GET_CTX_V2_RET(0);
++    GET_CTX_RET(0);
+     if (!ctx->dispatcher().glFenceSync) {
+         ctx->dispatcher().glFinish();
+         return (GLsync)0x42;
+@@ -472,7 +478,7 @@ static GLsync internal_glFenceSync(GLenum condition, GLbitfield flags) {
+ }
+
+ static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {
+-    GET_CTX_V2_RET(GL_WAIT_FAILED);
++    GET_CTX_RET(GL_WAIT_FAILED);
+     if (!ctx->dispatcher().glFenceSync) {
+         return GL_ALREADY_SIGNALED;
+     }
+@@ -481,23 +487,23 @@ static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint
+ }
+
+ static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {
+-    GET_CTX_V2();
++    GET_CTX();
+     if (!ctx->dispatcher().glFenceSync) {
+         return;
+     }
+     ctx->dispatcher().glWaitSync(wait_on, flags, timeout);
+ }
+
+ static void internal_glDeleteSync(GLsync to_delete) {
+-    GET_CTX_V2();
++    GET_CTX();
+     if (!ctx->dispatcher().glFenceSync) {
+         return;
+     }
+     ctx->dispatcher().glDeleteSync(to_delete);
+ }
+
+ static void internal_glGetSynciv(GLsync sync, GLenum pname, GLsizei bufsize, GLsizei *length, GLint *values) {
+-    GET_CTX_V2();
++    GET_CTX();
+     if (!ctx->dispatcher().glGetSynciv) {
+         if ((long unsigned)bufsize < sizeof(GLint)) return;
+         switch (pname) {

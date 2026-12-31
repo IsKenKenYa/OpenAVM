@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/google/gfxstream/commit/79c2174f9133fa004c1c9c70ecd50970f42fa53b
+# Backported to gfxstream b09afb62 for the OpenAVM Android host build.
+--- a/host/gl/glestranslator/egl/egl_surface.cpp
++++ b/host/gl/glestranslator/egl/egl_surface.cpp
+@@ -20,3 +20,3 @@
+
+-unsigned int EglSurface::s_nextSurfaceHndl = 0;
++std::atomic<unsigned int> EglSurface::s_nextSurfaceHndl{0};
+
+--- a/host/gl/glestranslator/egl/egl_surface.h
++++ b/host/gl/glestranslator/egl/egl_surface.h
+@@ -22,6 +22,7 @@
+ #include <EGL/egl.h>
+ #include <GLES2/gl2.h>
+
++#include <atomic>
+ #include <memory>
+
+ class EglSurface;
+@@ -60,7 +61,9 @@ class EglSurface {
+     GLuint glRboDepth = 0;
+
+ private:
+-    static unsigned int s_nextSurfaceHndl;
++    // Atomic: eglCreatePbufferSurface() constructs surfaces before it takes
++    // graphicsDriverLock(), so two threads can increment it at the same time.
++    static std::atomic<unsigned int> s_nextSurfaceHndl;
+
+     ESurfaceType m_type = WINDOW;
+     unsigned int m_hndl = 0;

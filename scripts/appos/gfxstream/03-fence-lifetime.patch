@@ -1,0 +1,762 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/google/gfxstream/commit/aaf7371e895c604cc94fb7bdd4827e2c370f2cb9
+# Backported to gfxstream b09afb62 for the OpenAVM Android host build.
+# Only rcCreateSyncKHR and fence lifetime. Retain the pinned composition-thread check.
+--- a/codegen/renderControl/renderControl.attrib
++++ b/codegen/renderControl/renderControl.attrib
+@@ -64,6 +64,7 @@
+     len glsync_out sizeof(uint64_t)
+     dir syncthread_out out
+     len syncthread_out sizeof(uint64_t)
++    flag server_add_size_param_for_buffers
+
+ rcCompose
+     dir buffer in
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -4383,11 +4383,14 @@
+
+ void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled,
+                                                    uint64_t* outSync, uint64_t* outSyncThread) {
++    // Never return the raw host SyncThread* heap address to the guest; rcTriggerWait only
++    // checks for low Vulkan sentinels (1, 2) and dispatches via SyncThread::get() directly.
++    constexpr uint64_t kEmulatedSyncThreadToken = 0x1000ULL;
+     if (outSync) {
+         *outSync = 0;
+     }
+     if (outSyncThread) {
+-        *outSyncThread = reinterpret_cast<uint64_t>(SyncThread::get());
++        *outSyncThread = SyncThread::get() ? kEmulatedSyncThreadToken : 0;
+     }
+
+     if (m_emulationGl) {
+@@ -4635,14 +4638,12 @@
+ }
+
+ void FrameBuffer::Impl::asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallback cb) {
+-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync);
+-
+-    if (!fenceSync) {
++    if (!EmulatedEglFenceSync::acquireFromHandle(eglsync)) {
+         GFXSTREAM_ERROR("err: fence sync 0x%llx not found", (unsigned long long)eglsync);
+         return;
+     }
+
+-    SyncThread::get()->triggerWaitWithCompletionCallback(fenceSync, std::move(cb));
++    SyncThread::get()->triggerWaitWithCompletionCallback(eglsync, std::move(cb));
+ }
+
+ const gl::GLESv2Dispatch* FrameBuffer::Impl::getGles2Dispatch() {
+--- a/host/gl/emulated_egl_fence_sync.cpp
++++ b/host/gl/emulated_egl_fence_sync.cpp
+@@ -15,13 +15,13 @@
+ */
+ #include "emulated_egl_fence_sync.h"
+
+-#include <unordered_set>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
+
+ #include "OpenGLESDispatch/DispatchTables.h"
+ #include "OpenGLESDispatch/EGLDispatch.h"
+ #include "render_thread_info_gl.h"
+-#include "stale_ptr_registry.h"
+-#include "gfxstream/containers/Lookup.h"
+ #include "gfxstream/containers/StaticMap.h"
+ #include "gfxstream/host/stream_utils.h"
+ #include "gfxstream/synchronization/Lock.h"
+@@ -31,9 +31,94 @@
+ namespace gl {
+ namespace {
+
+-using gfxstream::base::AutoLock;
+-using gfxstream::base::Lock;
+ using gfxstream::base::StaticMap;
++
++// Maps the opaque handles handed to the guest to fences, so that host pointers
++// never cross the guest boundary. Fences register during create() and unregister
++// from their destructor.
++class FenceRegistry {
++  public:
++    uint64_t registerFence(EmulatedEglFenceSync* ptr, uint64_t* outHandle) {
++        gfxstream::base::AutoWriteLock lock(mLock);
++        uint64_t handle = mNextHandle++;
++        while (handle == 0 || mFences.find(handle) != mFences.end()) {
++            handle = mNextHandle++;
++        }
++        // Write *outHandle while holding mLock and before publishing |handle| in
++        // mFences so a concurrent destroy on |handle| observes the final mHandle
++        // in ~EmulatedEglFenceSync() and the creator never touches |ptr| after
++        // publication.
++        *outHandle = handle;
++        mFences[handle] = ptr;
++        return handle;
++    }
++
++    void unregisterFence(uint64_t handle, EmulatedEglFenceSync* ptr) {
++        gfxstream::base::AutoWriteLock lock(mLock);
++        // onLoad() may have dropped |handle|, or replaced it with a snapshot entry,
++        // while |ptr| was still alive: only remove the entry if it is still ours.
++        auto it = mFences.find(handle);
++        if (it != mFences.end() && it->second == ptr) {
++            mFences.erase(it);
++        }
++    }
++
++    // Returns the fence for |handle| with a reference taken on behalf of the
++    // caller, or null. The reference is taken while the lock is held: a fence only
++    // unregisters from its destructor, so a registered fence has not been freed
++    // yet, and tryIncRef() fails if its last reference is already gone.
++    EmulatedEglFenceSync* acquire(uint64_t handle) {
++        gfxstream::base::AutoReadLock lock(mLock);
++        auto it = mFences.find(handle);
++        if (it == mFences.end() || !it->second || !it->second->tryIncRef()) {
++            return nullptr;
++        }
++        return it->second;
++    }
++
++    void onSave(gfxstream::Stream* stream) {
++        gfxstream::base::AutoReadLock lock(mLock);
++        saveCollection(
++            stream, mFences,
++            [](gfxstream::Stream* stream,
++               const std::pair<uint64_t, EmulatedEglFenceSync*>& entry) {
++                stream->putBe64(entry.first);
++            });
++    }
++
++    void onLoad(gfxstream::Stream* stream) {
++        gfxstream::base::AutoWriteLock lock(mLock);
++        // The snapshot replaces the guest, and its handles come from the same
++        // numbering as the fences created before the load, so those must not stay
++        // reachable: a restored handle would otherwise resolve to an unrelated
++        // fence. Fences that are still alive are left to whoever holds references
++        // on them, but can no longer be found (or released) through their handle.
++        mFences.clear();
++        uint64_t maxHandle = 0;
++        loadCollection(
++            stream, &mFences,
++            [&maxHandle](gfxstream::Stream* stream) {
++                uint64_t handle = stream->getBe64();
++                if (handle > maxHandle) {
++                    maxHandle = handle;
++                }
++                return std::make_pair(handle, static_cast<EmulatedEglFenceSync*>(nullptr));
++            });
++        if (maxHandle >= mNextHandle && maxHandle < UINT64_MAX) {
++            mNextHandle = maxHandle + 1;
++        }
++    }
++
++  private:
++    mutable gfxstream::base::ReadWriteLock mLock;
++    uint64_t mNextHandle = 1;
++    std::unordered_map<uint64_t, EmulatedEglFenceSync*> mFences;
++};
++
++FenceRegistry* sFenceRegistry() {
++    static FenceRegistry* s = new FenceRegistry;
++    return s;
++}
+
+ // Timeline class is meant to delete native fences after the
+ // sync device has incremented the timeline.  We assume a
+@@ -59,19 +144,25 @@
+     }
+
+     void sweep() {
+-        mFences.eraseIf([time = mTime.load()](EmulatedEglFenceSync* fence, int fenceTime) {
+-            EmulatedEglFenceSync* actual = EmulatedEglFenceSync::getFromHandle((uint64_t)(uintptr_t)fence);
+-            if (!actual) return true;
+-
+-            bool shouldErase = fenceTime <= time;
+-            if (shouldErase) {
+-                if (!actual->decRef() &&
+-                    actual->shouldDestroyWhenSignaled()) {
+-                    actual->decRef();
++        std::vector<EmulatedEglFenceSync*> expired;
++        mFences.eraseIf(
++            [time = mTime.load(), &expired](EmulatedEglFenceSync* fence, int fenceTime) {
++                if (fenceTime > time) {
++                    return false;
+                 }
++                expired.push_back(fence);
++                return true;
++            });
++
++        for (EmulatedEglFenceSync* fence : expired) {
++            // Timeline owns a reference on |fence| until decRef() below, keeping
++            // |fence| alive while checking shouldDestroyWhenSignaled() and
++            // dropping the guest creation reference (at most once).
++            if (fence->shouldDestroyWhenSignaled()) {
++                fence->releaseGuestRef();
+             }
+-            return shouldErase;
+-        });
++            fence->decRef();
++        }
+     }
+
+   private:
+@@ -92,24 +183,39 @@
+ }
+
+ // static
+-std::unique_ptr<EmulatedEglFenceSync> EmulatedEglFenceSync::create(
++uint64_t EmulatedEglFenceSync::create(
+         EGLDisplay display,
+         bool hasNativeFence,
+         bool destroyWhenSignaled) {
++    // Assumes that there is a valid + current OpenGL context.
++    assert(RenderThreadInfoGl::get());
++
+     auto sync = s_egl.eglCreateSyncKHR(display, EGL_SYNC_FENCE_KHR, nullptr);
+     if (sync == EGL_NO_SYNC_KHR) {
+         GFXSTREAM_ERROR("Failed to create EGL fence sync: %d", s_egl.eglGetError());
+-        return nullptr;
++        return 0;
+     }
+
+     // This MUST be present, or we get a deadlock effect.
+     s_gles2.glFlush();
+
+-    return std::unique_ptr<EmulatedEglFenceSync>(
+-        new EmulatedEglFenceSync(display,
+-                                 sync,
+-                                 hasNativeFence,
+-                                 destroyWhenSignaled));
++    auto* fence = new EmulatedEglFenceSync(display,
++                                           sync,
++                                           hasNativeFence,
++                                           destroyWhenSignaled);
++
++    // Publish the handle only after |fence| is completely initialized (including
++    // its initial refcount). registerFence() stores |fence->mHandle| while
++    // holding FenceRegistry::mLock, so once registerFence() returns, |fence|
++    // must not be touched unless we still hold Timeline's separate reference.
++    const uint64_t handle = sFenceRegistry()->registerFence(fence, &fence->mHandle);
++    if (hasNativeFence) {
++        // |fence| started with mCount == 2 (guest ref + Timeline ref), and
++        // releaseGuestRef() can drop at most the guest ref, so |fence| stays
++        // alive until Timeline::sweep() drops its ref.
++        sTimeline()->addFence(fence);
++    }
++    return handle;
+ }
+
+ EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
+@@ -117,23 +223,12 @@
+                                            bool hasNativeFence,
+                                            bool destroyWhenSignaled)
+     : mDestroyWhenSignaled(destroyWhenSignaled),
++      mCount(hasNativeFence ? 2 : 1),
+       mDisplay(display),
+-      mSync(sync) {
+-
+-    addToRegistry();
+-
+-    assert(mCount == 1);
+-    if (hasNativeFence) {
+-        incRef();
+-        sTimeline()->addFence(this);
+-    }
+-
+-    // Assumes that there is a valid + current OpenGL context
+-    assert(RenderThreadInfoGl::get());
+-}
++      mSync(sync) {}
+
+ EmulatedEglFenceSync::~EmulatedEglFenceSync() {
+-    removeFromRegistry();
++    sFenceRegistry()->unregisterFence(mHandle, this);
+ }
+
+ EGLint EmulatedEglFenceSync::wait(uint64_t timeout) {
+@@ -178,28 +273,11 @@
+ // the "signaled" status if referring to previous snapshot fences. It's
+ // assumed that the GPU is long done with them.
+ // 3. Avoid name collisions where a new EmulatedEglFenceSync object is created
+-// that has the same uint64_t casting as a EmulatedEglFenceSync object from a previous
+-// snapshot.
+-
+-// Maintain a StalePtrRegistry<EmulatedEglFenceSync>:
+-static StalePtrRegistry<EmulatedEglFenceSync>* sFenceRegistry() {
+-    static StalePtrRegistry<EmulatedEglFenceSync>* s = new StalePtrRegistry<EmulatedEglFenceSync>;
+-    return s;
+-}
+-
+-// static
+-void EmulatedEglFenceSync::addToRegistry() {
+-    sFenceRegistry()->addPtr(this);
+-}
+-
+-// static
+-void EmulatedEglFenceSync::removeFromRegistry() {
+-    sFenceRegistry()->removePtr(this);
+-}
++// that has the same uint64_t handle as an EmulatedEglFenceSync object from a previous
++// snapshot, and never expose raw host heap pointers to the guest.
+
+ // static
+ void EmulatedEglFenceSync::onSave(gfxstream::Stream* stream) {
+-    sFenceRegistry()->makeCurrentPtrsStale();
+     sFenceRegistry()->onSave(stream);
+ }
+
+@@ -209,8 +287,8 @@
+ }
+
+ // static
+-EmulatedEglFenceSync* EmulatedEglFenceSync::getFromHandle(uint64_t handle) {
+-    return sFenceRegistry()->getPtr(handle);
++EmulatedEglFenceSync::Ref EmulatedEglFenceSync::acquireFromHandle(uint64_t handle) {
++    return Ref(sFenceRegistry()->acquire(handle));
+ }
+
+ }  // namespace gl
+--- a/host/gl/emulated_egl_fence_sync.h
++++ b/host/gl/emulated_egl_fence_sync.h
+@@ -60,13 +60,14 @@
+ //     to destroy it.
+ class EmulatedEglFenceSync {
+   public:
+-    // The constructor wraps eglCreateSyncKHR on the host OpenGL driver.
++    // Creates a fence wrapping eglCreateSyncKHR on the host OpenGL driver and
++    // returns its opaque guest-visible handle, or 0 on failure.
+     // |hasNativeFence| specifies whether this sync object
+     // is of EGL_SYNC_NATIVE_FENCE_ANDROID nature (2), and
+     // |destroyWhenSignaled| specifies whether or not to destroy
+     // the sync object when the native fence FD becomes signaled (3).
+-    static std::unique_ptr<EmulatedEglFenceSync> create(
+-        EGLSyncKHR sync,
++    static uint64_t create(
++        EGLDisplay display,
+         bool hasNativeFence,
+         bool destroyWhenSignaled);
+
+@@ -101,9 +102,23 @@
+     // we need to explicitly manipulate the reference count in order to
+     // satisfy (1,2,3) above.
+     void incRef() { assert(mCount > 0); ++mCount; }
++    // Like incRef(), but for callers that do not hold a reference yet: fails once
++    // the last reference has been dropped, i.e. while the fence is being destroyed.
++    bool tryIncRef() {
++        int count = mCount.load();
++        while (count > 0) {
++            if (mCount.compare_exchange_weak(count, count + 1)) {
++                return true;
++            }
++        }
++        return false;
++    }
+     bool decRef() {
+-        assert(mCount > 0);
+-        if (mCount == 1 || --mCount == 0) {
++        // The count has to reach 0 before destruction starts, so that tryIncRef()
++        // cannot revive a fence that is being destroyed.
++        const int prev = mCount.fetch_sub(1);
++        assert(prev > 0);
++        if (prev == 1) {
+             // destroy() here would delay calls to eglDestroySyncKHR
+             // in the host driver until all waits have completed,
+             // which is a bit different from simply allowing concurrent calls.
+@@ -122,19 +137,37 @@
+         return false;
+     }
+
++    // Drops the single guest creation reference at most once so that duplicate
++    // rcDestroySyncKHR / rcDestroySyncKHRAsync calls (or a Timeline sweep racing
++    // with guest destruction) cannot steal another holder's reference.
++    bool releaseGuestRef() {
++        if (!mGuestRefReleased.exchange(true, std::memory_order_acq_rel)) {
++            return decRef();
++        }
++        return false;
++    }
++
+     void setIsCompositionFence(bool isComposition) {
+-        mIsCompositionFence = isComposition;
++        mIsCompositionFence.store(isComposition, std::memory_order_relaxed);
+     }
+
+     bool isCompositionFence() const {
+-        return mIsCompositionFence;
+-    }
+-
+-    // Tracks current active set of fences. Useful for snapshotting.
+-    void addToRegistry();
+-    void removeFromRegistry();
+-
+-    static EmulatedEglFenceSync* getFromHandle(uint64_t handle);
++        return mIsCompositionFence.load(std::memory_order_relaxed);
++    }
++
++    uint64_t handle() const { return mHandle; }
++
++    // A held reference to a fence, dropped with decRef() when it goes out of scope.
++    struct RefReleaser {
++        void operator()(EmulatedEglFenceSync* fence) const { fence->decRef(); }
++    };
++    using Ref = std::unique_ptr<EmulatedEglFenceSync, RefReleaser>;
++
++    // Looks up the fence for a guest-visible |handle| and takes a reference on it
++    // while the registry is locked, so that it cannot be destroyed between the
++    // lookup and its use. Returns null for handles that are unknown, already
++    // destroyed, or restored from a snapshot.
++    static Ref acquireFromHandle(uint64_t handle);
+
+     // Functions for snapshotting all fence state at once
+     static void onSave(gfxstream::Stream* stream);
+@@ -146,8 +179,10 @@
+                          bool hasNativeFence,
+                          bool destroyWhenSignaled);
+
++    uint64_t mHandle = 0;
+     bool mDestroyWhenSignaled;
+-    std::atomic<int> mCount {1};
++    std::atomic<int> mCount;
++    std::atomic<bool> mGuestRefReleased {false};
+
+     // EGL state needed for calling OpenGL sync operations.
+     EGLDisplay mDisplay;
+@@ -155,7 +190,7 @@
+
+     // Whether this fence was against composition, in which case
+     // we should make this wait till next vsync.
+-    bool mIsCompositionFence = false;
++    std::atomic<bool> mIsCompositionFence {false};
+
+     // destroy() wraps eglDestroySyncKHR. This is private, because we need
+     // careful control of when eglDestroySyncKHR is actually called.
+--- a/host/gl/emulation_gl.cpp
++++ b/host/gl/emulation_gl.cpp
+@@ -892,8 +892,7 @@
+     }
+
+     const bool hasNativeFence = type == EGL_SYNC_NATIVE_FENCE_ANDROID;
+-    auto sync = EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
+-    return sync ? (uint64_t)(uintptr_t)sync.release() : 0;
++    return EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
+ }
+
+ HandleType EmulationGl::createEmulatedEglImage(HandleType contextHandle, EGLenum target,
+--- a/host/renderControl_dec/renderControl_dec.cpp
++++ b/host/renderControl_dec/renderControl_dec.cpp
+@@ -666 +666 @@
+-			this->rcCreateSyncKHR(var_type, (EGLint*)(inptr_attribs.get()), var_num_attribs, var_destroy_when_signaled, (uint64_t*)(outptr_glsync_out.get()), (uint64_t*)(outptr_syncthread_out.get()));
++			this->rcCreateSyncKHR(var_type, (EGLint*)(inptr_attribs.get()), size_attribs, var_num_attribs, var_destroy_when_signaled, (uint64_t*)(outptr_glsync_out.get()), size_glsync_out, (uint64_t*)(outptr_syncthread_out.get()), size_syncthread_out);
+--- a/host/renderControl_dec/renderControl_server_proc.h
++++ b/host/renderControl_dec/renderControl_server_proc.h
+@@ -55,7 +55,7 @@
+ typedef uint32_t (renderControl_APIENTRY *rcCreateClientImage_server_proc_t) (uint32_t, EGLenum, GLuint);
+ typedef int (renderControl_APIENTRY *rcDestroyClientImage_server_proc_t) (uint32_t);
+ typedef void (renderControl_APIENTRY *rcSelectChecksumHelper_server_proc_t) (uint32_t, uint32_t);
+-typedef void (renderControl_APIENTRY *rcCreateSyncKHR_server_proc_t) (EGLenum, EGLint*, uint32_t, int, uint64_t*, uint64_t*);
++typedef void (renderControl_APIENTRY *rcCreateSyncKHR_server_proc_t) (EGLenum, EGLint*, uint32_t, uint32_t, int, uint64_t*, uint32_t, uint64_t*, uint32_t);
+ typedef EGLint (renderControl_APIENTRY *rcClientWaitSyncKHR_server_proc_t) (uint64_t, EGLint, uint64_t);
+ typedef void (renderControl_APIENTRY *rcFlushWindowColorBufferAsync_server_proc_t) (uint32_t);
+ typedef int (renderControl_APIENTRY *rcDestroySyncKHR_server_proc_t) (uint64_t);
+--- a/host/render_control.cpp
++++ b/host/render_control.cpp
+@@ -1104,24 +1104,28 @@
+                        thread_ptr, timeline);
+         SyncThread::get()->triggerWaitVkQsri(reinterpret_cast<VkImage>(eglsync_ptr), timeline);
+     } else {
+-        EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync_ptr);
++        // Only the guest handle is carried across the vsync task and SyncThread
++        // hops; the fence itself is looked up again when the wait actually runs.
++        bool isCompositionFence = false;
++        if (auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(eglsync_ptr)) {
++            isCompositionFence = fenceSync->isCompositionFence();
++        }
+         FrameBuffer* fb = FrameBuffer::getFB();
+-        if (fb && fenceSync && fenceSync->isCompositionFence()) {
+-            fb->scheduleVsyncTask([eglsync_ptr, fenceSync, timeline, thread_ptr](uint64_t) {
+-                (void)eglsync_ptr;
++        if (fb && isCompositionFence) {
++            fb->scheduleVsyncTask([eglsync_ptr, timeline, thread_ptr](uint64_t) {
+                 (void)thread_ptr;
+                 EGLSYNC_DPRINT(
+-                    "vsync: eglsync=0x%llx fenceSync=%p thread_ptr=0x%llx "
++                    "vsync: eglsync=0x%llx thread_ptr=0x%llx "
+                     "timeline=0x%llx",
+-                    eglsync_ptr, fenceSync, thread_ptr, timeline);
+-                SyncThread::get()->triggerWait(fenceSync, timeline);
++                    eglsync_ptr, thread_ptr, timeline);
++                SyncThread::get()->triggerWait(eglsync_ptr, timeline);
+             });
+         } else {
+             EGLSYNC_DPRINT(
+-                    "eglsync=0x%llx fenceSync=%p thread_ptr=0x%llx "
++                    "eglsync=0x%llx thread_ptr=0x%llx "
+                     "timeline=0x%llx",
+-                    eglsync_ptr, fenceSync, thread_ptr, timeline);
+-            SyncThread::get()->triggerWait(fenceSync, timeline);
++                    eglsync_ptr, thread_ptr, timeline);
++            SyncThread::get()->triggerWait(eglsync_ptr, timeline);
+         }
+     }
+ }
+@@ -1132,10 +1136,16 @@
+ // guest off the sync object created here.
+ static void rcCreateSyncKHR(EGLenum type,
+                             EGLint* attribs,
++                            uint32_t attribsSize,
+                             uint32_t num_attribs,
+                             int destroyWhenSignaled,
+                             uint64_t* outSync,
+-                            uint64_t* outSyncThread) {
++                            uint32_t outSyncSize,
++                            uint64_t* outSyncThread,
++                            uint32_t outSyncThreadSize) {
++    (void)attribs;
++    (void)attribsSize;
++    (void)num_attribs;
+     // Usually we expect rcTriggerWait to be registered
+     // at the beginning in rcGetRendererVersion, called
+     // on init for all contexts.
+@@ -1144,20 +1154,31 @@
+     // rcTriggerWait is registered.
+     gfxstream_sync_register_trigger_wait(rcTriggerWait);
+
+-    FrameBuffer* fb = FrameBuffer::getFB();
++    uint64_t* safeOutSync = (outSync && outSyncSize >= sizeof(uint64_t)) ? outSync : nullptr;
++    uint64_t* safeOutSyncThread =
++        (outSyncThread && outSyncThreadSize >= sizeof(uint64_t)) ? outSyncThread : nullptr;
++
++    FrameBuffer* fb = FrameBuffer::getFB();
++    if (!fb) {
++        if (safeOutSync) {
++            *safeOutSync = 0;
++        }
++        if (safeOutSyncThread) {
++            *safeOutSyncThread = 0;
++        }
++        return;
++    }
+
+     fb->createEmulatedEglFenceSync(type,
+                                    destroyWhenSignaled,
+-                                   outSync,
+-                                   outSyncThread);
++                                   safeOutSync,
++                                   safeOutSyncThread);
+
+     RenderThreadInfo* tInfo = RenderThreadInfo::get();
+-    if (fb->hasEmulationGl() && tInfo && tInfo->m_isCompositionThread && outSync && *outSync &&
++    if (fb->hasEmulationGl() && tInfo && tInfo->m_isCompositionThread && safeOutSync && *safeOutSync &&
+         shouldEnableVsyncGatedSyncFences(fb->getFeatures())) {
+-        // As in upstream gfxstream, resolve the returned handle through the registry.
+-        // Only the legacy renderer needs gfxstream's extra software vsync gate.
+-        if (auto* fence = EmulatedEglFenceSync::getFromHandle(*outSync)) {
+-            fence->setIsCompositionFence(!openavmSurfaceFence());
++        if (auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(*safeOutSync)) {
++            fenceSync->setIsCompositionFence(!openavmSurfaceFence());
+         }
+     }
+ }
+@@ -1179,7 +1200,7 @@
+     EGLSYNC_DPRINT("handle=0x%lx flags=0x%x timeout=%" PRIu64,
+                 handle, flags, timeout);
+
+-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
++    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
+
+     if (!fenceSync) {
+         EGLSYNC_DPRINT("fenceSync null, return condition satisfied");
+@@ -1214,7 +1235,7 @@
+
+     EGLSYNC_DPRINT("handle=0x%lx flags=0x%x", handle, flags);
+
+-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
++    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
+
+     if (!fenceSync) { return; }
+
+@@ -1236,9 +1257,11 @@
+ }
+
+ static int rcDestroySyncKHR(uint64_t handle) {
+-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
++    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
+     if (!fenceSync) return 0;
+-    fenceSync->decRef();
++    // Drops the guest's single creation reference at most once; the lookup
++    // reference held by |fenceSync| is released when it goes out of scope.
++    fenceSync->releaseGuestRef();
+     return 0;
+ }
+
+@@ -1476,7 +1499,7 @@
+ }
+
+ static int rcIsSyncSignaled(uint64_t handle) {
+-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
++    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
+     if (!fenceSync) return 1; // assume destroyed => signaled
+     return fenceSync->isSignaled() ? 1 : 0;
+ }
+@@ -1617,9 +1640,11 @@
+ }
+
+ static void rcDestroySyncKHRAsync(uint64_t handle) {
+-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(handle);
++    auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(handle);
+     if (!fenceSync) return;
+-    fenceSync->decRef();
++    // Drops the guest's single creation reference at most once; the lookup
++    // reference held by |fenceSync| is released when it goes out of scope.
++    fenceSync->releaseGuestRef();
+ }
+
+ static int rcReadColorBufferDMA(uint32_t colorBuffer,
+--- a/host/sync_thread.cpp
++++ b/host/sync_thread.cpp
+@@ -128,14 +128,13 @@
+ }
+
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-void SyncThread::triggerWait(EmulatedEglFenceSync* fenceSync,
+-                             uint64_t timeline) {
+-    std::stringstream ss;
+-    ss << "triggerWait fenceSyncInfo=0x" << std::hex << reinterpret_cast<uintptr_t>(fenceSync)
++void SyncThread::triggerWait(uint64_t fenceHandle, uint64_t timeline) {
++    std::stringstream ss;
++    ss << "triggerWait fenceSyncHandle=0x" << std::hex << fenceHandle
+        << " timeline=0x" << std::hex << timeline;
+     sendAsync(
+-        [fenceSync, timeline, this](WorkerId) {
+-            doSyncWait(fenceSync, [timeline] {
++        [fenceHandle, timeline, this](WorkerId) {
++            doSyncWait(fenceHandle, [timeline] {
+                 DPRINT("wait done (with fence), use goldfish sync timeline inc");
+                 gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
+             });
+@@ -143,12 +142,14 @@
+         ss.str());
+ }
+
+-void SyncThread::triggerWaitWithCompletionCallback(EmulatedEglFenceSync* fenceSync, FenceCompletionCallback cb) {
+-    std::stringstream ss;
+-    ss << "triggerWaitWithCompletionCallback fenceSyncInfo=0x" << std::hex
+-       << reinterpret_cast<uintptr_t>(fenceSync);
++void SyncThread::triggerWaitWithCompletionCallback(uint64_t fenceHandle,
++                                                   FenceCompletionCallback cb) {
++    std::stringstream ss;
++    ss << "triggerWaitWithCompletionCallback fenceSyncHandle=0x" << std::hex << fenceHandle;
+     sendAsync(
+-        [fenceSync, cb = std::move(cb), this](WorkerId) { doSyncWait(fenceSync, std::move(cb)); },
++        [fenceHandle, cb = std::move(cb), this](WorkerId) {
++            doSyncWait(fenceHandle, std::move(cb));
++        },
+         ss.str());
+ }
+
+@@ -210,23 +211,29 @@
+     mWorkerThreadPool.waitAllItems();
+ }
+
+-void SyncThread::doSyncWait(EmulatedEglFenceSync* fenceSync, std::function<void()> onComplete) {
++void SyncThread::doSyncWait(uint64_t fenceHandle, std::function<void()> onComplete) {
+     DPRINT("enter");
+
+-    if (!EmulatedEglFenceSync::getFromHandle((uint64_t)(uintptr_t)fenceSync)) {
+-        if (onComplete) {
+-            onComplete();
++    EGLint wait_result = 0x0;
++    {
++        // Keep the fence referenced across the wait so that a concurrent destroy
++        // cannot free it underneath us. Drop the wait reference before
++        // incrementTimelineAndDeleteOldFences() below so an expired fence can be
++        // destroyed immediately during the timeline sweep.
++        auto fenceSync = EmulatedEglFenceSync::acquireFromHandle(fenceHandle);
++        if (!fenceSync) {
++            if (onComplete) {
++                onComplete();
++            }
++            return;
+         }
+-        return;
+-    }
+-    // We shouldn't use EmulatedEglFenceSync to wait, when SyncThread is initialized
+-    // without GL enabled, because EmulatedEglFenceSync uses EGL/GLES.
+-    SYNC_THREAD_CHECK(mHasGl);
+-
+-    EGLint wait_result = 0x0;
+-
+-    DPRINT("wait on sync obj: %p", fenceSync);
+-    wait_result = fenceSync->wait(kDefaultTimeoutNsecs);
++        // We shouldn't use EmulatedEglFenceSync to wait, when SyncThread is initialized
++        // without GL enabled, because EmulatedEglFenceSync uses EGL/GLES.
++        SYNC_THREAD_CHECK(mHasGl);
++
++        DPRINT("wait on sync obj: %p", fenceSync.get());
++        wait_result = fenceSync->wait(kDefaultTimeoutNsecs);
++    }
+
+     DPRINT(
+         "done waiting, with wait result=0x%x. "
+@@ -236,7 +243,7 @@
+     if (wait_result != EGL_CONDITION_SATISFIED_KHR) {
+         EGLint error = gl::s_egl.eglGetError();
+         DPRINT("error: eglClientWaitSync abnormal exit 0x%x. sync handle 0x%llx. egl error = %#x\n",
+-               wait_result, (unsigned long long)fenceSync, error);
++               wait_result, (unsigned long long)fenceHandle, error);
+         (void)error;
+     }
+
+--- a/host/sync_thread.h
++++ b/host/sync_thread.h
+@@ -65,18 +65,20 @@
+     void triggerWaitVk(VkFence vkFence, uint64_t timeline);
+
+ #if GFXSTREAM_ENABLE_HOST_GLES
+-    // |triggerWait|: async wait with a given EmulatedEglFenceSync object.
++    // |triggerWait|: async wait with a given EmulatedEglFenceSync object,
++    // identified by its guest-visible handle. The fence is looked up (and kept
++    // referenced) only for the duration of the wait itself; if it no longer
++    // exists by then, the wait completes immediately.
+     // We use the wait() method to do a eglClientWaitSyncKHR.
+     // After wait is over, the timeline will be incremented,
+     // which should signal the guest-side fence FD.
+     // This method is how the goldfish sync virtual device
+     // knows when to increment timelines / signal native fence FD's.
+-    void triggerWait(gl::EmulatedEglFenceSync* fenceSync, uint64_t timeline);
++    void triggerWait(uint64_t fenceHandle, uint64_t timeline);
+
+     // For use with virtio-gpu and async fence completion callback. This is async like triggerWait,
+     // but takes a fence completion callback instead of incrementing some timeline directly.
+-    void triggerWaitWithCompletionCallback(gl::EmulatedEglFenceSync* fenceSync,
+-                                           FenceCompletionCallback);
++    void triggerWaitWithCompletionCallback(uint64_t fenceHandle, FenceCompletionCallback);
+
+     // |initSyncContext| creates an EGL context expressly for calling
+     // eglClientWaitSyncKHR in the processing caused by |triggerWait|.
+@@ -84,7 +86,7 @@
+     // - Triggers a |SyncThreadCmd| with op code |SYNC_THREAD_EGL_INIT|
+     void initSyncEGLContext();
+
+-    void doSyncWait(gl::EmulatedEglFenceSync* fenceSync, std::function<void()> onComplete);
++    void doSyncWait(uint64_t fenceHandle, std::function<void()> onComplete);
+ #endif
+
+     // This increments the timeline after the QSRI completes.
+--- a/host/testlibs/support/SampleApplication.cpp
++++ b/host/testlibs/support/SampleApplication.cpp
+@@ -318,7 +318,13 @@
+ EmulatedEglFenceSync* SampleApplication::getFenceSync() {
+     uint64_t sync;
+     mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, false, &sync);
+-    return EmulatedEglFenceSync::getFromHandle(sync);
++    // The caller owns the fence's creation reference and releases it with decRef();
++    // only the lookup reference is dropped here.
++    EmulatedEglFenceSync* fence = EmulatedEglFenceSync::acquireFromHandle(sync).release();
++    if (fence) {
++        fence->decRef();
++    }
++    return fence;
+ }
+
+ void SampleApplication::drawWorkerWithCompose(ColorBufferQueue& app2sfQueue,

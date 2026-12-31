@@ -41,6 +41,13 @@ for change in gfx/patches/*.patch; do patch -d "$src" -p1 --batch --fuzz=0 < "$c
 # backend and its AppOS entry in sync without enabling emulator-only targets.
 patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-compose-post.patch"
 
+# Ordered backports on top of the pinned AppOS protocol. Keep the guest
+# wire format and use the same source references in the packaged notices.
+backports=("$ROOT"/scripts/appos/gfxstream/0*.patch)
+for change in "${backports[@]}"; do
+    patch -d "$src" -p1 --batch --fuzz=0 < "$change"
+done
+
 # The Android Java shell requires SDK 36.1. Reuse only the upstream tool
 # helpers here, using OpenAVM's NDK and an existing CMake/Ninja installation.
 sed '/^appos_android_env() {/,$d' tools/android-env.sh > tools/native-env.sh
@@ -95,12 +102,13 @@ for name in start status input set_window; do
 done
 # Keep the local build's notices beside its binaries. The outer project
 # stages these assets only when it also stages the matching native libraries.
-bash tools/py.sh - "$(appos_native_path "$NDK_DIR")" "$(appos_native_path "$APPOS_LLVM")" "$rev" "$pin" <<'PY'
+bash tools/py.sh - "$(appos_native_path "$NDK_DIR")" "$(appos_native_path "$APPOS_LLVM")" "$rev" "$pin" \
+    "$(appos_native_path "$ROOT/scripts/appos/gfxstream")" <<'PY'
 import csv, hashlib, pathlib, re, sys
 
 P = pathlib.Path
 ndk, llvm = map(P, sys.argv[1:3])
-rev, pin = sys.argv[3:]
+rev, pin, backports = sys.argv[3:]
 gfx = P('gfx/.deps/gfxstream')
 x11 = gfx / 'third_party/x11/include/X11'
 headers = llvm / 'sysroot/usr/include'
@@ -158,6 +166,14 @@ with (assets / 'appos-graphics.txt').open('w', encoding='utf-8', newline='\n') a
     print('OpenAVM graphics build • Android ARM64', file=out)
     print('AppOS — https://github.com/jacksonlin-labs/AppOS/tree/' + rev, file=out)
     print('gfxstream — https://android.googlesource.com/platform/hardware/google/gfxstream/+/' + pin, file=out)
+    for patch in sorted(P(backports).glob('0*.patch')):
+        change = patch.read_text(encoding='utf-8')
+        source = re.search(r'^# Source: (https://github\.com/google/gfxstream/commit/[0-9a-f]{40})$', change, re.M)
+        if not source:
+            raise SystemExit('Missing upstream revision for ' + patch.name)
+        print('gfxstream backport —', source[1], file=out)
+        for path in re.findall(r'^\+\+\+ b/(.+)$', change, re.M):
+            print('    modified:', path, file=out)
     print('Applied AppOS Android CMake patch. Built with OpenAVM tool paths and 16 KiB ELF alignment.', file=out)
     print('OpenAVM modified gfxstream host/frame_buffer.cpp, host/render_control.cpp, host/gl/glestranslator/egl/egl_imp.cpp, host/gl/glestranslator/egl/egl_os_api_egl.cpp and AppOS entry/appos_gfx.cpp.', file=out)
     print('Changes cover composition, frame timing, address-space DMA and display diagnostics.', file=out)

@@ -210,6 +210,15 @@
 -         host->height);
 +    logf(ANDROID_LOG_INFO, "display %dx%d", host->width, host->height);
      return 0;
+@@ -791,8 +811,6 @@
+         if (!s.subwindow) {
+             s.error = "showOpenGLSubwindow failed on a new window";
+             rc = -EIO;
+-        } else if (FrameBuffer* fb = FrameBuffer::getFB()) {
+-            fb->repost();
+         }
+     }
+     ANativeWindow_release(old);
 --- a/.deps/gfxstream/host/render_control.cpp
 +++ b/.deps/gfxstream/host/render_control.cpp
 @@ -24,2 +24,6 @@

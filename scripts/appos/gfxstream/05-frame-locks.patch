@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/google/gfxstream/commit/fe3418a93043d0f6975deed5f023f4282efd29fb
+# Backported to gfxstream b09afb62 for the OpenAVM Android host build.
+# Only the host frame, ColorBufferGl and SaveableTexture synchronization changes.
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -448,8 +448,14 @@
+
+     void postWithCallback(HandleType p_colorbuffer, Post::CompletionCallback callback,
+                           bool needLockAndBind = true);
+-    bool hasGuestPostedAFrame() { return m_guestPostedAFrameTime.has_value(); }
+-    void resetGuestPostedAFrame() { m_guestPostedAFrameTime = std::nullopt; }
++    bool hasGuestPostedAFrame() {
++        std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
++        return m_guestPostedAFrameTime.has_value();
++    }
++    void resetGuestPostedAFrame() {
++        std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
++        m_guestPostedAFrameTime = std::nullopt;
++    }
+
+     void doPostCallback(void* pixels, uint32_t displayId);
+
+@@ -845,9 +851,15 @@
+     AsyncResult postImpl(HandleType p_colorbuffer, Post::CompletionCallback callback,
+                          bool needLockAndBind = true, bool repaint = false);
+     bool postImplSync(HandleType p_colorbuffer, bool needLockAndBind = true, bool repaint = false);
+-    void setGuestPostedAFrame() {
+-        m_guestPostedAFrameTime = std::chrono::steady_clock::now();
+-        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
++    void setGuestPostedAFrame() { setGuestPostedAFrameAt(std::chrono::steady_clock::now()); }
++    void setGuestPostedAFrameAt(std::chrono::steady_clock::time_point nowTime) {
++        uint64_t frameNumber = 0;
++        {
++            std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
++            m_guestPostedAFrameTime = nowTime;
++            frameNumber = mFrameNumber++;
++        }
++        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, frameNumber});
+     }
+     bool createColorBufferWithResourceHandleLocked(int p_width, int p_height,
+                                                    GfxstreamFormat format, HandleType handle,
+@@ -883,7 +895,10 @@
+
+     gfxstream::base::Lock m_lock;
+     gfxstream::base::Lock m_colorBufferMapLock ACQUIRED_AFTER(m_lock);
+-    uint64_t mFrameNumber = 0;
++    // Guards m_guestPostedAFrameTime and mFrameNumber. Leaf lock: never acquire
++    // other locks or fire events while held.
++    std::mutex m_guestPostedAFrameLock;
++    uint64_t mFrameNumber GUARDED_BY(m_guestPostedAFrameLock) = 0;
+     FBNativeWindowType m_nativeWindow = 0;
+
+     std::unordered_map<HandleType, ReferenceCountedColorBuffer> m_colorbuffers;
+@@ -929,7 +944,8 @@
+         uint32_t height;
+     };
+     gfxstream::base::WorkerProcessingResult sendReadbackWorkerCmd(const Readback& readback);
+-    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime;
++    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime
++        GUARDED_BY(m_guestPostedAFrameLock);
+
+     struct onPost {
+         Renderer::OnPostCallback cb;
+@@ -4204,8 +4220,12 @@
+     if (m_lastPostedColorBuffer) {
+         const std::chrono::milliseconds maxUpdateLatency(1000 / 30);
+         const auto nowTime = std::chrono::steady_clock::now();
+-        bool shouldRepost = !m_guestPostedAFrameTime ||
+-                            (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
++        bool shouldRepost = false;
++        {
++            std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
++            shouldRepost = !m_guestPostedAFrameTime ||
++                           (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
++        }
+         if (prevImageSize != mScreenBackgroundImage.m_rgbaData.size()) {
+             // Always repost if the image size has changed, e.g. disabling background image
+             shouldRepost = true;
+@@ -4213,8 +4233,7 @@
+         if (shouldRepost) {
+             // This is same as calling repost(), but without redundant checks and logging
+             postImplSync(m_lastPostedColorBuffer, true, true);
+-            m_guestPostedAFrameTime = nowTime;
+-            m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
++            setGuestPostedAFrameAt(nowTime);
+         }
+     }
+ }
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -856,7 +856,7 @@
+
+     if (m_fastBlitSupported) {
+         s_gles2.glFlush();
+-        m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
++        setSync();
+     }
+
+     return true;
+@@ -901,7 +901,7 @@
+
+     if (m_fastBlitSupported) {
+         s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
+-        m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
++        setSync();
+     } else {
+         // Copy the content of the current read surface into m_blitEGLImage.
+         // This is done by creating a temporary texture, bind it to the EGLImage
+@@ -1112,11 +1112,13 @@
+ }
+
+ void ColorBufferGl::setSync(bool debug) {
++    std::lock_guard<std::mutex> lock(m_syncMutex);
+     m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
+     if (debug) fprintf(stderr, "%s: %u to %p\n", __func__, getHndl(), m_sync);
+ }
+
+ void ColorBufferGl::waitSync(bool debug) {
++    std::lock_guard<std::mutex> lock(m_syncMutex);
+     if (debug) fprintf(stderr, "%s: %u sync %p\n", __func__, getHndl(), m_sync);
+     if (m_sync) {
+         s_egl.eglWaitImageFenceANDROID(m_display, m_sync);
+--- a/host/gl/color_buffer_gl.h
++++ b/host/gl/color_buffer_gl.h
+@@ -23,12 +23,14 @@
+
+ #include <array>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <unordered_map>
+ #include <unordered_set>
+
+ #include "context_helper.h"
+ #include "gfxstream/ManagedDescriptor.h"
++#include "gfxstream/ThreadAnnotations.h"
+ #include "gfxstream/host/features.h"
+ #include "gfxstream/host/gfxstream_format.h"
+ #include "gfxstream/host/hwc2.h"
+@@ -255,7 +257,11 @@
+     std::unique_ptr<YUVConverter> m_yuv_converter;
+     HandleType mHndl;
+
+-    GLsync m_sync = nullptr;
++    // Guards m_sync and serializes eglSetImageFenceANDROID() /
++    // eglWaitImageFenceANDROID() so a concurrent setSync() cannot delete the
++    // previous GLsync while waitSync() is waiting on it.
++    std::mutex m_syncMutex;
++    GLsync m_sync GUARDED_BY(m_syncMutex) = nullptr;
+     bool m_fastBlitSupported = false;
+     bool m_vulkanOnly = false;
+
+--- a/host/gl/glestranslator/common/include/common/saveable_texture.h
++++ b/host/gl/glestranslator/common/include/common/saveable_texture.h
+@@ -119,7 +119,7 @@
+     std::unordered_map<GLenum, GLint> m_texParam;
+     loader_t m_loader;
+     GlobalNameSpace* m_globalNamespace = nullptr;
+-    bool m_isDirty = true;
++    std::atomic<bool> m_isDirty{true};
+     std::atomic<bool> m_loadedFromStream { false };
+ };
+
+--- a/host/gl/glestranslator/common/saveable_texture.cpp
++++ b/host/gl/glestranslator/common/saveable_texture.cpp
+@@ -708,7 +708,7 @@
+                                 GLenum target, bool isDepth,
+                                 std::unique_ptr<LevelImageData[]>& imgData) {
+
+-            if (m_isDirty) {
++            if (m_isDirty.load(std::memory_order_acquire)) {
+                 imgData.reset(new LevelImageData[numLevels]);
+                 for (unsigned int level = 0; level < numLevels; level++) {
+                     unsigned int& width = imgData.get()[level].m_width;
+@@ -906,7 +906,7 @@
+         // TODO: Don't keep those around in memory regardless of memory
+         // pressure
+
+-        m_isDirty = false || isLowMem;
++        m_isDirty.store(isLowMem, std::memory_order_release);
+     } else if (m_target != 0) {
+         // SaveableTexture is uninitialized iff a texture hasn't been bound,
+         // which will give m_target==0
+@@ -1232,13 +1232,9 @@
+     }
+ }
+
+-void SaveableTexture::makeDirty() {
+-    m_isDirty = true;
+-}
+-
+-bool SaveableTexture::isDirty() const {
+-    return m_isDirty;
+-}
++void SaveableTexture::makeDirty() { m_isDirty.store(true, std::memory_order_release); }
++
++bool SaveableTexture::isDirty() const { return m_isDirty.load(std::memory_order_acquire); }
+
+ void SaveableTexture::setTarget(GLenum target) {
+     m_target = target;

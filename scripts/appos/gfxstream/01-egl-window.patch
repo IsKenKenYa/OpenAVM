@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/google/gfxstream/commit/4c36563231d4e43c96f40d4825bdf3429652a35d
+# Backported to gfxstream b09afb62 for the OpenAVM Android host build.
+--- a/host/common/include/gfxstream/host/post_worker.h
++++ b/host/common/include/gfxstream/host/post_worker.h
+@@ -78,6 +78,7 @@ class PostWorker {
+     virtual void viewportImpl(int width, int height) = 0;
+     virtual void clearImpl() = 0;
+     virtual void exitImpl() = 0;
++    virtual void unbindContext() {}
+     virtual std::shared_future<void> composeImpl(const FlatComposeRequest& composeRequest);
+
+    protected:
+--- a/host/common/post_worker.cpp
++++ b/host/common/post_worker.cpp
+@@ -80,7 +80,8 @@ void PostWorker::block(std::promise<void> scheduledSignal, std::future<void> con
+         .scheduledSignal = std::move(scheduledSignal),
+         .continueSignal = std::move(continueSignal),
+     });
+-    runTask(std::packaged_task<void()>([block] {
++    runTask(std::packaged_task<void()>([this, block] {
++        unbindContext();
+         block->scheduledSignal.set_value();
+         block->continueSignal.wait();
+     }));
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -1837,6 +1837,26 @@ static void subWindowRepaint(void* param) {
+     fb->repost();
+ }
+
++namespace {
++
++class ScopedPromise {
++   public:
++    ~ScopedPromise() { mPromise.set_value(); }
++    std::future<void> getFuture() { return mPromise.get_future(); }
++    DISALLOW_COPY_ASSIGN_AND_MOVE(ScopedPromise);
++    static std::tuple<std::unique_ptr<ScopedPromise>, std::future<void>> create() {
++        auto scopedPromise = std::unique_ptr<ScopedPromise>(new ScopedPromise());
++        auto future = scopedPromise->mPromise.get_future();
++        return std::make_tuple(std::move(scopedPromise), std::move(future));
++    }
++
++   private:
++    ScopedPromise() = default;
++    std::promise<void> mPromise;
++};
++
++}  // namespace
++
+ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int wy, int ww, int wh,
+                                        int fbw, int fbh, float dpr, float zRot, bool deleteExisting,
+                                        bool hideWindow) {
+@@ -1877,21 +1897,6 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int
+         return true;
+     }
+
+-    class ScopedPromise {
+-       public:
+-        ~ScopedPromise() { mPromise.set_value(); }
+-        std::future<void> getFuture() { return mPromise.get_future(); }
+-        DISALLOW_COPY_ASSIGN_AND_MOVE(ScopedPromise);
+-        static std::tuple<std::unique_ptr<ScopedPromise>, std::future<void>> create() {
+-            auto scopedPromise = std::unique_ptr<ScopedPromise>(new ScopedPromise());
+-            auto future = scopedPromise->mPromise.get_future();
+-            return std::make_tuple(std::move(scopedPromise), std::move(future));
+-        }
+-
+-       private:
+-        ScopedPromise() = default;
+-        std::promise<void> mPromise;
+-    };
+     std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
+     std::future<void> postWorkerContinueSignalFuture;
+     std::tie(postWorkerContinueSignal, postWorkerContinueSignalFuture) = ScopedPromise::create();
+@@ -2059,6 +2064,16 @@ bool FrameBuffer::Impl::removeSubWindow() {
+     sInitialized.store(false, std::memory_order_relaxed);
+     sGlobals()->condVar.broadcastAndUnlock(&lock);
+
++    std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
++    std::future<void> postWorkerContinueSignalFuture;
++    std::tie(postWorkerContinueSignal, postWorkerContinueSignalFuture) = ScopedPromise::create();
++    {
++        blockPostWorker(std::move(postWorkerContinueSignalFuture)).wait();
++    }
++    if (m_displayVk) {
++        m_displayVk->drainQueues();
++    }
++
+     AutoLock mutex(m_lock);
+     return removeSubWindow_locked();
+ }
+--- a/host/gl/glestranslator/egl/egl_imp.cpp
++++ b/host/gl/glestranslator/egl/egl_imp.cpp
+@@ -867,7 +867,11 @@ EGLAPI EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay display, EGLSurface s
+     if(!srfc.get()) {
+         RETURN_ERROR(EGL_FALSE,EGL_BAD_SURFACE);
+     }
+-    g_eglInfo->markSurfaceForDestroy(dpy, surface);
++    if (srfc->type() == EglSurface::WINDOW) {
++        dpy->removeSurface(surface);
++    } else {
++        g_eglInfo->markSurfaceForDestroy(dpy, surface);
++    }
+     return EGL_TRUE;
+ }
+
+--- a/host/gl/glestranslator/egl/egl_os_api.h
++++ b/host/gl/glestranslator/egl/egl_os_api.h
+@@ -50,6 +50,7 @@ class Surface {
+     } SurfaceType;
+
+     explicit Surface(SurfaceType type) : mType(type) {}
++    virtual ~Surface() = default;
+
+     SurfaceType type() const { return mType; }
+
+@@ -207,6 +208,11 @@ class Display {
+
+     virtual bool releasePbuffer(Surface* pb) = 0;
+
++    virtual bool releaseWindowSurface(Surface* s) {
++        delete s;
++        return true;
++    }
++
+     virtual bool makeCurrent(Surface* read,
+                              Surface* draw,
+                              Context* context) = 0;
+--- a/host/gl/glestranslator/egl/egl_os_api_egl.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_egl.cpp
+@@ -327,10 +327,13 @@ class EglOsEglSurface : public EglOS::Surface {
+         : EglOS::Surface(type), mHndl(eglSurface), mWin(win) {}
+     EGLSurface getHndl() { return mHndl; }
+     EGLNativeWindowType getWin() { return mWin; }
++    bool everMadeCurrent() const { return mEverMadeCurrent; }
++    void setEverMadeCurrent() { mEverMadeCurrent = true; }
+
+ private:
+     EGLSurface mHndl;
+     EGLNativeWindowType mWin;
++    bool mEverMadeCurrent = false;
+ };
+
+ class EglOsEglDisplay : public EglOS::Display {
+@@ -361,6 +364,7 @@ class EglOsEglDisplay : public EglOS::Display {
+                                   const PbufferInfo* info);
+     Surface* createWindowSurface(PixelFormat* pf, EGLNativeWindowType win);
+     bool releasePbuffer(Surface* pb);
++    bool releaseWindowSurface(Surface* s) override { return releasePbuffer(s); }
+     bool makeCurrent(Surface* read, Surface* draw, Context* context);
+     EGLBoolean releaseThread();
+     void swapBuffers(Surface* srfc);
+@@ -834,6 +838,13 @@ bool EglOsEglDisplay::makeCurrent(Surface* read,
+             mDisplay, drawSfc ? drawSfc->getHndl() : EGL_NO_SURFACE,
+             readSfc ? readSfc->getHndl() : EGL_NO_SURFACE,
+             ctx ? ctx->context() : EGL_NO_CONTEXT);
++    if (ret && drawSfc && drawSfc->type() == EglOS::Surface::WINDOW &&
++        !drawSfc->everMadeCurrent()) {
++        if (mDispatcher.eglSwapInterval) {
++            mDispatcher.eglSwapInterval(mDisplay, 0);
++        }
++        drawSfc->setEverMadeCurrent();
++    }
+     if (readSfc) {
+         D("make current surface type %d %d\n", readSfc->type(),
+           drawSfc->type());
+--- a/host/gl/glestranslator/egl/egl_os_api_glx.cpp
++++ b/host/gl/glestranslator/egl/egl_os_api_glx.cpp
+@@ -541,6 +541,13 @@ class GlxDisplay : public EglOS::Display {
+         }
+     }
+
++    bool releaseWindowSurface(EglOS::Surface* s) override {
++        gfxstream::base::AutoLock lock(mPbufLock);
++        mDisabledVsyncWindows.erase(s);
++        delete s;
++        return true;
++    }
++
+     virtual bool makeCurrent(EglOS::Surface* read,
+                              EglOS::Surface* draw,
+                              EglOS::Context* context) {
+--- a/host/gl/glestranslator/egl/egl_surface.cpp
++++ b/host/gl/glestranslator/egl/egl_surface.cpp
+@@ -24,6 +24,8 @@ EglSurface::~EglSurface(){
+
+     if(m_type == EglSurface::PBUFFER) {
+         m_dpy->nativeType()->releasePbuffer(m_native);
++    } else if (m_type == EglSurface::WINDOW) {
++        m_dpy->nativeType()->releaseWindowSurface(m_native);
+     }
+
+ }
+--- a/host/gl/post_worker_gl.cpp
++++ b/host/gl/post_worker_gl.cpp
+@@ -322,6 +322,10 @@ void PostWorkerGl::setupContext() {
+ }
+
+ void PostWorkerGl::exitImpl() {
++    unbindContext();
++}
++
++void PostWorkerGl::unbindContext() {
+     if (!mContextBound) {
+         return;
+     }
+--- a/host/gl/post_worker_gl.h
++++ b/host/gl/post_worker_gl.h
+@@ -44,6 +44,7 @@ class PostWorkerGl : public PostWorker, public DisplaySurfaceUser {
+     void viewportImpl(int width, int height) override;
+     void clearImpl() override;
+     void exitImpl() override;
++    void unbindContext() override;
+     std::shared_future<void> composeImpl(const FlatComposeRequest& composeRequest) override;
+
+     void bindToSurfaceImpl(DisplaySurface* surface) override {}
