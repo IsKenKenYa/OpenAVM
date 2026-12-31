@@ -4,7 +4,7 @@
 
 | 项目与参考版本 | 可复用的现有实现 | OpenAVM 的使用位置或缺口 |
 | --- | --- | --- |
-| Google gfxstream · `f2a035a` | Guest EGL、GLES 编码和宿主 stream renderer | [现有构建](appos-graphics.md)用的是另一固定版本 `b09afb6`。Goldfish 实验桌面已通过 GLES 输出到宿主 SurfaceView。已离线核对同版本 Ranchu Vulkan 驱动，Guest 和宿主的 Vulkan 通路尚未接通。 |
+| Google gfxstream · `f2a035a` | Guest EGL、GLES 编码和宿主 stream renderer | [现有构建](appos-graphics.md)用的是另一固定版本 `b09afb6`。Goldfish 实验桌面支持 GLES 和可选 Ranchu Vulkan。两条路径均输出到宿主 SurfaceView。 |
 | rutabaga_gfx · `481477d` | Kumquat 的资源与 fence 传递、Broccolini 的渲染进程隔离 | 优先验证同一缓冲区能否在 ARM64 Android 两端导入、等栅栏和释放。只有传输链和 Guest 驱动一起可用，才有条件替换整帧复制。 |
 | AEmulator · `3b97ed5` | `native/glbridge` 与 `native/gralloc5` | 比较 GLES 与分配器接口。默认整帧回读仍可能受内存带宽限制，不能用其接口存在证明 Vulkan 或高刷。 |
 | VineOS · `f72a8cc` | `framebuffer_bridge.cpp` 的显示时序 | 普通预览使用 SurfaceView，位图回退使用 ImageView 按帧重绘。特权容器启动方式不适用。 |
@@ -140,7 +140,24 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 
 - **离屏对照**　用 Android HardwareBufferRenderer 回放预录的列表，1080 × 2400，预热 1 秒，计时 5 秒，每次等待返回的 SyncFence。原生 410.93 / 398.58 / 400.01 次/秒，Guest 435.04 / 445.68 / 430.48 次/秒。未交替运行，尚未独立验证虚拟栅栏与物理 GPU 完成时间等价。该数据不能换算成屏幕帧率或整机性能。
 - **最近任务**　两个版本各两轮，窗口内均为 20 次 632 × 1400 读取。对照组每轮请求 70,784,000 字节，新版不透明缩略图采用 RGB565，降到 35,392,000 字节，未发生 CPU 格式重排。统计的是 GL 请求字节，未测总线传输量。透明窗口仍可使用四通道格式。
-- **Vulkan**　同一测试包的 `Check Vulkan` 在原生侧枚举到 Vulkan 1.3 集成 GPU，并完成 4 × 4 清屏与回读校验。驱动报告 AHB 和外部信号量 FD 扩展。Guest 侧创建实例成功，设备数为零。当前桌面仍走 GLES。跨进程 Vulkan 共享和完整性能门槛均待验证。
+- **初始 GLES 配置**　原生测试能枚举到 Vulkan 1.3 集成 GPU。仅启用 GLES 的 Guest 没有 Vulkan 设备，下面用同一 APK 单独核验 Ranchu。
+
+### Ranchu Vulkan 双机验证
+
+2026-12-31，Android 17 DP11，4 KiB 页，使用手机分辨率、全屏和 144 Hz 请求。[实验配置](appos-graphics.md#goldfish-桌面实验)复用 gfxstream 的 Vulkan 解码器和 Goldfish 编码器，HWUI 使用 SkiaVk，RenderEngine 使用 SkiaGL。每机连续三次启动到 Launcher3 并打开已有样例，Vulkan 图像读写与 64 KiB 缓冲复制通过。首轮各做四次任务切换，缩略图可见，核心进程 PID 保持不变。两台关闭 Vulkan 后也能进入系统并运行同一应用。未模拟驱动故障或损坏缓存。
+
+| 同一应用滚动 30 秒 | PPG-AN00 · 1264 × 2800 | V2417A · 1260 × 2800 |
+| --- | ---: | ---: |
+| 宿主显示模式采样 | 60 Hz | 120 Hz |
+| 原生应用实际呈现 / 秒 | 60.77 | 121.04 |
+| GLES 桌面实际呈现 / 秒 | 60.81 | 90.33 |
+| Vulkan 桌面实际呈现 / 秒 | 60.75 | 104.79 |
+| Vulkan Guest UI 回调 / 秒 | 143.27 | 104.73 |
+| Vulkan 交还颜色缓冲平均等待 | 2.15 ms | 4.00 ms |
+
+用 [Perfetto 查询](../../scripts/appos/frame-presentation.sql)的 `steady` 固定窗口统计同一图层、能配对的不同呈现时间，约 27.5 秒。每种配置各取一轮，宿主先测。帧间隔不均匀，呈现也可能重复相同内容。两机滚动窗口的显示回读、GL 读取、Vulkan 暂存和跨 API 像素传输增量均为零。含最近任务的整次会话仍分别读回 8 和 7 张半尺寸 RGB565 图，另有显式 Vulkan 校验读回。尚未验证所有格式、栅栏时序和长期运行。
+
+1080 × 2400 离屏同负载各三次，中位数按原生、GLES、Vulkan 排列。骁龙为 406.80、442.93、172.68 次/秒，天玑为 234.63、74.12、67.04 次/秒。两机 Vulkan 吞吐损失分别约 58% 和 71%。这组非交替样本没有验证物理 GPU 完成时间等价性，也不代表整机性能。持续 144 FPS 和整机损失小于 30% 均未验收。
 
 ### 复测步骤
 

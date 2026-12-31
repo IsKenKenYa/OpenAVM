@@ -222,6 +222,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var trimCached by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var nativeGpu by remember(destination, revision, activeSession) { mutableStateOf(false) }
     var gpuDesktop by remember(destination, revision, activeSession) { mutableStateOf(false) }
+    var guestVulkan by remember(destination, revision, activeSession, gpuDesktop) { mutableStateOf(false) }
     var networkPrefs by remember { mutableStateOf<SharedPreferences?>(null) }
     val networkChoices = remember { mutableStateMapOf<String, Boolean>() }
     val internet = GuestNetworkSettings.read(networkChoices, destination)
@@ -271,11 +272,12 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val display = hostView.display
     val configuration = LocalConfiguration.current
     val mode = display?.mode
-    val peakHz = remember(display, mode, configuration) {
-        if (mode == null) 0f else display.supportedModes
+    val peakMode = remember(display, mode, configuration) {
+        if (mode == null) null else display.supportedModes
             .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
-            .maxOfOrNull { it.refreshRate } ?: mode.refreshRate
+            .maxByOrNull { it.refreshRate } ?: mode
     }
+    val peakHz = peakMode?.refreshRate ?: 0f
     var displaySettings by remember { mutableStateOf<SharedPreferences?>(null) }
     var startFullscreen by remember { mutableStateOf(false) }
     val frameCaps = remember { mutableStateMapOf<String, AppOsFrameCap>() }
@@ -297,10 +299,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         nativeGpu && phone != null -> phone
         startFullscreen && fitScreen -> AppOsGpuDisplay.fitted(screen, hz).fitWindow(window.width, window.height)
         else -> AppOsGpuDisplay.fitted(screen, hz)
-    }
+    }?.copy(vulkan = guestVulkan)
     guestFrame?.let { frame ->
         GuestPreview(frame, guestInput, androidx.lifecycle.compose.LocalLifecycleOwner.current, installStatus,
-            rate, startFullscreen && installStatus == null) {
+            rate, startFullscreen && installStatus == null,
+            peakModeId = peakDisplayVote(rate, peakHz, peakMode?.modeId ?: 0)) {
             activeSession?.requestStop() ?: guestCheck?.cancel()
         }
     }
@@ -680,7 +683,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         { saveNetwork(internet.copy(enabled = it)) }, internet.regionalProbe,
                         { saveNetwork(internet.copy(regionalProbe = it)) },
                         { gpuDesktop = it }, phone,
-                        nativeGpu, { nativeGpu = it }, startFullscreen, { enabled ->
+                        nativeGpu, { nativeGpu = it }, { guestVulkan = it }, startFullscreen, { enabled ->
                             startFullscreen = enabled
                             displaySettings?.edit { putBoolean(START_FULLSCREEN, enabled) }
                         })

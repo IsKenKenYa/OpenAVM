@@ -6,6 +6,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.view.Surface as AndroidSurface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.Window
@@ -149,6 +150,11 @@ private fun HostDisplayRate() {
 internal fun reportedHz(rate: Float): Int =
     if (rate.isFinite() && rate > 0f) kotlin.math.round(rate).toInt() else 0
 
+// Use the panel's own mode only at its peak. A lower user cap is a rate
+// preference and must not switch the display to the fastest mode.
+internal fun peakDisplayVote(rate: Float, peak: Float, modeId: Int): Int =
+    if (modeId > 0 && reportedHz(rate) > 60 && reportedHz(rate) == reportedHz(peak)) modeId else 0
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun GuestControls(
@@ -243,7 +249,8 @@ internal fun DisplaySystemBars(window: Window?, fullscreen: Boolean) {
 @Composable
 internal fun GuestPreview(
     frame: GuestFrame, input: AppOsInput?, owner: LifecycleOwner,
-    installStatus: GuestInstallStatus? = null, windowRate: Float, startFullscreen: Boolean, stop: () -> Unit,
+    installStatus: GuestInstallStatus? = null, windowRate: Float, startFullscreen: Boolean,
+    peakModeId: Int = 0, stop: () -> Unit,
 ) {
     // Keep the same window, touch binding and SurfaceView across both layouts.
     var fullscreen by remember(frame.runId) { mutableStateOf(startFullscreen) }
@@ -256,15 +263,26 @@ internal fun GuestPreview(
         ),
     ) {
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-        DisposableEffect(window, windowRate) {
+        DisposableEffect(window, windowRate, peakModeId) {
             window?.let { WindowCompat.enableEdgeToEdge(it) }
-            val previous = window?.attributes?.preferredRefreshRate
+            val oldMode = window?.attributes?.preferredDisplayModeId
+            val oldRate = window?.attributes?.preferredRefreshRate
+            val balanced = if (Build.VERSION.SDK_INT >= 35 && peakModeId != 0)
+                window?.attributes?.isFrameRatePowerSavingsBalanced else null
             if (window != null && windowRate > 0f) {
-                window.attributes = window.attributes.apply { preferredRefreshRate = windowRate }
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = peakModeId
+                    preferredRefreshRate = windowRate
+                    if (Build.VERSION.SDK_INT >= 35 && balanced != null) isFrameRatePowerSavingsBalanced = false
+                }
             }
             onDispose {
-                if (window != null && previous != null && windowRate > 0f) {
-                    window.attributes = window.attributes.apply { preferredRefreshRate = previous }
+                if (window != null && oldRate != null && oldMode != null && windowRate > 0f) {
+                    window.attributes = window.attributes.apply {
+                        preferredDisplayModeId = oldMode
+                        preferredRefreshRate = oldRate
+                        if (Build.VERSION.SDK_INT >= 35 && balanced != null) isFrameRatePowerSavingsBalanced = balanced
+                    }
                 }
             }
         }
@@ -285,7 +303,7 @@ internal fun GuestPreview(
                 ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (input != null) GuestSurface(frame, input, view, windowRate)
+                if (input != null) GuestSurface(frame, input, view, windowRate, peakModeId != 0)
                 // Keep the transparent ImageView attached for touch and immediate fallback.
                 val description = stringResource(R.string.start_screen)
                 AndroidView(factory = { view }, modifier = Modifier.matchParentSize(),
@@ -313,14 +331,16 @@ internal fun GuestPreview(
 }
 
 @Composable
-private fun GuestSurface(frame: GuestFrame, input: AppOsInput, overlay: ImageView, windowRate: Float) {
+private fun GuestSurface(
+    frame: GuestFrame, input: AppOsInput, overlay: ImageView, windowRate: Float, peak: Boolean,
+) {
     val width = frame.width
     val height = frame.height
     val layer = remember(overlay) {
         SurfaceView(overlay.context).apply { holder.setFormat(PixelFormat.RGBA_8888) }
     }
     AndroidView(factory = { layer }, modifier = Modifier.aspectRatio(width.toFloat() / height))
-    DisposableEffect(layer, input, frame.runId, width, height, windowRate) {
+    DisposableEffect(layer, input, frame.runId, width, height, windowRate, peak) {
         val holder = layer.holder
         var binding: AutoCloseable? = null
         fun detach() {
@@ -334,7 +354,9 @@ private fun GuestSurface(frame: GuestFrame, input: AppOsInput, overlay: ImageVie
                 detach()
             } else if (binding == null) {
                 // The producer is a separate SurfaceView layer. Give it the same vote as the dialog.
-                holder.surface.setFrameRate(windowRate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                val compatibility = if (Build.VERSION.SDK_INT >= 36 && peak)
+                    AndroidSurface.FRAME_RATE_COMPATIBILITY_AT_LEAST else AndroidSurface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                holder.surface.setFrameRate(windowRate, compatibility)
                 binding = input.attachSurface(holder.surface)
             }
         }

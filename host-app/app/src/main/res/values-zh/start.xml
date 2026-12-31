@@ -2,6 +2,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <resources>
     <string name="start_gpu">GPU 桌面</string>
+    <string name="start_vulkan">界面与应用使用 Vulkan</string>
+    <string name="start_vulkan_help">仅本次启动尝试 Vulkan。组件缺失或宿主无法初始化时使用 OpenGL ES。</string>
     <string name="start_gpu_posted">GPU 已提交画面</string>
     <string name="start_gpu_no_frame">GPU 未提交画面</string>
     <string name="start_gpu_missing">请先准备与此版本匹配的 Goldfish 图形组件。</string>

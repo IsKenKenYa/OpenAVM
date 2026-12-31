@@ -45,18 +45,20 @@ internal fun RunOptions(
     network: Boolean, onNetwork: (Boolean) -> Unit, regionalProbe: Boolean, onRegional: (Boolean) -> Unit,
     onGpu: (Boolean) -> Unit,
     phone: AppOsGpuDisplay?, nativeGpu: Boolean, onNativeGpu: (Boolean) -> Unit,
+    onVulkan: (Boolean) -> Unit,
     startFullscreen: Boolean, onFullscreen: (Boolean) -> Unit,
 ) {
     val gpuDesktop = desktop != null
     val native = phone?.takeIf { gpuDesktop && nativeGpu }
     val canChooseNative = BuildConfig.GFX_DESKTOP && gpuDesktop && phone != null
+    val canChooseVulkan = BuildConfig.GFX_DESKTOP && gpuDesktop
     var showRates by rememberSaveable { mutableStateOf(false) }
 
     HomePanels(system = {
         ResolutionSummary(phone, desktop?.width ?: screen.width, desktop?.height ?: screen.height)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             SectionHeading(R.string.start_page_options)
-            val count = 3 + (if (BuildConfig.GFX_DESKTOP) 1 else 0) + (if (canChooseNative) 1 else 0)
+            val count = 3 + listOf(BuildConfig.GFX_DESKTOP, canChooseNative, canChooseVulkan).count { it }
             SegmentedListItem(
                 onClick = { showRates = true }, enabled = !busy,
                 shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -77,6 +79,12 @@ internal fun RunOptions(
             }
             if (canChooseNative) {
                 SettingSwitch(R.drawable.ic_phone, R.string.start_native_gpu, nativeGpu, !busy, onNativeGpu, 3, count)
+            }
+            if (canChooseVulkan) {
+                SettingSwitch(
+                    R.drawable.ic_layers, R.string.start_vulkan, desktop?.vulkan == true, !busy,
+                    onVulkan, count - 2, count, hint = R.string.start_vulkan_help,
+                )
             }
             SettingSwitch(
                 R.drawable.ic_crop_square, R.string.start_fullscreen_default, startFullscreen, !busy,
