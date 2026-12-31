@@ -79,6 +79,8 @@
     <string name="rom_audit_formats">EROFS %1$d  ·  ext4 %2$d</string>
     <string name="rom_audit_apex">%1$d APEX unpacked</string>
     <string name="rom_audit_candidates">%1$d candidates pending</string>
+    <string name="rom_audit_libs_overlap">Multiple APEX modules provide %1$d libraries. Check which modules are active.</string>
+    <string name="rom_audit_libs_unknown">APEX library providers could not be checked</string>
     <string name="rom_audit_found">Found</string>
     <string name="rom_audit_missing">Missing</string>
     <string name="rom_audit_policy">SELinux policy</string>

@@ -79,6 +79,8 @@
     <string name="rom_audit_formats">EROFS %1$d  ·  ext4 %2$d</string>
     <string name="rom_audit_apex">已展开 %1$d 个 APEX</string>
     <string name="rom_audit_candidates">%1$d 个候选待选择</string>
+    <string name="rom_audit_libs_overlap">%1$d 个库由多个 APEX 提供，需核对启用组合</string>
+    <string name="rom_audit_libs_unknown">未能核对 APEX 提供的库</string>
     <string name="rom_audit_found">已找到</string>
     <string name="rom_audit_missing">未找到</string>
     <string name="rom_audit_policy">SELinux 策略</string>

@@ -1,6 +1,25 @@
 --- a/unpack/src/apex.rs
 +++ b/unpack/src/apex.rs
-@@ -252,8 +252,17 @@
+@@ -29,5 +29,11 @@
+ }
+ pub fn manifest(b: &[u8]) -> Result<Manifest> {
++    manifest_with_exports(b, |_| Ok(()))
++}
++pub fn manifest_with_exports(
++    b: &[u8],
++    mut export: impl FnMut(&[u8]) -> Result<()>,
++) -> Result<Manifest> {
+     let mut p = 0;
+     let mut name = None;
+     let mut version = None;
+@@ -58,4 +64,6 @@
+                 } else if key >> 3 == 2 {
+                     return Err(bad("manifest version wire type"));
++                } else if key >> 3 == 7 {
++                    export(v)?; // ApexManifest.provideNativeLibs
+                 }
+             }
+@@ -253,8 +261,17 @@
  pub fn extract_facts(store: &mut Store) -> Result<Vec<crate::facts::ApexFact>> {
 +    extract_selected(store, |path| {
 +        path.starts_with("/system/apex/") || path.starts_with("/system/system_ext/apex/")

@@ -14,7 +14,7 @@
 +            audit_stream: None,
          })
      }
-@@ -157,4 +159,28 @@
+@@ -157,4 +159,31 @@
          }
          Ok(Charged { inner, limit, credit: 0 })
 +    }
@@ -32,7 +32,10 @@
 +            // scan_extra and extract_selected reopen APEX containers by hash.
 +            let container = (path.ends_with(".apex") || path.ends_with(".capex"))
 +                && path.rsplit_once('/').is_some_and(|(dir, _)| dir.ends_with("/apex"));
-+            if !container && !matches!(path, "/system/build.prop"
++            let manifest = path.strip_prefix("/apex/")
++                .and_then(|rest| rest.split_once('/'))
++                .is_some_and(|(id, file)| id.contains('@') && file == "apex_manifest.pb");
++            if !container && !manifest && !matches!(path, "/system/build.prop"
 +                | "/system/etc/selinux/plat_sepolicy.cil" | "/system/etc/vintf/manifest.xml")
 +            {
 +                charge(left, BLOCK)?;
@@ -43,7 +46,7 @@
 +        self.blob(fill).map(Some)
      }
 
-@@ -230,4 +256,7 @@
+@@ -230,4 +259,7 @@
      }
      pub fn write_index(&self, name: &Path, entries: &BTreeMap<String, Entry>) -> Result<()> {
 +        if self.audit_stream.is_some() {
@@ -51,7 +54,7 @@
 +        }
          let tmp = self.root.join(name).with_extension("tmp");
          let mut f = self.output(File::create(&tmp)?)?;
-@@ -314,4 +343,25 @@
+@@ -314,4 +346,26 @@
 
      #[test]
 +    fn audit_stream_limits_and_reopened_inputs() -> Result<()> {
@@ -65,6 +68,7 @@
 +        assert_eq!(fs::read_dir(p.join("blobs"))?.count(), 0);
 +        assert!(s.file_blob(ordinary, |w| w.write_all(&[1; BLOCK as usize + 1])).is_err());
 +        for k in ["/system/build.prop", "/system/apex/x.capex", "/odm/apex/y.apex",
++                  "/apex/com.example.runtime@42/apex_manifest.pb",
 +                  "/system/etc/selinux/plat_sepolicy.cil", "/system/etc/vintf/manifest.xml"] {
 +            let h = s.file_blob(k, |w| w.write_all(k.as_bytes()))?.ok_or_else(|| bad("missing hash"))?;
 +            assert_eq!(fs::read(s.blob_path(&h))?, k.as_bytes());

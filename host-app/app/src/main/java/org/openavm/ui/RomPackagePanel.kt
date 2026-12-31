@@ -596,6 +596,12 @@ private fun RomAuditResult(report: PartitionAudit, dismiss: () -> Unit) {
                         Text(stringResource(R.string.rom_audit_apex, report.apex), style = type.titleSmall)
                         if (report.pending > 0) Text(stringResource(R.string.rom_audit_candidates, report.pending),
                             style = type.bodySmall)
+                        when (val count = report.overlappingLibs) {
+                            null -> Text(stringResource(R.string.rom_audit_libs_unknown), style = type.bodySmall)
+                            0 -> Unit
+                            else -> Text(stringResource(R.string.rom_audit_libs_overlap, count),
+                                style = type.bodySmall, color = colors.error)
+                        }
                     }
                 }
                 for ((name, found) in listOf(R.string.rom_audit_policy to report.policy, R.string.rom_audit_vintf to report.vintf)) {

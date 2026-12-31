@@ -69,6 +69,7 @@ pub struct Summary {
     pub entries: usize,
     pub apex: usize,
     pub pending: usize,
+    pub overlapping_libs: Option<usize>,
     pub api: u32,
     pub policy: bool,
     pub vintf: bool,
@@ -77,9 +78,10 @@ pub struct Summary {
 impl Summary {
     pub fn report(&self) -> String {
         format!(
-            "OPENAVM_PARTITIONS_V1 partitions={} erofs={} entries={} apex={} pending={} api={} policy={} vintf={}",
+            "OPENAVM_PARTITIONS_V2 partitions={} erofs={} entries={} apex={} pending={} api={} policy={} vintf={} overlaps={}",
             self.partitions, self.erofs, self.entries, self.apex, self.pending, self.api,
             u8::from(self.policy), u8::from(self.vintf),
+            self.overlapping_libs.map_or_else(|| "na".into(), |n| n.to_string()),
         )
     }
 }
@@ -144,6 +146,54 @@ fn pending_hal(facts: &[facts::ExtraApexFact]) -> Result<BTreeSet<&str>> {
         .filter(|(_, files)| files.len() > 1)
         .flat_map(|(_, files)| files)
         .collect())
+}
+
+// Read the manifests from the payloads that linkerconfig would see. Their
+// namespaces and active set are unknown at import time, so report overlaps
+// without choosing an APEX or declaring a ROM unbootable.
+fn framework_overlaps(store: &Store, modules: &[facts::ApexFact]) -> Result<Option<usize>> {
+    let mut owners = BTreeMap::new();
+    let mut budget = 16 << 20;
+    let mut declarations = 0;
+    for module in modules {
+        if !module.file.starts_with("/system/")
+            && !module.file.starts_with("/system_ext/")
+            && !module.file.starts_with("/product/")
+        {
+            continue;
+        }
+        let path = format!("/apex/{}@{}/apex_manifest.pb", module.name, module.version);
+        let Some(entry) = store.entries.get(&path) else {
+            return Ok(None);
+        };
+        if entry.o != "apex" || entry.t != 'f' || entry.s > (1 << 20) || entry.s > budget {
+            return Ok(None);
+        }
+        budget -= entry.s;
+        let hash = entry
+            .h
+            .as_ref()
+            .ok_or_else(|| bad("missing APEX metadata"))?;
+        let mut file = File::open(store.blob_path(hash))?;
+        let data = read_at(&mut file, 0, entry.s as usize)?;
+        let id = apex::manifest_with_exports(&data, |lib| {
+            declarations += 1;
+            if lib.is_empty() || lib.len() > 255 || declarations > 65535 {
+                return Err(bad("invalid APEX library list"));
+            }
+            let owner = owners.entry(lib.to_vec()).or_insert(Some(&module.name));
+            if *owner != Some(&module.name) {
+                *owner = None;
+            }
+            Ok(())
+        })?;
+        if id.name != module.name || id.version != module.version {
+            return Err(bad("APEX payload identity mismatch"));
+        }
+    }
+    Ok(Some(
+        owners.values().filter(|owner| owner.is_none()).count(),
+    ))
 }
 
 fn system_version(store: &Store) -> Result<(String, u32)> {
@@ -254,6 +304,7 @@ pub fn assemble(
     {
         return Err(bad("duplicate APEX name across partitions"));
     }
+    let overlapping_libs = framework_overlaps(&store, &expanded)?;
     if !audit_only {
         store.finish()?;
     }
@@ -269,6 +320,7 @@ pub fn assemble(
         entries: store.entries.len(),
         apex: expanded.len(),
         pending: pending.len(),
+        overlapping_libs,
         api,
         policy: has_file("/system/etc/selinux/plat_sepolicy.cil"),
         vintf: has_file("/system/etc/vintf/manifest.xml"),
@@ -279,6 +331,43 @@ pub fn assemble(
 mod tests {
     use super::*;
     use appos_unpack::store::Entry;
+
+    #[test]
+    fn count_distinct_framework_exports_by_module() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openavm-exports-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut store = Store::new(
+            &dir,
+            Header {
+                format: STORE_FORMAT,
+                build: "TEST".into(),
+            },
+        )?;
+        let mut modules = Vec::new();
+        for (name, partition, expected) in [
+            ("a", "system", 0),
+            ("b", "vendor", 0),
+            ("c", "system_ext", 1),
+            ("d", "product", 1),
+        ] {
+            let mut data = vec![0x0a, 1, name.as_bytes()[0], 0x10, 1];
+            // Two declarations of one provided library and a required one.
+            data.extend_from_slice(b"\x3a\x04a.so\x3a\x04a.so\x42\x04b.so");
+            let path = format!("/apex/{name}@1/apex_manifest.pb");
+            let mut entry = Entry::new(path, 0o100644, 0, 0, data.len() as u64, "apex")?;
+            entry.h = Some(store.blob(|writer| writer.write_all(&data))?);
+            store.insert(entry)?;
+            modules.push(facts::ApexFact {
+                file: format!("/{partition}/apex/{name}.apex"),
+                name: name.into(),
+                version: 1,
+            });
+            assert_eq!(framework_overlaps(&store, &modules)?, Some(expected));
+        }
+        store.entries.remove("/apex/a@1/apex_manifest.pb");
+        assert_eq!(framework_overlaps(&store, &modules)?, None);
+        fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn bind_all_inputs_before_opening_files() -> Result<()> {

@@ -30,13 +30,13 @@ internal fun auditLimit(available: Long): Long {
 
 internal data class PartitionAudit(
     val partitions: Int, val erofs: Int, val entries: Int, val apex: Int, val pending: Int, val api: Int,
-    val policy: Boolean, val vintf: Boolean,
+    val policy: Boolean, val vintf: Boolean, val overlappingLibs: Int?,
 )
 
 private val receipt = Regex(
-    """OPENAVM_PARTITIONS_V1 partitions=([1-9]) erofs=([0-9]) entries=([1-9][0-9]{0,8}) """ +
+    """OPENAVM_PARTITIONS_V2 partitions=([1-9]) erofs=([0-9]) entries=([1-9][0-9]{0,8}) """ +
         """apex=(0|[1-9][0-9]{0,5}) pending=(0|[1-9][0-9]{0,5}) """ +
-        """api=([1-9][0-9]{0,2}) policy=([01]) vintf=([01])""",
+        """api=([1-9][0-9]{0,2}) policy=([01]) vintf=([01]) overlaps=(na|0|[1-9][0-9]{0,4})""",
 )
 
 // Diagnostics can contain Guest-controlled names. Never copy stdout/stderr
@@ -46,13 +46,15 @@ internal fun readAuditResult(result: GuestOutput, expected: Int): PartitionAudit
     require(result.exitCode == 0) { "无法完整读取系统文件，请检查镜像格式、完整性和可用空间。" }
     val invalid = "系统文件检查结果不完整，请重试。"
     val match = requireNotNull(receipt.matchEntire(result.output.removeSuffix("\n"))) { invalid }
-    val (count, erofs, entries, apex, pending, api, policy, vintf) = match.destructured
+    val (count, erofs, entries, apex, pending, api, policy, vintf, overlaps) = match.destructured
     val report = PartitionAudit(
         count.toInt(), erofs.toInt(), entries.toInt(), apex.toInt(), pending.toInt(), api.toInt(),
-        policy == "1", vintf == "1",
+        policy == "1", vintf == "1", overlaps.toIntOrNull(),
     )
     require(report.partitions == expected && expected <= systemImages.size && report.erofs <= expected &&
-        report.entries >= expected && report.pending != 1 && report.apex + report.pending <= report.entries) { invalid }
+        report.entries >= expected && report.pending != 1 && report.apex + report.pending <= report.entries &&
+        (report.overlappingLibs == null || report.overlappingLibs == 0 ||
+            (report.overlappingLibs <= 65535 && report.apex >= 2))) { invalid }
     return report
 }
 

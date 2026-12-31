@@ -339,7 +339,7 @@ class PreparedRomTest {
         val required = requireNotNull(checked.manifest.extraction.auditRequiredBytes())
         val partial = root.resolve("partial")
         val auditor = PreparedRomStore(root) { if (it == partial) required else MIN_AUDIT_FREE_BYTES }
-        val report = PartitionAudit(2, 1, 20, 3, 0, 37, true, false)
+        val report = PartitionAudit(2, 1, 20, 3, 0, 37, true, false, 0)
         val result = auditor.auditDocument(checked, {}, { read -> runRomIo { read(other) } }) { staged, limit ->
             assertTrue(saved.id != staged.id)
             assertEquals(staged.id, partial.resolve("verified.txt").readLines().first())

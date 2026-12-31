@@ -9,7 +9,7 @@ import org.junit.Test
 import org.openavm.userspace.GuestOutput
 
 class PartitionAuditTest {
-    private val row = "OPENAVM_PARTITIONS_V1 partitions=5 erofs=4 entries=12001 apex=44 pending=2 api=37 policy=1 vintf=0"
+    private val row = "OPENAVM_PARTITIONS_V2 partitions=5 erofs=4 entries=12001 apex=44 pending=2 api=37 policy=1 vintf=0 overlaps=7"
     private val result = GuestOutput(0, "$row\n", false, stderr = "untrusted Guest path")
 
     @Test fun budgetIsBoundedWithoutEvictionOrOverflow() {
@@ -32,11 +32,23 @@ class PartitionAuditTest {
 
     @Test fun onlyTypedFieldsAreShown() {
         val report = readAuditResult(result, 5)
-        assertEquals(PartitionAudit(5, 4, 12001, 44, 2, 37, true, false), report)
+        assertEquals(PartitionAudit(5, 4, 12001, 44, 2, 37, true, false, 7), report)
         assertEquals(report, readAuditResult(result.copy(output = row), 5))
         assertEquals(1, report.partitions - report.erofs)
         assertEquals(0, readAuditResult(result.copy(output = row.replace("pending=2", "pending=0")), 5).pending)
         assertFalse(result.stderr in report.toString())
+    }
+
+    @Test fun distinguishesMissingLibraryMetadataFromNoOverlaps() {
+        fun count(value: String) = readAuditResult(result.copy(output = row.replace("overlaps=7", "overlaps=$value")), 5)
+        assertNull(count("na").overlappingLibs)
+        assertEquals(0, count("0").overlappingLibs)
+        for (invalid in listOf("", "-1", "07", "65536", "module.name")) {
+            assertThrows(IllegalArgumentException::class.java) { count(invalid) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            readAuditResult(result.copy(output = row.replace("apex=44", "apex=1")), 5)
+        }
     }
 
     @Test fun aReceiptCannotOverrideFailedIncompleteOrMismatchedScans() {

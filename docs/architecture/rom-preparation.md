@@ -63,6 +63,14 @@ V2417A 离线复用 DP11 的 AOSP `libvintf`。DP11 对照和上述两套 Androi
 
 另用 `hasAidlInstance` 核对框架侧 KeyMint 5/default。仅移除这份声明的副本仍通过前述矩阵检查，实例查询能区分缺失。图形设备清单声明了分配器和合成器，尚未确认 Gatekeeper、SecureClock 与 SharedSecret 可用。这次检查未加载原厂 Vendor、运行期 APEX、内核或 AVB 数据，不能验证服务注册或启动。
 
+### APEX 原生库与启动依赖
+
+分区检查回执 `OPENAVM_PARTITIONS_V2` 的 `overlaps` 统计由两个或更多不同 APEX 模块声明提供的原生库名数。只检查 system、system_ext 和 product 中的模块，核对载荷内清单的名称与版本。同名模块的重复声明只计一次。清单不可用或超出读取预算时报告 `na`，不能当作零。此提示不会选择模块或改变启动条件。
+
+六分区 Android 17 样本中，两套 ART 声明了相同的 7 个库，DP11 对照为 0。在 V2417A 上用 DP11 的 AOSP 工具和临时目录模拟激活列表。把两套 ART 同时列为活动模块时，`linkerconfig` 因 `libandroidio.so` 冲突退出。各自单独列入时都生成 19 份配置，DP11 生成 20 份。严格模式在对照和样本上均报告缺失 `libdexfiled.so`。实际启用哪套 ART 仍需确认。
+
+仅列入主 ART 时，`derive_classpath` 生成的 94 个不同 JAR 路径都能解析，其中 10 个在 system_ext。对 20 个关键 ELF 文件检查直接依赖与 16 KiB 对齐均通过，严格符号检查通过 19 个。`libart.so` 要求的两个带版本 zlib 符号只有同名全局导出，DP11 对照也有该差异。上述结果不能证明运行时链接成功或已进入桌面。
+
 ## 可复验的样本
 
 使用现有 Python 3.11+ 在仓库根目录运行 `python scripts/ota-fixture.py`，文件保存在忽略的 `target/v2417a-native/ota-check`。通过系统文件选择器选取，保持原件。合成包不含有效厂商签名，禁止用于刷机。
