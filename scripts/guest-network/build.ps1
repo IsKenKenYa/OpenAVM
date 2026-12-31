@@ -23,7 +23,8 @@ Invoke-NetworkBuildTool javac @('--release','8','-encoding','UTF-8','-classpath'
     '-d',"$out\classes","$PSScriptRoot\MainActivity.java")
 Invoke-NetworkBuildTool java @('-cp',"$tools\lib\d8.jar",'com.android.tools.r8.D8',
     '--min-api','34','--lib',$platform,'--output',$out,
-    "$out\classes\org\openavm\guestnetwork\MainActivity.class")
+    "$out\classes\org\openavm\guestnetwork\MainActivity.class",
+    "$out\classes\org\openavm\guestnetwork\MainActivity`$DnsCheck.class")
 Invoke-NetworkBuildTool "$tools\aapt2.exe" @('link','--manifest',"$PSScriptRoot\AndroidManifest.xml",
     '-I',$platform,'-o',"$out\unsigned.apk")
 Invoke-NetworkBuildTool jar @('--update','--no-manifest','--date=2000-01-01T00:00:00Z',
