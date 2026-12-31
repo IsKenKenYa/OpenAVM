@@ -76,10 +76,38 @@ internal enum class AppOsFrameCap(val fps: Int, val code: Char?) {
         else -> minOf(fps.toFloat(), peak)
     }
 
+    fun retryRate(peak: Float, sameResolution: List<Float>): Float {
+        if (this != DISPLAY || !peak.isFinite()) return 0f
+        return sameResolution.filter {
+            it.isFinite() && kotlin.math.round(it) >= 120f && kotlin.math.round(it) < kotlin.math.round(peak)
+        }.maxOrNull() ?: 0f
+    }
+
     fun label(peak: Float): String = when {
         this != DISPLAY -> "$fps FPS"
         peak > 0 -> "跟随屏幕 · ${kotlin.math.round(peak).toInt()} Hz"
         else -> "跟随屏幕"
+    }
+}
+
+// These are producer counters from the existing graphics status poll, not presented frames.
+internal data class DesktopPosts(val atMs: Long, val swaps: Long, val posts: Long)
+
+/** Some hosts ignore a peak request above their current policy ceiling. */
+internal class PeakRateTrial(private val startedMs: Long) {
+    private var previous: DesktopPosts? = null
+    private var busyMs = 0L
+
+    fun ready(sample: DesktopPosts, appHz: Int): Boolean {
+        val last = previous
+        previous = sample
+        if (last == null) return false
+        val elapsed = sample.atMs - last.atMs
+        // A static screen, paused polling, or a counter reset breaks the streak.
+        val busy = elapsed in 1..500 && appHz in 1..119 && last.swaps >= 0 && last.posts >= 0 &&
+            minOf(sample.swaps - last.swaps, sample.posts - last.posts) >= 120 * elapsed / 1000.0
+        busyMs = if (busy) busyMs + elapsed else 0L
+        return sample.atMs - startedMs >= 6_000 && busyMs >= 3_000
     }
 }
 

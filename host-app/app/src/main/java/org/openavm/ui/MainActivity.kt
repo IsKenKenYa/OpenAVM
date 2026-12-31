@@ -272,11 +272,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     val display = hostView.display
     val configuration = LocalConfiguration.current
     val mode = display?.mode
-    val peakMode = remember(display, mode, configuration) {
-        if (mode == null) null else display.supportedModes
+    val sameResolution = remember(display, mode, configuration) {
+        if (mode == null) emptyList() else display.supportedModes
             .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
-            .maxByOrNull { it.refreshRate } ?: mode
     }
+    val peakMode = sameResolution.maxByOrNull { it.refreshRate } ?: mode
     val peakHz = peakMode?.refreshRate ?: 0f
     var displaySettings by remember { mutableStateOf<SharedPreferences?>(null) }
     var startFullscreen by remember { mutableStateOf(false) }
@@ -301,9 +301,16 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         else -> AppOsGpuDisplay.fitted(screen, hz)
     }?.copy(vulkan = guestVulkan)
     guestFrame?.let { frame ->
+        // Starting a session clears the one-shot GPU switches. Only the running
+        // session's direct surface frame (no bitmap) identifies a GPU desktop.
+        val retryRate = if (frame.bitmap == null && mode != null) {
+            val seamless = mode.alternativeRefreshRates
+            chosenCap.retryRate(peakHz, sameResolution.map { it.refreshRate }
+                .filter { hz -> hz == mode.refreshRate || seamless.any { it == hz } })
+        } else 0f
         GuestPreview(frame, guestInput, androidx.lifecycle.compose.LocalLifecycleOwner.current, installStatus,
             rate, startFullscreen && installStatus == null,
-            peakModeId = peakDisplayVote(rate, peakHz, peakMode?.modeId ?: 0)) {
+            peakModeId = peakDisplayVote(rate, peakHz, peakMode?.modeId ?: 0), retryRate = retryRate) {
             activeSession?.requestStop() ?: guestCheck?.cancel()
         }
     }

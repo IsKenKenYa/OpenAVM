@@ -288,6 +288,7 @@ internal class AppOsInput(
     internal class Attachment(val surface: Surface)
     private val attachments = MutableStateFlow<Attachment?>(null)
     internal val displaySurfaces = attachments.asStateFlow()
+    internal val desktopPosts = MutableStateFlow<DesktopPosts?>(null)
     internal val displaySurface: Attachment? get() = attachments.value
 
     fun attachSurface(surface: Surface): AutoCloseable {

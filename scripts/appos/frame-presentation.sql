@@ -34,12 +34,14 @@ WITH windows AS (
   SELECT f.layer_name, f.frame_number, f.name, f.ts + f.dur AS t
   FROM gpu_track g JOIN frame_slice f ON f.track_id=g.id
   WHERE g.scope='graphics_frame_event' AND f.dur>=0
-    AND f.name IN ('Queue','PresentFenceSignaled')
+    AND f.name IN ('Queue','Latch','PresentFenceSignaled')
     AND ((instr(f.layer_name,'SurfaceView')>0 AND instr(f.layer_name,'org.openavm/')>0)
          OR instr(f.layer_name,'org.openavm.guestsmoke/org.openavm.guestsmoke.MainActivity')>0)
 ), per_frame AS (
   SELECT layer_name,frame_number,
     min(t) FILTER (WHERE name='Queue') AS queued,
+    CASE WHEN count(*) FILTER (WHERE name='Latch')=1
+         THEN min(t) FILTER (WHERE name='Latch') END AS latched,
     min(t) FILTER (WHERE name='PresentFenceSignaled') AS shown,
     count(*) FILTER (WHERE name='PresentFenceSignaled') AS reports,
     count(*) FILTER (WHERE name='Queue') AS submissions
@@ -59,14 +61,42 @@ WITH windows AS (
   FROM classified GROUP BY sample,layer_name
 ), moments AS (
   SELECT sample,layer_name,shown,count(*) AS ids,
-    lag(shown) OVER (PARTITION BY sample,layer_name ORDER BY shown) AS prev
+    lag(shown) OVER timeline AS prev, min(frame_number) AS frame_id,
+    min(frame_number)-lag(min(frame_number)) OVER timeline AS id_step,
+    shown-min(queued) AS queue_to_present,
+    -- Keep all presentations when a device omits or duplicates Latch.
+    -- Only split latency for a single, ordered triple from the same ID.
+    CASE WHEN count(*)=1 AND min(latched) BETWEEN min(queued) AND shown
+         THEN min(latched)-min(queued) END AS queue_to_latch,
+    CASE WHEN count(*)=1 AND min(latched) BETWEEN min(queued) AND shown
+         THEN shown-min(latched) END AS latch_to_present
   FROM classified WHERE p AND paired GROUP BY sample,layer_name,shown
+  WINDOW timeline AS (PARTITION BY sample,layer_name ORDER BY shown)
 ), totals AS (
   SELECT sample,layer_name,count(*) AS distinct_moments,sum(ids-1) AS simultaneous,
     round(percentile((shown-prev)/1e6,50),3) AS p50_ms,
     round(percentile((shown-prev)/1e6,95),3) AS p95_ms,
-    round(percentile((shown-prev)/1e6,99),3) AS p99_ms,round(max(shown-prev)/1e6,3) AS max_gap_ms
+    round(percentile((shown-prev)/1e6,99),3) AS p99_ms,round(max(shown-prev)/1e6,3) AS max_gap_ms,
+    count(*) FILTER (WHERE shown-prev>12000000) AS gaps_over_12ms
   FROM moments GROUP BY sample,layer_name
+), continuity AS (
+  -- IDs can skip even when the panel presents on every refresh. Their span
+  -- is diagnostic only. Never use it as a presented, rendered or dropped count.
+  -- A shared timestamp or a backwards step makes the sequence ambiguous.
+  SELECT sample,layer_name,max(frame_id)-min(frame_id)+1 AS frame_id_span,
+    count(*) FILTER (WHERE id_step=1) AS id_step_1,
+    count(*) FILTER (WHERE id_step=2) AS id_step_2,
+    count(*) FILTER (WHERE id_step=3) AS id_step_3,
+    max(id_step) AS max_id_step,
+    round(percentile(queue_to_present/1e6,50),3) AS queue_to_present_p50_ms,
+    round(percentile(queue_to_present/1e6,95),3) AS queue_to_present_p95_ms,
+    count(queue_to_latch) AS matched_latches,
+    round(percentile(queue_to_latch/1e6,50),3) AS queue_to_latch_p50_ms,
+    round(percentile(latch_to_present/1e6,50),3) AS latch_to_present_p50_ms
+  FROM moments JOIN counts USING(sample,layer_name)
+  WHERE unpaired=0 AND repeated_presents=0 AND repeated_queues=0
+  GROUP BY sample,layer_name
+  HAVING max(ids)=1 AND coalesce(min(id_step),1)>0
 ), active AS (
   SELECT *,count(*) OVER (PARTITION BY sample) AS active_layers,
     CASE WHEN instr(layer_name,'org.openavm.guestsmoke/')>0 THEN 'host' ELSE 'guest' END AS route
@@ -85,9 +115,13 @@ SELECT enough,aligned,warnings,parser_info,coalesce(active_layers,0) AS active_l
               AND warnings=0 AND active_layers=1
               AND unpaired=0 AND repeated_presents=0 AND repeated_queues=0
          THEN round(distinct_moments/((hi-lo)*1e-9),3) END AS present_instants_s,
-    p50_ms,p95_ms,p99_ms,max_gap_ms,sample,route
+    p50_ms,p95_ms,p99_ms,max_gap_ms,sample,route,
+    frame_id_span,id_step_1,id_step_2,id_step_3,max_id_step,
+    queue_to_present_p50_ms,queue_to_present_p95_ms,gaps_over_12ms,
+    matched_latches,queue_to_latch_p50_ms,latch_to_present_p50_ms
 FROM windows CROSS JOIN (SELECT enough,aligned FROM openavm_window) CROSS JOIN stats_check
 LEFT JOIN active USING(sample) LEFT JOIN totals USING(sample,layer_name)
+LEFT JOIN continuity USING(sample,layer_name)
 WHERE sample='steady' OR route IS NOT 'host'
 ORDER BY sample,route;
 
@@ -114,6 +148,7 @@ FROM selected CROSS JOIN expected
 WHERE k IN ('sessions','composes','compose_posts','compose_post_fails','native_swaps',
             'native_swap_fails','ahb_import','ahb_fallback','display_reads','buffer_reads',
             'read_pixels','gl_read_bytes','gl_read_565','gl_read_repacks','gl_read_us',
+            'ahb_read_bytes','ahb_read_us','ahb_read_fails',
             'vk_shared','vk_unshared','vk_to_gl_bytes','gl_to_vk_bytes',
             'vk_blocks','vk_maps','vk_map_errors','vk_linear_in','vk_linear_out',
             'vk_native_releases','vk_staged_releases','vk_staged_bytes',

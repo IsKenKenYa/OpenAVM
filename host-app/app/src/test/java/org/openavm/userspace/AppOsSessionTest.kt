@@ -69,6 +69,41 @@ class AppOsSessionTest {
         assertEquals(90f, AppOsFrameCap.FPS165.windowRate(90f), 0f)
     }
 
+    @Test fun onlyFollowModeCanRetryAHighRateBelowThePeak() {
+        val rates = listOf(144.00002f, 60f, 120.00001f, 90f, 144f)
+        assertEquals(120.00001f, AppOsFrameCap.DISPLAY.retryRate(144.00002f, rates), 0f)
+        assertEquals(144.00002f, AppOsFrameCap.DISPLAY.retryRate(165f, rates), 0f)
+        assertEquals(0f, AppOsFrameCap.DISPLAY.retryRate(120f, rates), 0f)
+        assertEquals(0f, AppOsFrameCap.DISPLAY.retryRate(144f, listOf(90f, 60f)), 0f)
+        for (fixed in AppOsFrameCap.entries.filterNot { it == AppOsFrameCap.DISPLAY }) {
+            assertEquals(0f, fixed.retryRate(144f, rates), 0f)
+        }
+    }
+
+    @Test fun peakVoteGetsTimeAndRequiresSustainedPostsAboveTheAppRate() {
+        val trial = PeakRateTrial(0)
+        fun busy(i: Long) = DesktopPosts(i * 250, i * 35, i * 36)
+        for (i in 0L..23L) assertEquals(false, trial.ready(busy(i), 60))
+        assertEquals(true, trial.ready(busy(24), 60))
+
+        for (hz in listOf(0, 60, 120, 144)) {
+            val idle = PeakRateTrial(0)
+            for (i in 0L..40L) {
+                val sample = if (hz == 60) busy(i).copy(posts = i * 25) else busy(i)
+                assertEquals(false, idle.ready(sample, hz))
+            }
+        }
+    }
+
+    @Test fun lostSamplesAndCounterResetsBreakTheHighRateStreak() {
+        val trial = PeakRateTrial(0)
+        fun poll(i: Long, frame: Long) = trial.ready(DesktopPosts(i * 250, frame, frame), 60)
+        for (i in 13L..23L) assertEquals(false, poll(i, i * 35))
+        assertEquals(false, poll(27, 27 * 35))
+        for (i in 28L..39L) assertEquals(false, poll(i, (i - 28) * 35))
+        assertEquals(true, poll(40, 12 * 35))
+    }
+
     @Test fun adaptiveScreenCodeAndTrimFlagAreIndependent() {
         val token = "0123456789abcdef".repeat(2)
         for (screen in AppOsScreen.entries.filterNot { it == AppOsScreen.LEGACY }) {

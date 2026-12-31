@@ -44,6 +44,16 @@ class AppOsGfxTest {
         assertTrue(report.contains("gl_to_vk_bytes=unknown"))
     }
 
+    @Test fun mappedSnapshotReadsDoNotDisappearWhenGlReadsAreZero() {
+        val before = JSONObject().put("gl_read_bytes", 0).put("ahb_read_bytes", 120L)
+            .put("ahb_read_us", 30).put("ahb_read_fails", 1)
+        val after = JSONObject().put("gl_read_bytes", 0).put("ahb_read_bytes", 1_764_120L)
+            .put("ahb_read_us", 605).put("ahb_read_fails", 1)
+        val report = after.gfxReport(before, 144, true)
+        assertTrue(report.contains("gl_read_bytes=0 "))
+        assertTrue(report.contains("ahb_read_bytes=1764000 ahb_read_us=575 ahb_read_fails=0 "))
+    }
+
     @Test fun hwuiCanSubmitImportedColorBuffersWithoutWsiOrReadback() {
         val counters = listOf(
             "vk_submits", "vk_cb_imports", "vk_cb_releases", "vk_cb_wait_us",

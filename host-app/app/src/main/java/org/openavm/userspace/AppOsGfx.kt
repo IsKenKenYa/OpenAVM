@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.RemoteException
+import android.os.SystemClock
 import android.os.Trace
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -88,6 +89,7 @@ private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "dma
     "composes", "compose_posts", "compose_post_fails", "scan_broken", "inputs", "input_drops",
     "buffer_reads", "display_reads", "read_pixels",
     "gl_read_bytes", "gl_read_565", "gl_read_repacks", "gl_read_us",
+    "ahb_read_bytes", "ahb_read_us", "ahb_read_fails",
     "native_swaps", "native_swap_fails",
     "native_swap_us", "egl_lock_us", "ahb_import", "ahb_fallback",
     "vk_shared", "vk_unshared", "vk_to_gl_bytes", "gl_to_vk_bytes",
@@ -175,6 +177,12 @@ internal suspend fun <T> withAppOsGfx(
                 delay(250)
                 val sample = status()
                 sample.traceDesktop(initial)
+                if (input.desktopPosts.subscriptionCount.value > 0) {
+                    input.desktopPosts.value = DesktopPosts(
+                        SystemClock.elapsedRealtime(), sample.optLong("native_swaps", -1),
+                        sample.optLong("compose_posts", -1),
+                    )
+                }
                 if (sample.newDesktopPost(initial)) session.streamFrame()
             }
         }

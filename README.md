@@ -4,7 +4,7 @@ OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手
 
 ## 目前能做什么
 
-包含 [AppOS 原生运行时](docs/architecture/native-arm64.md#appos-运行环境构建)的 Debug 版已在 4 KiB 页设备上启动 Android 17 DP11 GSI，进入 Launcher3 桌面，安装并运行样例 APK。普通 Release 包不含该实验运行时。可选的 [GPU 桌面](docs/architecture/appos-graphics.md#goldfish-桌面实验)支持 GLES。PPG-AN00 和 V2417A 还验证了实验性的 Ranchu Vulkan 界面与应用渲染，需自行准备对应的本地组件。切换任务仍会读取缩略图。实际帧率和性能限制见[同机对照](docs/architecture/reuse-and-refresh.md#ranchu-vulkan-双机验证)。其他镜像、16 KiB 页设备和长期稳定性仍待验证。
+包含 [AppOS 原生运行时](docs/architecture/native-arm64.md#appos-运行环境构建)的 Debug 版已在 4 KiB 页设备上启动 Android 17 DP11 GSI，进入 Launcher3 桌面，安装并运行样例 APK。普通 Release 包不含该实验运行时。可选的 [GPU 桌面](docs/architecture/appos-graphics.md#goldfish-桌面实验)支持 GLES。PPG-AN00 和 V2417A 还验证了实验性的 Ranchu Vulkan 界面、应用渲染与系统合成，需自行准备对应的本地组件。切换任务仍会读取缩略图。实际帧率和性能限制见[同机对照](docs/architecture/reuse-and-refresh.md#ranchu-vulkan-双机验证)。其他镜像、16 KiB 页设备和长期稳定性仍待验证。
 
 [功能与限制](docs/architecture/feature-map.md) · [兼容性与验收](docs/architecture/compatibility.md) · [图形与性能](docs/architecture/reuse-and-refresh.md)
 
@@ -14,8 +14,8 @@ OpenAVM 是一款实验性的 Android 虚拟机，目标是在 ARM64 Android 手
 
 1. **准备镜像**　按[原生运行时构建说明](docs/architecture/native-arm64.md#appos-运行环境构建)准备调试包和所需组件，预留至少 5 GiB 暂存空间。在「系统」中点「选择 GSI 镜像」，用系统文件选择器打开受支持的 ARM64 ext4 GSI。请只使用有权使用的镜像和可信应用。
 2. **启动系统**　导入后点「在首页使用此 GSI」，再点「启动系统」，保持 OpenAVM 在前台。上滑解锁，再上滑打开应用抽屉。底栏提供返回、主页和最近任务。点「停止」结束会话。
-3. **安装应用**　停止系统后点「安装应用」，选取单个 APK，核对实例、包名和摘要，点「启动并安装」。进入桌面后从抽屉打开应用。当前隔离仍在实验阶段，请勿在虚拟机中存放敏感数据。
-4. **调整显示**　在「设置」中对照手机屏幕与虚拟系统的渲染分辨率，选择屏幕适配和帧率上限。打开「全屏启动」后，普通启动会隐藏宿主控制栏与系统栏。运行中也可点顶部的全屏按钮，用宿主返回手势或返回键恢复控制栏。屏幕熄灭时，恢复控制栏后点「唤醒」并上滑解锁。
+3. **安装应用**　停止系统后点「安装应用」，选取单个 APK，核对实例、包名、版本和摘要。识别到已安装的应用时，确认页会提示升级、同版覆盖或可能被拒绝的降级。点「启动并安装」。进入桌面后从抽屉打开应用。当前隔离仍在实验阶段，请勿在虚拟机中存放敏感数据。
+4. **调整显示**　在「设置」中对照手机屏幕与虚拟系统的渲染分辨率，选择屏幕适配和帧率上限。GPU 桌面选择「跟随屏幕」时优先请求最高档。若系统限制了应用刷新率，持续运动时会尝试可用的次高档。手动限帧设置保持不变。打开「全屏启动」后，普通启动会隐藏宿主控制栏与系统栏。运行中也可点顶部的全屏按钮，用宿主返回手势或返回键恢复控制栏。屏幕熄灭时，恢复控制栏后点「唤醒」并上滑解锁。
 
 开启「适应手机屏幕」与「全屏启动」时，GPU 桌面按当前窗口比例选择渲染尺寸。软件桌面使用最接近的固定尺寸。运行中切换全屏保留原有分辨率，比例不同时会留边。安装应用时先显示安装状态。系统决定实际刷新率，画面流畅度还取决于 Guest 出帧和宿主呈现。
 
