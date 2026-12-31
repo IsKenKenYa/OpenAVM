@@ -14,6 +14,9 @@ struct queue_report {
     // Optional extra check for the test APK, using the same queue and device.
     const char *(*check_buffer)(VkPhysicalDevice, VkDevice, uint32_t, VkQueue);
     const char *buffer;
+    // Opt in only after checking the device's SYNC_FD export capability.
+    const char *(*check_sync)(VkDevice, VkQueue);
+    const char *sync;
 };
 
 /* Only inspect the first physical device. Never log its identity or handles. */
@@ -43,10 +46,13 @@ static int inspect_queue(VkPhysicalDevice physical, struct queue_report *report)
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
+    const char *sync_ext = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
     const VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
+        .enabledExtensionCount = report->check_sync ? 1 : 0,
+        .ppEnabledExtensionNames = report->check_sync ? &sync_ext : NULL,
     };
     VkDevice device = VK_NULL_HANDLE;
     report->create = vkCreateDevice(physical, &device_info, NULL, &device);
@@ -59,6 +65,7 @@ static int inspect_queue(VkPhysicalDevice physical, struct queue_report *report)
         report->readback = check_readback(physical, device, index, queue);
         if (report->check_buffer)
             report->buffer = report->check_buffer(physical, device, index, queue);
+        if (report->check_sync) report->sync = report->check_sync(device, queue);
     }
     vkDestroyDevice(device, NULL);
     return 1;

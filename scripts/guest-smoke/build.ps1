@@ -29,7 +29,7 @@ Invoke-SmokeTool java @('-cp',"$tools\lib\d8.jar",'com.android.tools.r8.D8',
 Invoke-SmokeTool $clang @('--target=aarch64-linux-android34','-std=c11','-O2','-fPIC','-shared',
     '-Wall','-Wextra','-Werror','-D_FORTIFY_SOURCE=2','-fstack-protector-strong',
     '-Wl,-z,max-page-size=16384,-z,relro,-z,now,--strip-all','-Wl,-soname,libsmokevk.so',
-    "$PSScriptRoot\vulkan.c",'-lvulkan','-o',"$out\libsmokevk.so")
+    "$PSScriptRoot\vulkan.c",'-lvulkan','-lsync','-o',"$out\libsmokevk.so")
 Invoke-SmokeTool "$tools\aapt2.exe" @('link','--manifest',"$PSScriptRoot\AndroidManifest.xml",
     '-I',$platform,'-o',"$out\unsigned.apk")
 

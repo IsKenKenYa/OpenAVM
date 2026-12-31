@@ -58,7 +58,6 @@ static const char *check_buffer(VkPhysicalDevice physical, VkDevice device,
     VkCommandBuffer cmd;
     const VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     status = "record";
     if (vkAllocateCommandBuffers(device, &cai, &cmd) != VK_SUCCESS ||
@@ -77,24 +76,22 @@ static const char *check_buffer(VkPhysicalDevice physical, VkDevice device,
     status = "map";
     if (vkMapMemory(device, memory, 0, info.size, 0, &mapped) != VK_SUCCESS) goto done;
     uint32_t *data = mapped;
-    for (uint32_t i = 0; i < COPY_BYTES / sizeof(uint32_t); ++i) data[i] = i * 2654435761u + 1u;
-    memset((uint8_t *)mapped + COPY_BYTES, 0, COPY_BYTES);
-    const VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
-    };
-    status = "submit";
-    if (vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS) {
-        status = "wait";
-        if (vkDeviceWaitIdle(device) == VK_SUCCESS) {
-            status = "ok";
-            for (uint32_t i = 0; i < COPY_BYTES / sizeof(uint32_t); ++i) {
-                if (data[COPY_BYTES / sizeof(uint32_t) + i] != i * 2654435761u + 1u) {
-                    status = "mismatch";
-                    break;
-                }
+    // Reuse one recorded command buffer with distinguishable input patterns.
+    const uint32_t words = COPY_BYTES / sizeof(uint32_t);
+    for (uint32_t pass = 1; pass <= 2; ++pass) {
+        for (uint32_t i = 0; i < words; ++i) data[i] = i * 2654435761u + pass;
+        memset(data + words, 0, COPY_BYTES);
+        status = submit_with_fence(device, queue, cmd);
+        if (status) break;
+        for (uint32_t i = 0; i < words; ++i) {
+            if (data[words + i] != i * 2654435761u + pass) {
+                status = "mismatch";
+                break;
             }
         }
+        if (status) break;
     }
+    if (!status) status = "ok";
     vkUnmapMemory(device, memory);
 done:
     if (pool) vkDestroyCommandPool(device, pool, NULL);

@@ -9,6 +9,27 @@
 
 enum { SIDE = 4, ROW_BYTES = SIDE * 4 };
 
+// Read only after the fence for this submission. A device-wide wait here
+// would hide a renderer that defers mapped image writes until queue idle.
+static const char *submit_with_fence(VkDevice device, VkQueue queue, VkCommandBuffer cmd) {
+    const VkFenceCreateInfo create = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+    if (vkCreateFence(device, &create, NULL, &fence) != VK_SUCCESS) return "resource";
+    const VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+    };
+    const char *error = NULL;
+    if (vkQueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) {
+        error = "submit";
+    } else if (vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+        error = "wait";
+        // Only drain on failure so the caller can safely release its resources.
+        (void)vkDeviceWaitIdle(device);
+    }
+    vkDestroyFence(device, fence, NULL);
+    return error;
+}
+
 static const char *clear_image(VkDevice device, VkCommandPool pool, VkImage image, VkQueue queue) {
     const VkCommandBufferAllocateInfo alloc = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -39,13 +60,7 @@ static const char *clear_image(VkDevice device, VkCommandPool pool, VkImage imag
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return "record";
-    const VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
-    };
-    if (vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) return "submit";
-    // The enclosing process deadline bounds the wait. This device has only this queue.
-    if (vkDeviceWaitIdle(device) != VK_SUCCESS) return "wait";
-    return NULL;
+    return submit_with_fence(device, queue, cmd);
 }
 
 static const char *read_pixels(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize bytes) {

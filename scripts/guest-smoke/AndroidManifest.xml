@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.openavm.guestsmoke"
-    android:versionCode="6"
-    android:versionName="1.5">
+    android:versionCode="8"
+    android:versionName="1.7">
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="37" />
     <application android:label="OpenAVM Guest"
         android:allowBackup="false"
