@@ -4,6 +4,8 @@ package org.openavm.ui
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.Window
@@ -47,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -110,6 +113,42 @@ private fun GuestControl(
     }
 }
 
+// Only the visible toolbar subscribes. Never pace the guest or recreate its surface
+// from a rate reported by the OS, which may drop temporarily on a static screen.
+@Composable
+private fun HostDisplayRate() {
+    val view = LocalView.current
+    val display = view.display ?: return
+    val manager = remember(view) { view.context.getSystemService(DisplayManager::class.java) } ?: return
+    var hz by remember(display) { mutableIntStateOf(reportedHz(display.refreshRate)) }
+    DisposableEffect(manager, display) {
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayChanged(id: Int) {
+                if (id == display.displayId) hz = reportedHz(display.refreshRate)
+            }
+            override fun onDisplayAdded(id: Int) = Unit
+            override fun onDisplayRemoved(id: Int) {
+                if (id == display.displayId) hz = 0
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 36) {
+            manager.registerDisplayListener(view.context.mainExecutor,
+                DisplayManager.EVENT_TYPE_DISPLAY_REFRESH_RATE or DisplayManager.EVENT_TYPE_DISPLAY_REMOVED,
+                listener)
+        } else {
+            manager.registerDisplayListener(listener, null)
+        }
+        listener.onDisplayChanged(display.displayId)
+        onDispose { manager.unregisterDisplayListener(listener) }
+    }
+    if (hz > 0) Text(stringResource(R.string.start_display_current_hz, hz),
+        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1)
+}
+
+internal fun reportedHz(rate: Float): Int =
+    if (rate.isFinite() && rate > 0f) kotlin.math.round(rate).toInt() else 0
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun GuestControls(
@@ -132,7 +171,10 @@ internal fun GuestControls(
                 BoxWithConstraints(Modifier.weight(1f)) {
                     val title = stringResource(R.string.start_android)
                     if (maxWidth >= 96.dp * LocalDensity.current.fontScale) {
-                        Text(title, style = MaterialTheme.typography.titleMediumEmphasized)
+                        Column {
+                            Text(title, style = MaterialTheme.typography.titleMediumEmphasized)
+                            HostDisplayRate()
+                        }
                     } else {
                         Icon(painterResource(R.drawable.ic_phone), title)
                     }

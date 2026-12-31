@@ -55,7 +55,8 @@
 
     <string name="start_fit">Fit phone screen</string>
     <string name="start_rate">Frame rate limit</string>
-    <string name="start_rate_help">Match display requests the highest refresh rate at the current resolution. A fixed setting caps frame delivery. Actual rates depend on the system and apps.</string>
+    <string name="start_rate_help">Match display requests the highest rate at this resolution. A fixed rate limits frame delivery. The toolbar shows the refresh rate reported by Android, which can differ from game FPS. If it stays low during motion, check your phone’s high refresh rate and battery settings for OpenAVM.</string>
+    <string name="start_display_current_hz">Display %1$d\u00A0Hz</string>
     <string name="start_rate_auto">Match display</string>
     <string name="start_rate_hz">Match display · %1$d\u00A0Hz</string>
     <string name="start_rate_fps">%1$d\u00A0FPS</string>

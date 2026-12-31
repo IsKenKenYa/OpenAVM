@@ -55,7 +55,8 @@
 
     <string name="start_fit">适应手机屏幕</string>
     <string name="start_rate">帧率上限</string>
-    <string name="start_rate_help">跟随屏幕会请求当前分辨率的最高刷新率。固定档限制传输帧率。实际帧率取决于系统和应用。</string>
+    <string name="start_rate_help">跟随屏幕会请求当前分辨率的最高刷新率。固定档限制传输帧率。工具栏显示手机系统报告的刷新率，游戏实际帧率可能不同。若画面运动时刷新率仍偏低，可检查手机对 OpenAVM 的高刷和省电设置。</string>
+    <string name="start_display_current_hz">屏幕 %1$d\u00A0Hz</string>
     <string name="start_rate_auto">跟随屏幕</string>
     <string name="start_rate_hz">跟随屏幕 · %1$d\u00A0Hz</string>
     <string name="start_rate_fps">%1$d\u00A0FPS</string>

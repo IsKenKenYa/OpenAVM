@@ -25,4 +25,12 @@ class HomeNavigationTest {
         assertEquals(AppOsFrameCap.FPS144, AppOsFrameCap.entries.last { it.availableAt(143.94f) })
         assertEquals(AppOsFrameCap.FPS165, AppOsFrameCap.entries.last { it.availableAt(165f) })
     }
+
+    @Test fun liveRateReflectsTheSystemReportEvenOnAFasterPanel() {
+        assertEquals(60, reportedHz(59.94f))
+        assertEquals(144, reportedHz(144.00002f))
+        for (missing in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(0, reportedHz(missing))
+        }
+    }
 }
