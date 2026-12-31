@@ -6,10 +6,10 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class GuestInstallTest {
-    private val apk = GuestApk("org.example.test", "42", APK_LIMIT, "d".repeat(64), "f".repeat(32))
+    private val apk = GuestApk("org.example.test", 42, APK_LIMIT, "d".repeat(64), "f".repeat(32), AppOsSource.Gsi)
 
     @Test fun requestBodyIsBoundedAsciiAndExcludesApkMetadata() {
-        val data = guestInstallTicket(apk.copy(packageName = "bad;\n", version = "invalid file name"))
+        val data = guestInstallTicket(apk.copy(packageName = "bad;\n", versionName = "invalid file name"))
         assertEquals("${apk.token} 134217728 ${apk.sha256}", data.toString(Charsets.US_ASCII))
         assertEquals(107, data.size)
     }

@@ -24,10 +24,41 @@ private val apkDigest = Regex("""[0-9a-fA-F]{64}""")
  * predate this boot. The caller must check this run's install receipt separately.
  */
 internal fun verifyGuestApkInstalled(dataRoot: File, packageName: String, size: Long, sha256: String): Boolean {
-    if (size !in 1L..APK_LIMIT || !apkDigest.matches(sha256) ||
-        packageName.length !in 3..223 || !apkName.matches(packageName)
-    ) return false
+    if (size !in 1L..APK_LIMIT || !apkDigest.matches(sha256)) return false
+    return withRegisteredBase(dataRoot, packageName) { apk ->
+        regularFileMatches(apk, size..size) { input, bytes ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            var remaining = bytes
+            while (remaining > 0) {
+                val read = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                if (read <= 0) return@regularFileMatches false
+                digest.update(buffer, 0, read)
+                remaining -= read
+            }
+            digest.digest().toHexString().equals(sha256, ignoreCase = true)
+        }
+    }
+}
 
+// Optional hint only. Read the installed manifest without hashing a second
+// APK. Android's PackageInstaller still decides update and signing policy.
+internal fun installedGuestVersion(
+    dataRoot: File, packageName: String, readManifest: (File) -> Pair<String, Long>?,
+): Long? {
+    var version: Long? = null
+    val known = withRegisteredBase(dataRoot, packageName) { apk ->
+        stableRegularFile(apk, 1L..APK_LIMIT) {
+            val (name, code) = readManifest(apk.toFile()) ?: return@stableRegularFile false
+            version = code
+            name == packageName && code >= 0
+        }
+    }
+    return if (known) version else null
+}
+
+private inline fun withRegisteredBase(dataRoot: File, packageName: String, check: (Path) -> Boolean): Boolean {
+    if (packageName.length !in 3..223 || !apkName.matches(packageName)) return false
     return try {
         val root = dataRoot.toPath()
         if (!root.isAbsolute || root != root.normalize()) return false
@@ -54,19 +85,7 @@ internal fun verifyGuestApkInstalled(dataRoot: File, packageName: String, size: 
             uid.all { it in '0'..'9' } && uid.toIntOrNull() != null
         }
         if (!registered) return false
-        val apk = installedBase(app, packageName) ?: return false
-        regularFileMatches(apk, size..size) { input, bytes ->
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(64 * 1024)
-            var remaining = bytes
-            while (remaining > 0) {
-                val read = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                if (read <= 0) return@regularFileMatches false
-                digest.update(buffer, 0, read)
-                remaining -= read
-            }
-            digest.digest().toHexString().equals(sha256, ignoreCase = true)
-        }
+        check(installedBase(app, packageName) ?: return false)
     } catch (_: IOException) {
         false
     } catch (_: InvalidPathException) {
@@ -106,15 +125,19 @@ private fun installedBase(app: Path, packageName: String): Path? {
     return selected
 }
 
-private inline fun regularFileMatches(path: Path, sizes: LongRange, verify: (InputStream, Long) -> Boolean): Boolean {
+private inline fun stableRegularFile(path: Path, sizes: LongRange, check: (Long) -> Boolean): Boolean {
     val before = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-    if (!before.isRegularFile || before.size() !in sizes) return false
-    return Files.newByteChannel(path, READ, NOFOLLOW_LINKS).use { file ->
-        if (file.size() != before.size()) return false
-        val input = Channels.newInputStream(file)
-        if (!verify(input, before.size()) || input.read() != -1) return false
-        val after = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-        after.isRegularFile && after.size() == before.size() && after.fileKey() == before.fileKey() &&
-            after.lastModifiedTime() == before.lastModifiedTime()
-    }
+    if (!before.isRegularFile || before.size() !in sizes || !check(before.size())) return false
+    val after = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    return after.isRegularFile && after.size() == before.size() && after.fileKey() == before.fileKey() &&
+        after.lastModifiedTime() == before.lastModifiedTime()
 }
+
+private inline fun regularFileMatches(path: Path, sizes: LongRange, verify: (InputStream, Long) -> Boolean): Boolean =
+    stableRegularFile(path, sizes) { bytes ->
+        Files.newByteChannel(path, READ, NOFOLLOW_LINKS).use { file ->
+            if (file.size() != bytes) return false
+            val input = Channels.newInputStream(file)
+            verify(input, bytes) && input.read() == -1
+        }
+    }

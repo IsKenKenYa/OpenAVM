@@ -17,12 +17,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.openavm.R
+import org.openavm.userspace.AppOsSource
 import org.openavm.userspace.GuestApk
 
 @Composable
-internal fun GuestApkConfirmation(apk: GuestApk, fromOta: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+internal fun GuestApkConfirmation(apk: GuestApk, source: AppOsSource, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val targetMatches = apk.source == source
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.flow_apk_title)) },
@@ -31,21 +34,42 @@ internal fun GuestApkConfirmation(apk: GuestApk, fromOta: Boolean, onConfirm: ()
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    stringResource(if (fromOta) R.string.flow_apk_ota else R.string.flow_apk_gsi),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                Text(stringResource(R.string.flow_apk_explain))
-                Text(
-                    stringResource(R.string.flow_apk_warning),
-                    color = MaterialTheme.colorScheme.error,
-                )
                 Column {
+                    apk.label?.let {
+                        Text(it, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     Text(stringResource(R.string.flow_apk_package), style = MaterialTheme.typography.labelMedium)
-                    Text(apk.packageName, style = MaterialTheme.typography.titleSmall)
+                    Text(apk.packageName, style = MaterialTheme.typography.bodyMedium)
                 }
-                Text(stringResource(R.string.flow_apk_version, apk.version))
-                Text(stringResource(R.string.flow_apk_size, Formatter.formatFileSize(LocalContext.current, apk.size)))
+                Column {
+                    Text(apk.versionName?.let {
+                        stringResource(R.string.apk_named_version, it, apk.version)
+                    } ?: stringResource(R.string.flow_apk_version, apk.version))
+                    apk.change?.let { change ->
+                        val status = when (change) {
+                            GuestApk.Change.UPDATE -> R.string.apk_update
+                            GuestApk.Change.SAME_VERSION -> R.string.apk_same_version
+                            GuestApk.Change.DOWNGRADE -> R.string.apk_downgrade
+                        }
+                        Text(
+                            stringResource(status, apk.installedVersion.toString()),
+                            color = if (change == GuestApk.Change.DOWNGRADE) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    Text(stringResource(R.string.flow_apk_size, Formatter.formatFileSize(LocalContext.current, apk.size)))
+                }
+                if (targetMatches) {
+                    Text(
+                        stringResource(if (source is AppOsSource.Ota) R.string.flow_apk_ota else R.string.flow_apk_gsi),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(stringResource(R.string.flow_apk_explain))
+                } else {
+                    Text(stringResource(R.string.flow_apk_target), color = MaterialTheme.colorScheme.error)
+                }
+                Text(stringResource(R.string.flow_apk_warning), color = MaterialTheme.colorScheme.error)
                 Column {
                     Text("SHA-256", style = MaterialTheme.typography.labelMedium)
                     SelectionContainer {
@@ -58,7 +82,9 @@ internal fun GuestApkConfirmation(apk: GuestApk, fromOta: Boolean, onConfirm: ()
                 }
             }
         },
-        confirmButton = { Button(onClick = onConfirm) { Text(stringResource(R.string.flow_apk_confirm)) } },
+        confirmButton = {
+            Button(onClick = onConfirm, enabled = targetMatches) { Text(stringResource(R.string.flow_apk_confirm)) }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.flow_cancel)) } },
     )
 }

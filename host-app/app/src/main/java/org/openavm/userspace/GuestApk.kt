@@ -5,17 +5,20 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.res.AssetManager
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Process
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import android.util.Log
 import java.io.File
 import java.io.InputStream
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,11 +29,33 @@ import org.xmlpull.v1.XmlPullParser
 
 internal data class GuestApk(
     val packageName: String,
-    val version: String,
+    val version: Long,
     val size: Long,
     val sha256: String,
     val token: String,
-)
+    val source: AppOsSource,
+    val label: String? = null,
+    val versionName: String? = null,
+    val installedVersion: Long? = null,
+) {
+    enum class Change { UPDATE, SAME_VERSION, DOWNGRADE }
+
+    val change: Change? get() = installedVersion?.let { current ->
+        when {
+            version > current -> Change.UPDATE
+            version == current -> Change.SAME_VERSION
+            else -> Change.DOWNGRADE
+        }
+    }
+}
+
+// Plain, single-line metadata only. Never interpolate embedded bidi controls,
+// line breaks or unbounded archive strings into the confirmation dialog.
+internal fun apkDisplayText(raw: String?): String? = raw?.takeIf { value ->
+    value.length in 1..80 && value.none {
+        it.isISOControl() || it.category == CharCategory.FORMAT || it == '\u2028' || it == '\u2029'
+    }
+}?.trim()?.takeIf { it.isNotBlank() }
 
 internal const val APK_LIMIT = 128L * 1024 * 1024
 private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
@@ -98,7 +123,7 @@ private fun AssetManager.requiresSplits(packageName: String): Boolean =
         false
     }
 
-private fun PackageManager.inspectGuestApk(file: File): PackageInfo {
+private fun PackageManager.inspectGuestApk(file: File): Pair<PackageInfo, String?> {
     val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
     val info = requireNotNull(getPackageArchiveInfo(file.path, flags)) { "APK 无效、不完整或签名检查失败" }
     val app = requireNotNull(info.applicationInfo) { "APK 缺少应用信息" }
@@ -111,12 +136,38 @@ private fun PackageManager.inspectGuestApk(file: File): PackageInfo {
     )
     app.sourceDir = file.path
     app.publicSourceDir = file.path
-    require(!getResourcesForApplication(app).assets.requiresSplits(info.packageName)) {
+    val resources = getResourcesForApplication(app)
+    require(!resources.assets.requiresSplits(info.packageName)) {
         "所选 APK 依赖其他分包，请选择完整的独立 APK"
+    }
+    // Use the archive's resources, never a same-named host application's label.
+    val label = app.nonLocalizedLabel?.toString() ?: app.labelRes.takeIf { it != 0 }?.let {
+        try {
+            resources.getString(it)
+        } catch (_: Resources.NotFoundException) {
+            null
+        }
     }
     // The user decides whether to trust the source. Guest PackageInstaller
     // still performs its own signing, compatibility and update checks.
-    return info
+    return info to apkDisplayText(label)?.takeUnless { it == info.packageName }
+}
+
+private fun Context.installedVersion(source: AppOsSource, packageName: String): Long? = try {
+    AppOsRuntime.exclusiveSession {
+        val root = dataDir.canonicalFile.resolve(source.guest)
+        if (root.parentFile != noBackupFilesDir.canonicalFile) return@exclusiveSession null
+        installedGuestVersion(root.resolve("rw/data"), packageName) { file ->
+            packageManager.getPackageArchiveInfo(file.path, PackageManager.PackageInfoFlags.of(0))
+                ?.let { it.packageName to it.longVersionCode }
+        }
+    }
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (problem: Exception) {
+    // An unavailable or invalid prior install must not block the normal installer.
+    Log.w("OpenAVM", "Guest APK version unavailable (${problem.javaClass.simpleName})")
+    null
 }
 
 private fun Context.guestApkFile(token: String): File {
@@ -143,17 +194,17 @@ private fun removeGuestApk(file: File, created: StructStat? = null) {
 }
 
 /** Only call for the URI returned by the user's OpenDocument selection. */
-internal suspend fun prepareGuestApk(context: Context, uri: Uri): GuestApk {
+internal suspend fun prepareGuestApk(context: Context, uri: Uri, source: AppOsSource): GuestApk {
     require(uri.scheme == "content" && !uri.authority.isNullOrBlank()) { "请从系统文件选择器选择 APK" }
     var created: Pair<String, StructStat>? = null
     try {
         return withContext(Dispatchers.IO) {
             val token = UUID.randomUUID().toString().replace("-", "")
             val file = context.guestApkFile(token)
-            val source = requireNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r")) { "无法读取所选 APK" }
-            val (size, sha256) = source.use {
+            val descriptor = requireNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r")) { "无法读取所选 APK" }
+            val (size, sha256) = descriptor.use { inputFile ->
                 // A SAF provider can also return a pipe or an unlinked temporary file.
-                val sourceStat = Os.fstat(source.fileDescriptor)
+                val sourceStat = Os.fstat(inputFile.fileDescriptor)
                 require(!OsConstants.S_ISLNK(sourceStat.st_mode) &&
                     (!OsConstants.S_ISREG(sourceStat.st_mode) || sourceStat.st_nlink <= 1L)) {
                     "不支持链接的 APK 文件"
@@ -165,8 +216,8 @@ internal suspend fun prepareGuestApk(context: Context, uri: Uri): GuestApk {
                     val stat = Os.fstat(fd)
                     created = token to stat
                     check(stat.privateApk())
-                    val copied = source.createInputStream().use { input ->
-                        copyGuestApk(input, source.length) { bytes, count ->
+                    val copied = inputFile.createInputStream().use { input ->
+                        copyGuestApk(input, inputFile.length) { bytes, count ->
                             var offset = 0
                             while (offset < count) {
                                 val n = Os.write(fd, bytes, offset, count - offset)
@@ -189,9 +240,12 @@ internal suspend fun prepareGuestApk(context: Context, uri: Uri): GuestApk {
             }
             currentCoroutineContext().ensureActive()
             verifyFile()
-            val info = context.packageManager.inspectGuestApk(file)
+            val (info, label) = context.packageManager.inspectGuestApk(file)
+            currentCoroutineContext().ensureActive()
+            val installed = context.installedVersion(source, info.packageName)
             verifyFile()
-            GuestApk(info.packageName, info.longVersionCode.toString(), size, sha256, token)
+            GuestApk(info.packageName, info.longVersionCode, size, sha256, token, source, label,
+                apkDisplayText(info.versionName), installed)
         }
     } catch (failure: Throwable) {
         // Also cover cancellation while dispatching a completed copy back to the UI.

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="apk_named_version">版本 %1$s · 版本号 %2$s</string>
+    <string name="apk_update">升级安装 · 已安装版本号 %1$s</string>
+    <string name="apk_same_version">同版本覆盖 · 已安装版本号 %1$s</string>
+    <string name="apk_downgrade">已安装版本号 %1$s 更高，Android 可能拒绝降级。</string>
+</resources>

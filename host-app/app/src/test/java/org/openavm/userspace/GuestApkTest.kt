@@ -8,10 +8,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class GuestApkTest {
+    @Test fun onlyShowsShortPlainArchiveText() {
+        assertEquals("测试应用", apkDisplayText("  测试应用 "))
+        assertEquals("1.6 β", apkDisplayText("1.6 β"))
+        for (bad in listOf(null, "", "   ", "a".repeat(81), "label\nOK", "label\u0000", "x\u202ey",
+            "first\u2028second", "aa\u2066bb")) {
+            assertNull(apkDisplayText(bad))
+        }
+    }
+
+    @Test fun comparesVersionCodesWithoutAssumingAnUnknownAppIsNew() {
+        val apk = GuestApk("org.example.app", 7, 1024, "d".repeat(64), "f".repeat(32),
+            AppOsSource.Gsi, versionName = "1.6")
+        assertNull(apk.change)
+        assertEquals(GuestApk.Change.UPDATE, apk.copy(installedVersion = 6).change)
+        assertEquals(GuestApk.Change.SAME_VERSION, apk.copy(installedVersion = 7).change)
+        assertEquals(GuestApk.Change.DOWNGRADE, apk.copy(installedVersion = Long.MAX_VALUE).change)
+        assertEquals(GuestApk.Change.UPDATE, apk.copy(version = Long.MAX_VALUE, installedVersion = 0).change)
+    }
+
     @Test fun cacheNamesOnlyAcceptOneLowercaseNonce() {
         val nonce = "0123456789abcdef".repeat(2)
         assertEquals("openavm-import-$nonce.apk", guestApkFileName(nonce))

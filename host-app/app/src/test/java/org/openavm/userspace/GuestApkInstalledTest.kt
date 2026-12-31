@@ -7,7 +7,9 @@ import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.security.MessageDigest
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -44,6 +46,30 @@ class GuestApkInstalledTest {
         size: Long = bytes.size.toLong(),
         hash: String = digest,
     ) = verifyGuestApkInstalled(data, pkg, size, hash)
+
+    @Test
+    fun versionRequiresTheSameRegisteredPackageInTheSelectedSlot() {
+        assertEquals(6L, installedGuestVersion(root, name) { file ->
+            assertEquals(base, file)
+            name to 6L
+        })
+        assertNull(installedGuestVersion(root, name) { "org.example.other" to 7L })
+        assertNull(installedGuestVersion(root, name) { name to -1L })
+        assertNull(installedGuestVersion(root, name) { null })
+        assertNull(installedGuestVersion(rw.resolve("other"), name) { error("wrong slot") })
+        list.writeText(entry.repeat(2))
+        assertNull(installedGuestVersion(root, name) { error("ambiguous registration") })
+    }
+
+    @Test
+    fun changedOrUnboundedInstalledApksDoNotSupplyAVersion() {
+        assertNull(installedGuestVersion(root, name) { file ->
+            file.writeBytes(bytes.copyOf(32))
+            name to 7L
+        })
+        RandomAccessFile(base, "rw").use { it.setLength(APK_LIMIT + 1L) }
+        assertNull(installedGuestVersion(root, name) { error("oversized archive") })
+    }
 
     @Test
     fun confirmsRegisteredBytesAcrossMultipleReadsWithoutChangingThem() {
@@ -100,6 +126,7 @@ class GuestApkInstalledTest {
         assertTrue(verify())
         Files.move(other.resolve("$name.extra-a").toPath(), other.resolve("$name-b").toPath())
         assertFalse(verify())
+        assertNull(installedGuestVersion(root, name) { error("ambiguous installation") })
     }
 
     @Test
@@ -128,6 +155,7 @@ class GuestApkInstalledTest {
                     throw error
                 }
                 assertFalse(file.name, verify())
+                assertNull(installedGuestVersion(root, name) { error("symlink") })
             } finally {
                 Files.deleteIfExists(path)
                 Files.move(target, path)

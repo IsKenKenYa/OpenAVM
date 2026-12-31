@@ -404,7 +404,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         userspace = UserspaceState(notice = resources.getString(R.string.flow_apk_check))
         scope.launch {
             try {
-                pendingApk = prepareGuestApk(context.applicationContext, uri)
+                pendingApk = prepareGuestApk(context.applicationContext, uri, source)
                 userspace = UserspaceState()
             } catch (err: CancellationException) {
                 throw err
@@ -426,7 +426,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     pendingApk?.let { apk ->
         GuestApkConfirmation(
             apk,
-            fromOta = ota != null,
+            source = source,
             onConfirm = { if (pendingApk === apk) startUserspace(false, false, native = true, apk = apk) },
             onDismiss = {
                 if (pendingApk === apk) {

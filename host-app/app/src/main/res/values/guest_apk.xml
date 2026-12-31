@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="apk_named_version">Version %1$s · Code %2$s</string>
+    <string name="apk_update">Update from version code %1$s</string>
+    <string name="apk_same_version">Same version code as the installed app (%1$s)</string>
+    <string name="apk_downgrade">The installed version code is %1$s. Android may reject this downgrade.</string>
+</resources>
