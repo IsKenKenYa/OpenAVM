@@ -9,7 +9,7 @@ WITH capture AS (
      coalesce((SELECT int_value FROM metadata WHERE name='tracing_disabled_ns'),t.end_ts) AS end_ts
   FROM trace_bounds t
 ), b AS (
-  SELECT end_ts-32000000000 AS lo,end_ts-2000000000 AS hi,
+  SELECT start_ts,end_ts,end_ts-32000000000 AS lo,end_ts-2000000000 AS hi,
     end_ts-start_ts BETWEEN 34000000000 AND 36000000000 AS enough
   FROM capture
 ), polls AS (
@@ -19,18 +19,24 @@ WITH capture AS (
 ), measured AS (
   SELECT *,sources=1 AND last-first>=29000000000 AS aligned FROM b CROSS JOIN polls
 )
-SELECT enough,aligned, CASE WHEN aligned THEN first ELSE lo END AS lo,
+SELECT start_ts,end_ts,enough,aligned, CASE WHEN aligned THEN first ELSE lo END AS lo,
     CASE WHEN aligned THEN last ELSE hi END AS hi
 FROM measured;
 
--- Require a single active OpenAVM SurfaceView for the EGL route. No layer sums.
-WITH events AS (
+-- Keep the poll-aligned desktop window. For guest-smoke only, also compare
+-- the same fixed part of its animation on the guest and the native host.
+-- Start the workload 0.75 s into a 35 s trace. Never trim to observed frames.
+WITH windows AS (
+  SELECT 'desktop' AS sample,lo,hi FROM openavm_window
+  UNION ALL
+  SELECT 'steady',start_ts+3500000000,end_ts-4000000000 FROM openavm_window
+), events AS (
   SELECT f.layer_name, f.frame_number, f.name, f.ts + f.dur AS t
   FROM gpu_track g JOIN frame_slice f ON f.track_id=g.id
   WHERE g.scope='graphics_frame_event' AND f.dur>=0
     AND f.name IN ('Queue','PresentFenceSignaled')
-    AND instr(f.layer_name,'SurfaceView')>0
-    AND instr(f.layer_name,'org.openavm/')>0
+    AND ((instr(f.layer_name,'SurfaceView')>0 AND instr(f.layer_name,'org.openavm/')>0)
+         OR instr(f.layer_name,'org.openavm.guestsmoke/org.openavm.guestsmoke.MainActivity')>0)
 ), per_frame AS (
   SELECT layer_name,frame_number,
     min(t) FILTER (WHERE name='Queue') AS queued,
@@ -41,28 +47,30 @@ WITH events AS (
 ), classified AS (
   SELECT *, queued>lo AND queued<=hi AS q, shown>lo AND shown<=hi AS p,
     frame_number>0 AND queued<=shown AS paired
-  FROM per_frame CROSS JOIN openavm_window
+  FROM per_frame CROSS JOIN windows
 ), counts AS (
-  SELECT layer_name, count(*) FILTER (WHERE q) AS queued_frames,
+  SELECT sample,layer_name, count(*) FILTER (WHERE q) AS queued_frames,
     count(*) FILTER (WHERE p) AS presented_ids,
     count(*) FILTER (WHERE p AND paired AND NOT q) AS carried,
     count(*) FILTER (WHERE q AND shown IS NULL) AS missing_present,
     count(*) FILTER (WHERE p AND NOT coalesce(paired,0)) AS unpaired,
     sum(CASE WHEN p THEN reports-1 ELSE 0 END) AS repeated_presents,
     sum(CASE WHEN q THEN submissions-1 ELSE 0 END) AS repeated_queues
-  FROM classified GROUP BY layer_name
+  FROM classified GROUP BY sample,layer_name
 ), moments AS (
-  SELECT layer_name,shown,count(*) AS ids,
-    lag(shown) OVER (PARTITION BY layer_name ORDER BY shown) AS prev
-  FROM classified WHERE p AND paired GROUP BY layer_name,shown
+  SELECT sample,layer_name,shown,count(*) AS ids,
+    lag(shown) OVER (PARTITION BY sample,layer_name ORDER BY shown) AS prev
+  FROM classified WHERE p AND paired GROUP BY sample,layer_name,shown
 ), totals AS (
-  SELECT layer_name,count(*) AS distinct_moments,sum(ids-1) AS simultaneous,
+  SELECT sample,layer_name,count(*) AS distinct_moments,sum(ids-1) AS simultaneous,
     round(percentile((shown-prev)/1e6,50),3) AS p50_ms,
     round(percentile((shown-prev)/1e6,95),3) AS p95_ms,
     round(percentile((shown-prev)/1e6,99),3) AS p99_ms,round(max(shown-prev)/1e6,3) AS max_gap_ms
-  FROM moments GROUP BY layer_name
+  FROM moments GROUP BY sample,layer_name
 ), active AS (
-  SELECT * FROM counts WHERE queued_frames>0 OR presented_ids>0
+  SELECT *,count(*) OVER (PARTITION BY sample) AS active_layers,
+    CASE WHEN instr(layer_name,'org.openavm.guestsmoke/')>0 THEN 'host' ELSE 'guest' END AS route
+  FROM counts WHERE queued_frames>0 OR presented_ids>0
 ), stats_check AS (
   -- Perfetto v60 increments its info counter for real PRESENT_FENCE events too.
   SELECT count(*) FILTER (WHERE value>0 AND (severity='data_loss' OR
@@ -70,15 +78,18 @@ WITH events AS (
     sum(value) FILTER (WHERE name='graphics_frame_event_parser_errors') AS parser_info
   FROM stats
 )
-SELECT enough,aligned,warnings,parser_info,
-    (SELECT count(*) FROM active) AS active_layers,
+SELECT enough,aligned,warnings,parser_info,coalesce(active_layers,0) AS active_layers,
     round((hi-lo)*1e-9,4) AS seconds,queued_frames,presented_ids,distinct_moments,
     carried,missing_present,unpaired,repeated_presents,repeated_queues,simultaneous,
-    CASE WHEN enough AND aligned AND warnings=0 AND (SELECT count(*) FROM active)=1
+    CASE WHEN enough AND (aligned OR (sample='steady' AND route='host'))
+              AND warnings=0 AND active_layers=1
               AND unpaired=0 AND repeated_presents=0 AND repeated_queues=0
          THEN round(distinct_moments/((hi-lo)*1e-9),3) END AS present_instants_s,
-    p50_ms,p95_ms,p99_ms,max_gap_ms
-FROM openavm_window CROSS JOIN stats_check LEFT JOIN active ON 1 LEFT JOIN totals USING(layer_name);
+    p50_ms,p95_ms,p99_ms,max_gap_ms,sample,route
+FROM windows CROSS JOIN (SELECT enough,aligned FROM openavm_window) CROSS JOIN stats_check
+LEFT JOIN active USING(sample) LEFT JOIN totals USING(sample,layer_name)
+WHERE sample='steady' OR route IS NOT 'host'
+ORDER BY sample,route;
 
 -- One sessions marker starts each batch. Only report complete, monotone series.
 -- Imports and fallbacks are per target and can predate the sampling window.
@@ -102,5 +113,6 @@ SELECT k,count(*) AS samples,
 FROM selected CROSS JOIN expected
 WHERE k IN ('sessions','composes','compose_posts','compose_post_fails','native_swaps',
             'native_swap_fails','ahb_import','ahb_fallback','display_reads','buffer_reads',
-            'read_pixels','dma_miss','scan_broken','unanswered')
+            'read_pixels','gl_read_bytes','gl_read_565','gl_read_repacks','gl_read_us',
+            'inputs','input_drops','dma_miss','scan_broken','unanswered')
 GROUP BY k ORDER BY k;
