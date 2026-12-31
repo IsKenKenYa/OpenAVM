@@ -49,7 +49,9 @@ import org.openavm.userspace.GuestApk
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun GuestApkConfirmation(apk: GuestApk, source: AppOsSource, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+internal fun GuestApkConfirmation(
+    apk: GuestApk, source: AppOsSource, online: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit,
+) {
     val targetMatches = apk.source == source
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
@@ -66,7 +68,8 @@ internal fun GuestApkConfirmation(apk: GuestApk, source: AppOsSource, onConfirm:
                             style = type.titleMediumEmphasized, color = colors.onSurface,
                         )
                         val target = if (apk.source is AppOsSource.Ota) R.string.flow_apk_ota else R.string.flow_apk_gsi
-                        Text(stringResource(target), style = type.bodySmall)
+                        val subtitle = if (online) R.string.apk_destination_online else R.string.apk_destination_offline
+                        Text(stringResource(subtitle, stringResource(target)), style = type.bodySmall)
                     }
                 }
                 Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLowest) {

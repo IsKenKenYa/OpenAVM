@@ -459,11 +459,11 @@ internal object AppOsRuntime {
     ) = exclusiveSession {
         check(BuildConfig.APPOS_RUNTIME && context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
         val id = UUID.randomUUID().toString()
-        require(apk == null || onFrame != null)
-        require(!(trimCached || network) || (onFrame != null && apk == null))
+        require(apk == null || (onFrame != null && apk.source == source && !trimCached))
+        require(!(trimCached || network) || onFrame != null)
         require(!regionalProbe || network)
         require(desktop == null || (BuildConfig.GFX_DESKTOP &&
-            onFrame != null && onInput != null && apk == null && !trimCached))
+            onFrame != null && onInput != null && !trimCached))
         var gfxSummary: String? = null
         var gpuPosted = false
         var initReturned = false
@@ -528,17 +528,21 @@ internal object AppOsRuntime {
                     val power = requireNotNull(context.getSystemService(PowerManager::class.java))
                     fun tooHot() = power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
                     check(!tooHot()) { "设备温度过高，暂缓启动" }
-                    suspend fun runInit() = collectGuestOutput(builder.start(), timeout, nativeInit = true, nativeStop = {
-                        end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
-                        end != null
-                    }).also { initReturned = true }
+                    suspend fun runInit(requestId: String) = withGuestInstall(
+                        context, id, requestId, apk, root.resolve(source.guest).resolve("rw/data"), onInstall,
+                    ) {
+                        collectGuestOutput(builder.start(), timeout, nativeInit = true, nativeStop = {
+                            end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
+                            end != null
+                        }).also { initReturned = true }
+                    }
                     if (desktop != null) {
                         withAppOsGfx(context, builder, id, screen, desktop, session,
                             requireNotNull(onInput), { report, posted ->
                                 gfxSummary = report
                                 gpuPosted = posted
                             }, ::runInit)
-                    } else withGuestInstall(context, id, apk, root.resolve(source.guest).resolve("rw/data"), onInstall) {
+                    } else {
                         withAppOsPreview(context, id, preview?.let { display ->
                             { run, bitmap ->
                                 if (run == id && bitmap != null) session.fallbackFrame()
@@ -561,7 +565,7 @@ internal object AppOsRuntime {
                                     }
                                 }
                             }, screen = screen) {
-                                runInit()
+                                runInit(id)
                             }
                         }
                     }

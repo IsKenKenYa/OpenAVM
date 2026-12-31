@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! User-confirmed APK import, scoped to the active Guest preview.
+//! User-confirmed APK import, scoped to the active Guest display.
 #[path = "openavm_install_request.rs"]
 mod request;
 
@@ -148,7 +148,7 @@ struct Receipt;
 impl File for Receipt {}
 
 pub(super) fn stage(storage: &Storage, dir: &str, id: &str) -> Result<(), i32> {
-    // id is the fresh lowercase nonce of a valid, already claimed preview.
+    // id is the validated nonce of the claimed preview or active desktop renderer.
     let prefix = format!("cache/openavm-install-{id}");
     let ticket = format!("{prefix}.request");
     let (file, stat) = match open_private(&ticket, 112) {

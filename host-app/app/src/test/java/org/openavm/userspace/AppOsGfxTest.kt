@@ -45,6 +45,17 @@ class AppOsGfxTest {
         assertThrows(IllegalArgumentException::class.java) { desktopHost(241, true, nonce) }
     }
 
+    @Test fun installTicketUsesTheActiveRendererNonceAcrossTransportModes() {
+        val nonce = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
+        val gl = desktopHost(60, false, nonce)
+        for (host in listOf(gl, desktopHost(120, true, nonce), desktopHost(144, true, nonce, asg = true))) {
+            assertEquals(appOsPreviewToken(nonce.toString()), desktopNonce(host))
+        }
+        for (bad in listOf(gl.replace("desktop", "gfxprobe"), gl.dropLast(1), gl + "/other", gl.replace("abcd", "ABCD"))) {
+            assertThrows(IllegalArgumentException::class.java) { desktopNonce(bad) }
+        }
+    }
+
     @Test fun vulkanRequestIsNotEvidenceOfHostOrGuestSupport() {
         val status = JSONObject().put("vulkan_feature", true).put("dl_vulkan", true)
         assertTrue(status.gfxReport(JSONObject(), 144, true).contains("vk_requested=true host_vk=false"))

@@ -1,8 +1,9 @@
 --- a/ukernel/service/src/openavm_vendor.rs
 +++ b/ukernel/service/src/openavm_vendor.rs
-@@ -205,4 +205,15 @@
+@@ -205,4 +205,16 @@
          }
-+        let goldfish = boot && gralloc::goldfish_requested();
++        let desktop = boot.then(gralloc::goldfish_nonce).flatten();
++        let goldfish = desktop.is_some();
          for &(name, bytes) in FILES {
 -            put(dir, name, bytes)?;
 +            if goldfish && name == "build.prop" {
@@ -17,7 +18,7 @@
 +                put(dir, name, bytes)?;
 +            }
          }
-@@ -216,7 +227,11 @@
+@@ -216,7 +228,13 @@
              }
 -            for &(name, bytes) in EGL {
 -                put(dir, name, bytes)?;
@@ -28,7 +29,9 @@
              }
              services = gralloc::stage(self, dir)?;
 -            preview::stage(self, dir);
-+            if !goldfish {
++            if let Some(nonce) = desktop {
++                preview::stage_install(self, dir, &nonce);
++            } else {
 +                preview::stage(self, dir);
 +            }
              // The pinned GSI ships CompanionDeviceManager, Launcher3QuickStep

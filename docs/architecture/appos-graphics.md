@@ -107,7 +107,9 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 开启 GPU 桌面后可勾选「优先使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
 
-选择「记住图形设置」后，普通启动会在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。安装 APK 和诊断不会写入新的 GPU 偏好。
+选择「记住图形设置」后，普通启动和启动并安装均在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。诊断不会写入 GPU 偏好。
+
+安装 APK 复用普通桌面的显示路径。软件预览按会话标识关联安装请求，GPU 桌面直接使用渲染服务生成的随机标识，无需额外启动预览捕获服务。两条路径均由同一个安装服务核对请求，停止后按目标实例核对安装结果。
 
 图形进程注册与渲染指令走不同连接。[控制通道](../../scripts/appos/goldfish-vk-map.patch)等 gfxstream 建立进程序列号后再向 Guest 返回进程 ID。共享映射只接受本连接拥有的分配和唯一匹配长度的数据 FD。AHardwareBuffer 在 GPU 间共享时无需经 CPU 搬运像素。线性图片的显式主机访问、无法共享的格式和任务缩略图仍可能发生复制。用 `vk_submits`、`vk_cb_releases` 和 `vk_cb_wait_us` 核对实际工作与等待开销，另查 `gl_read_bytes`、`vk_staged_bytes`、`vk_linear_in/out`、`vk_to_gl_bytes` 和 `gl_to_vk_bytes`。仅声明扩展不能证明外部栅栏已正确传递。
 

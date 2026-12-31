@@ -341,15 +341,17 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
 
     fun startUserspace(
         includePolicy: Boolean, includeGraphics: Boolean, native: Boolean = false,
-        apk: GuestApk? = null, trimCached: Boolean = false, network: Boolean = false,
-        regionalProbe: Boolean = false, gpuMode: AppOsGpuDisplay? = null,
+        apk: GuestApk? = null,
     ) {
-        if (isBusy) return
+        if (isBusy || restoring) return
         val image = importedPaths[ImageSlot.SYSTEM_GSI]
         if (image == null && (!native || ota == null)) return
         if (apk != null && apkDestination != destination) return
+        // Freeze the selected system's options before activeSession resets one-shot controls.
+        val gpuMode = if (native) desktop else null
+        val trim = native && apk == null && trimCached
         val gpuKey = GuestGpuSettings.key(destination)
-        val saveGpu = if (native && apk == null && gpuMode != null && rememberGpu) {
+        val saveGpu = if (gpuMode != null && rememberGpu) {
             GuestGpuSettings.selected(nativeGpu && phone != null, gpuMode.vulkan)
         } else null
         val stopped = resources.getString(if (native) R.string.flow_vm_ended else R.string.flow_probe_stopped)
@@ -382,9 +384,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         screen = screen,
                         frameCap = frameCap,
                         desktop = gpuMode,
-                        trimCached = trimCached,
-                        network = network,
-                        regionalProbe = regionalProbe,
+                        trimCached = trim,
+                        network = internet.enabled,
+                        regionalProbe = internet.useRegionalProbe,
                         onFrame = { runId, bitmap ->
                             val current = guestFrame
                             if (current != null && current.runId == runId && current.bitmap === bitmap) {
@@ -476,6 +478,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         GuestApkConfirmation(
             apk,
             source = source,
+            online = internet.enabled,
             onConfirm = { if (pendingApk === apk) startUserspace(false, false, native = true, apk = apk) },
             onDismiss = {
                 if (pendingApk === apk) {
@@ -692,8 +695,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         }
                         SystemCard(title, imported, ota != null, isBusy, userspace,
                             onLaunch = {
-                                startUserspace(false, false, native = true, trimCached = trimCached, gpuMode = desktop,
-                                    network = internet.enabled, regionalProbe = internet.useRegionalProbe)
+                                startUserspace(false, false, native = true)
                             },
                             onCancel = { activeSession?.requestStop() ?: guestCheck?.cancel() },
                             navigate = ::navigate,

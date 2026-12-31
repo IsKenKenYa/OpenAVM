@@ -50,6 +50,14 @@ internal fun desktopHost(hz: Int, vulkan: Boolean, nonce: UUID, asg: Boolean = f
     return "openavm.desktop.$hz.$mode" + nonce.toString().replace("-", "")
 }
 
+// The renderer owns this nonce. Pass it to the installer without creating a bitmap preview.
+internal fun desktopNonce(host: String): String {
+    require(host.startsWith("openavm.desktop."))
+    val nonce = host.substringAfterLast('.')
+    require(nonce.length == 32 && appOsPreviewToken(nonce) == nonce)
+    return nonce
+}
+
 /** AppOsInputMotion REC_INPUT records to gfx_jni.c (device, type, code, value) tuples. */
 internal fun appOsGfxQuads(batch: ByteArray): IntArray {
     // AppOsTouchReports can join two reports, each up to 10 contacts x 4 axes + SYN.
@@ -156,7 +164,7 @@ internal suspend fun <T : Any> StateFlow<T?>.followAppOsWindows(
 internal suspend fun <T> withAppOsGfx(
     context: Context, builder: ProcessBuilder, id: String, screen: AppOsScreen, desktop: AppOsGpuDisplay,
     session: AppOsSession, bind: (AppOsInput?) -> Unit,
-    summary: (String, Boolean) -> Unit, boot: suspend () -> T,
+    summary: (String, Boolean) -> Unit, boot: suspend (String) -> T,
 ): T = coroutineScope {
     val input = AppOsInput(id, screen, direct = true)
     val unavailable = context.getString(org.openavm.R.string.start_gpu_unavailable)
@@ -211,7 +219,7 @@ internal suspend fun <T> withAppOsGfx(
             while (isActive) renderer.send(appOsGfxQuads(input.nextBatch() ?: break))
         }
         try {
-            boot()
+            boot(desktopNonce(host))
         } finally {
             withContext(NonCancellable) {
                 sender.cancelAndJoin()

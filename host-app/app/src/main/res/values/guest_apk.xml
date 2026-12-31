@@ -11,4 +11,6 @@
     <string name="apk_show_digest">View SHA-256</string>
     <string name="apk_hide_digest">Hide SHA-256</string>
     <string name="apk_copy_digest">Copy SHA-256</string>
+    <string name="apk_destination_online">%1$s · Online</string>
+    <string name="apk_destination_offline">%1$s · Offline</string>
 </resources>

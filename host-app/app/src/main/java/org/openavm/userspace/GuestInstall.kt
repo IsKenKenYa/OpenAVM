@@ -61,11 +61,11 @@ private fun readReceipt(path: String): Int? {
 
 // Called on IO only around the actual init process, never during linker checks.
 internal suspend fun <T> withGuestInstall(
-    context: Context, id: String, apk: GuestApk?, dataRoot: File,
+    context: Context, id: String, requestId: String, apk: GuestApk?, dataRoot: File,
     onState: (GuestInstallStatus) -> Unit, run: suspend () -> T,
 ): T {
     if (apk == null) return run()
-    val prefix = "openavm-install-${requireNotNull(appOsPreviewToken(id))}"
+    val prefix = "openavm-install-${requireNotNull(appOsPreviewToken(requestId))}"
     val request = context.cacheDir.resolve("$prefix.request")
     val result = context.cacheDir.resolve("$prefix.result")
     check(Files.notExists(result.toPath(), NOFOLLOW_LINKS))

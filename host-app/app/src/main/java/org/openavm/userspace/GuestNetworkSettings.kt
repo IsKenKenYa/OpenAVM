@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.userspace
 
-/** Ordinary boots share a preference per installed system. Diagnostics and installs stay offline. */
+/** Desktop and APK launches share a preference per installed system. Diagnostics stay offline. */
 internal data class GuestNetworkSettings(val enabled: Boolean = true, val regionalProbe: Boolean = false) {
     val useRegionalProbe: Boolean get() = enabled && regionalProbe
 

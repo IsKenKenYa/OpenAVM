@@ -330,10 +330,15 @@ service openavm-trim /system/bin/sh -c "/system/bin/toybox sleep 10 && exec /sys
         }
         put(dir, "etc/init/openavm-trim.rc", TRIM)?;
     }
-    if let Err(code) = install::stage(storage, dir, &id) {
+    stage_install(storage, dir, &id);
+    Ok(())
+}
+
+// A direct desktop has its own unique renderer nonce and no bitmap preview.
+pub(super) fn stage_install(storage: &Storage, dir: &str, id: &str) {
+    if let Err(code) = install::stage(storage, dir, id) {
         eprintln!("appos-kernel: install unavailable errno={code}");
     }
-    Ok(())
 }
 
 pub(super) fn stage(storage: &Storage, dir: &str) {

@@ -119,31 +119,35 @@ const GFX_PINS: Pins = &[
 
 // The loader converts APPOS_GFX_HOST to a kernel argument and drops the
 // environment variable. Input, probe and desktop sessions are mutually exclusive.
-fn gfx_host_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: &str) -> bool {
-    let mut found = false;
+fn gfx_host_nonce<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: &str) -> Option<String> {
+    let mut found = None;
     for arg in args {
         let Some(name) = arg.as_ref().strip_prefix("--gfx-host=") else {
             continue;
         };
-        if found || !name.strip_prefix(prefix).is_some_and(|nonce| {
-            let nonce = if prefix == GOLDFISH_HOST {
-                let Some((hz, id)) = nonce.split_once('.') else { return false };
-                if !matches!(hz.parse::<u32>(), Ok(10..=240)) { return false; }
-                id.strip_prefix("vk.asg.").or_else(|| id.strip_prefix("vk.")).unwrap_or(id)
-            } else {
-                nonce
-            };
-            nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        }) {
-            return false;
+        let mut nonce = name.strip_prefix(prefix)?;
+        if prefix == GOLDFISH_HOST {
+            let (hz, id) = nonce.split_once('.')?;
+            if !matches!(hz.parse::<u32>(), Ok(10..=240)) {
+                return None;
+            }
+            nonce = id.strip_prefix("vk.asg.").or_else(|| id.strip_prefix("vk.")).unwrap_or(id);
         }
-        found = true;
+        if found.is_some() || nonce.len() != 32 ||
+            !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        found = Some(nonce.to_owned());
     }
     found
 }
 
-pub(super) fn goldfish_requested() -> bool {
-    gfx_host_requested(std::env::args().skip(1), GOLDFISH_HOST)
+fn gfx_host_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: &str) -> bool {
+    gfx_host_nonce(args, prefix).is_some()
+}
+
+pub(super) fn goldfish_nonce() -> Option<String> {
+    gfx_host_nonce(std::env::args().skip(1), GOLDFISH_HOST)
 }
 
 fn stage_dir(dir: &str, name: &str, ty: &str) -> Result<(), i32> {
@@ -187,6 +191,10 @@ fn gfx_modes_need_one_dedicated_host() {
     let vulkan = desktop.replace("144.", "144.vk.");
     assert!(gfx_host_requested([&vulkan], GOLDFISH_HOST));
     let asg = vulkan.replace(".vk.", ".vk.asg.");
+    for name in [desktop, &vulkan, &asg] {
+        assert_eq!(gfx_host_nonce([name], GOLDFISH_HOST).as_deref(),
+            Some("1234567890abcdef1234567890abcdef"));
+    }
     assert!(gfx_host_requested([&asg], GOLDFISH_HOST));
     assert!(!gfx_host_requested([&asg, &vulkan], GOLDFISH_HOST));
     for mode in [".asg.", ".asg.vk.", ".vk.asg.asg."] {
@@ -433,7 +441,7 @@ fn stage_cuttlefish(storage: &Storage, dir: &str) -> Result<Services, i32> {
 pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     stage_dir(dir, "bin", "vendor_file")?;
     stage_dir(dir, "etc/vintf/manifest", "vendor_configs_file")?;
-    let mut services = if goldfish_requested() {
+    let mut services = if goldfish_nonce().is_some() {
         stage_goldfish(dir)?
     } else {
         stage_cuttlefish(storage, dir)?
