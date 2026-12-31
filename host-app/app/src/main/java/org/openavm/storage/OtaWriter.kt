@@ -8,10 +8,8 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import org.tukaani.xz.BasicArrayCache
 
-// Only these fixed names may become files. Exclude firmware, boot and recovery.
-internal val systemImages = listOf("system", "system_ext", "product", "vendor", "odm", "mi_ext")
-private const val GIB = 1L shl 30
 private const val BUFFER = 256 * 1024
 
 internal fun checkRomCancellation() {
@@ -47,22 +45,36 @@ private class ExtentSink(
     }
 }
 
-/** Called with a freshly validated full manifest and an empty private directory. */
+internal sealed interface OtaProgress {
+    data class Writing(val name: String, val mebibytes: Long) : OtaProgress
+    data class Payload(val percent: Int) : OtaProgress
+    data class Verifying(val name: String) : OtaProgress
+}
+
+/** Called with a freshly validated manifest and an empty private directory. */
 internal class OtaWriter(
-    private val directory: File, private val progress: (String) -> Unit,
+    private val directory: File, private val progress: (OtaProgress) -> Unit,
 ) {
     private val chunk = ByteArray(BUFFER)
+    // A single OTA can contain thousands of independent XZ streams. Reuse
+    // dictionaries within this writer only, never across instances or jobs.
+    private val xzCache = BasicArrayCache()
 
-    fun write(report: RomPackageReport, body: InputStream, availableBytes: Long): List<OtaPartition> {
-        require(report.fullSystemCandidate) { "只能提取包含 system 数据的全量 OTA" }
+    fun write(
+        report: RomPackageReport, body: InputStream, availableBytes: Long, temporary: Boolean = false,
+    ): List<OtaPartition> {
+        require(if (temporary) report.canAuditIndependently else report.fullSystemCandidate) {
+            "无法独立还原系统分区"
+        }
         val manifest = report.manifest
         val block = manifest.blockSize
         require(block in 512L..65536L && block.countOneBits() == 1) { "暂不支持此 OTA 块大小" }
-        val parts = systemImages.mapNotNull { id -> manifest.plan.find { it.name == id && it.size > 0 } }
+        val selection = manifest.extraction
+        val parts = selection.partitions.map { id -> manifest.plan.first { it.name == id } }
         require(parts.firstOrNull()?.name == "system") { "缺少有效的 system 分区" }
-        val total = parts.sumOf { it.size }
-        require(total <= 32 * GIB) { "所选系统分区超过 32 GiB" }
-        require(availableBytes >= total + GIB) { "空间不足，提取后需保留 1 GiB" }
+        val total = selection.bytes
+        val required = requireNotNull(selection.requiredBytes) { "所选系统分区超过 32 GiB" }
+        require(availableBytes >= required) { "空间不足，提取后需保留 1 GiB" }
         val jobs = mutableListOf<Replacement>()
         for (part in parts) {
             require(!part.generatedBlocks) { "${part.name} 需要额外生成校验树或纠错码" }
@@ -93,7 +105,7 @@ internal class OtaWriter(
             checkRomCancellation()
             val percent = (completed * 100 / total).toInt()
             if (percent != previous) {
-                progress("正在提取 $name · 已写入 ${completed shr 20} MiB")
+                progress(OtaProgress.Writing(name, completed shr 20))
                 previous = percent
             }
             // Consume gaps so CRC and FILE_HASH also cover skipped partitions.
@@ -107,7 +119,7 @@ internal class OtaWriter(
             val hashed = DigestInputStream(body, MessageDigest.getInstance("SHA-256"))
             RandomAccessFile(directory.resolve("$name.img"), "rw").use { target ->
                 val sink = ExtentSink(target, op.targets, block)
-                val n = decodeOtaOperation(op.type, hashed, op.dataLength, maxBytes, sink)
+                val n = decodeOtaOperation(op.type, hashed, op.dataLength, maxBytes, sink, chunk, xzCache)
                 require(n > maxBytes - block) { "$name 解压后缺少完整目标块" }
             }
             op.dataHash?.let {
@@ -122,7 +134,7 @@ internal class OtaWriter(
     fun verify(parts: List<OtaPartition>) {
         for (part in parts) {
             checkRomCancellation()
-            progress("正在校验 ${part.name}.img")
+            progress(OtaProgress.Verifying(part.name))
             val file = directory.resolve("${part.name}.img")
             require(file.length() == part.size) { "${part.name} 目标分区长度不符" }
             val digest = MessageDigest.getInstance("SHA-256")

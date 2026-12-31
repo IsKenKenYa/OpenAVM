@@ -1,21 +1,25 @@
 # 卡刷包分区准备
 
-在「系统镜像」点「检查 ROM 卡刷包」，选择已保存到本机的全量 A/B OTA ZIP 或原始 payload.bin。默认只读预检。若需单独校验完整数据，先勾选「同时校验完整 payload.bin（较慢）」。只有清单看起来包含完整 system 的包才会显示「提取系统分区」。提取会自动校验，通常不必事先勾选全文校验。取消后可重试。
+在「系统」页的「卡刷包检查」中点「选择」，通过系统文件选择器打开本机的 A/B OTA ZIP 或 payload.bin。默认只读取清单。「完整校验 payload」会额外读取整个文件。提取和临时检查都包含全文校验，通常不需要提前开启。
+
+- **想检查另一个包**　已有提取结果时，含 AppOS 的 Debug 构建会提供「临时检查分区」。完成、失败或取消后释放临时分区，保留原有镜像和应用数据。原始文件不变。
+- **想保留分区**　只有全量候选且没有已保存的分区时，才可点「提取系统分区」。提取成功后，展开卡片可检查文件或移除分区。当前仅已适配的 Android 17 DP11 可以启动。
 
 ## 数据和信任边界
 
 - 通过 [SAF](../../host-app/app/src/main/java/org/openavm/storage/RomPackage.kt) 取得只读文档描述符，不申请持久授权。提取时重新打开同一 URI，复核头和清单的 SHA-256、属性及机型标识。检查过全文时再比对先前计算的 payload 摘要。
 - [提取器](../../host-app/app/src/main/java/org/openavm/storage/OtaWriter.kt) 按数据偏移依次读取，保留每个操作的原始目标块顺序。跳过的分区数据仍计入 payload 校验。不使用 ZIP 内的路径写盘。仅提取存在且有内容的 system、system_ext、product、vendor、odm、mi_ext。不会提取 boot、刷写固件、挂载宿主分区或执行包内脚本。
 - 接受 REPLACE、REPLACE_XZ、REPLACE_BZ 和 ZERO。按目标块限制解压输出，最多允许最后一块有零填充。XZ 单流限制 80 MiB 解码内存。每个目标分区都必须提供 SHA-256。操作哈希和 FILE_HASH 在声明时核对，ZIP 另查 payload 的 CRC。包内摘要不能认证厂商身份，尚无签名链或 AVB 验证。
-- 只支持根目录未再次压缩的 payload.bin，文件上限 128 GiB，清单上限 16 MiB，目标分区合计最多 32 GiB，要求额外保留 1 GiB 可用空间。拒绝需旧镜像的增量包、部分更新、目标块重叠、缺失、越界，以及需额外生成校验树或纠错数据的分区。
-- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，全部校验成功才在同一文件系统原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除已提取的分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
+- 只支持根目录未再次压缩的 payload.bin。文件上限 128 GiB，清单上限 16 MiB，目标分区合计最多 32 GiB。永久提取要求另留 1 GiB。拒绝需旧镜像的增量包、目标块重叠、缺失或越界，以及需额外生成校验树或纠错数据的分区。
+- 部分更新不能保存或启动。仅对明确标记为部分更新、minor 为 7–9、无源分区或快照合并依赖、所选分区可独立完整重建的包开放临时检查。要求包含 system，逐项验证目标摘要和块覆盖。旧版本依赖、清除数据、降级或回滚标记会阻止临时检查。详见 [AOSP 清单定义](https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto) 和[本地判定](../../host-app/app/src/main/java/org/openavm/storage/OtaManifest.kt)。
+- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，仅永久提取在全部校验成功后在同一文件系统原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
 - 重启时检查目录、普通文件、分区长度和回执以恢复清单。额外文件、符号链接或缺失的分区均会阻止使用。回执只用于识别候选，不能替代启动前的完整校验。
 
 ## 选择独立实例
 
 提取完成或重新打开应用后，调用[已有的 Rust 镜像检查器](../../crates/openavm-storage/src/android_img.rs)，每个分区读取至多 128 KiB。显示分区名、格式、大小及 EROFS 块大小。未知格式和检查失败分别提示。仅凭 ext4 魔数或 EROFS 超级块不能判断系统可以启动。
 
-仅含 AppOS 的 Debug 构建支持启动。提取结果必须只有一个 system，且大小和 SHA-256 均与下面的 DP11 样本相同。点「切换到卡刷包实例」返回首页，选择「启动系统」或「安装应用」。初次准备另需至少 5 GiB 可用空间。若原 GSI 也已导入，可用「GSI 镜像」与「卡刷包」切换，安装弹窗会再次显示目标。切换时恢复目标槽位的[联网设置](native-arm64.md#受限联网)。未设置时，普通启动默认联网，中国大陆网络检测地址默认关闭。
+启动需要含 AppOS 的 Debug 构建。提取结果必须只有一个 system，且大小和 SHA-256 均与下面的 DP11 样本相同。展开卡刷包卡片，点「在首页使用」返回首页，选择「启动系统」或「安装应用」。初次准备另需至少 5 GiB 可用空间。若原 GSI 也已导入，可用「GSI 镜像」与「卡刷包」切换，安装弹窗会再次显示目标。切换时恢复目标槽位的[联网设置](native-arm64.md#受限联网)。未设置时，普通启动默认联网，中国大陆网络检测地址默认关闭。
 
 | 选择 | 每次启动读取的镜像 | AppOS 系统副本、策略缓存和可写层 |
 | --- | --- | --- |
@@ -26,7 +30,9 @@
 
 ## 检查系统文件
 
-在含原生引擎的 Debug 包中，进入「导入系统」，在已提取的卡刷包下点「检查系统文件」。宿主通过 [PartitionAudit](../../host-app/app/src/main/java/org/openavm/storage/PartitionAudit.kt) 调用 AppOS 解包器，复用其 ext4、EROFS 和 APEX 读取逻辑。临时工作区上限为 16 GiB，预留 2 GiB 剩余空间。检查不会启动系统、替换 GSI 或刷写宿主。具体分区规则见[分区适配](../../scripts/appos/openavm_partitions.rs)。
+在含原生引擎的 Debug 包中，展开已保存的卡刷包并点「检查文件」。[PartitionAudit](../../host-app/app/src/main/java/org/openavm/storage/PartitionAudit.kt) 同样负责新包的临时检查。它调用 AppOS 的 ext4、EROFS 和 APEX 解包器，检查普通文件时将无需再读的内容解码到空输出流，保留系统属性、策略、清单和 APEX 等检查输入。临时结果不会生成可安装索引。详见[分区适配](../../scripts/appos/openavm_partitions.rs)和[流式读取补丁](../../scripts/appos/partition-stream.patch)。
+
+临时检查需至少有目标分区大小加 2.5 GiB 的可用空间，其中 2 GiB 留给系统，扫描工作区至少 512 MiB、最多 16 GiB。流式解码另有 32 GiB 上限。实际扫描可能用完工作区，此时停止并清理。原生扫描阶段限时 15 分钟，不含提取和哈希校验。主机检查已提取的镜像可运行 `bash scripts/check-appos-partitions.sh <镜像目录> <新输出目录> --audit`。
 
 | 2026-12-28 样本 | 检查环境 | 文件系统条目 | 已展开 APEX | 待选文件 |
 | --- | --- | ---: | ---: | ---: |
@@ -47,7 +53,7 @@
 
 若已有同一份 DP11 原镜像，可运行 `python scripts/ota-fixture.py --dp11 <system.img>` 将其封装为合成压缩包。该命令只接受固定大小和 SHA-256 的镜像，输出到同一测试目录，拒绝覆盖已有大包。只供本地检验，不分发用户镜像。
 
-V2417A 上实测从系统文件选择器打开 1,091,659,226 字节的测试 ZIP。首次取消曾被误报为读取失败。修复后在进度显示已写入 84 MiB 时取消，界面与临时目录均确认撤销。重新提取用时约 105 秒（从点击到观察到成功，含轮询间隔）。输出 system.img 为 2,133,286,912 字节，手机自带 cmp 对比原 GSI 无差异，两个文件的 SHA-256 均为 `2bc98fa49890e220e7b9b0a3386b07afccdbf6326208320985cc134007857554`。这是原版 Android 17 GSI 数据与合成 OTA 容器，不能据此推断已支持 HyperOS。尚未取得真实厂商卡刷包。
+V2417A 上实测从系统文件选择器打开 1,091,659,226 字节的测试 ZIP。首次取消曾被误报为读取失败。修复后在进度显示已写入 84 MiB 时取消，界面与临时目录均确认撤销。重新提取用时约 105 秒（从点击到观察到成功，含轮询间隔）。输出 system.img 为 2,133,286,912 字节，手机自带 cmp 对比原 GSI 无差异，两个文件的 SHA-256 均为 `2bc98fa49890e220e7b9b0a3386b07afccdbf6326208320985cc134007857554`。这是原版 Android 17 GSI 数据与合成 OTA 容器，不能据此推断已支持 HyperOS。
 
 ### V2417A 独立实例实测
 

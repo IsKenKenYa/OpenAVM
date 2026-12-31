@@ -103,8 +103,8 @@ class PreparedRomTest {
                 op(8, bz.size + first.size, xz, 2, 0), op(6, 0, byteArrayOf(), 1)))
             writeByteArray(13, part("boot", first, op(0, bz.size, first, 0)))
             writeByteArray(13, part("product", first, op(1, 0, bz, 0)))
-            if (error == "delta") writeUInt32(12, 7)
-            if (error == "partial") writeBool(16, true)
+            if (error == "delta" || error == "self-contained") writeUInt32(12, 7)
+            if (error == "partial" || error == "self-contained") writeBool(16, true)
         }
         val header = ByteBuffer.allocate(24)
             .putInt(0x43724155).putLong(2).putLong(manifest.size.toLong()).putInt(3).array()
@@ -245,21 +245,134 @@ class PreparedRomTest {
 
     @Test fun doesNotUseTheLastGiBOrEvictCaches() {
         val source = archive(data())
-        val limited = PreparedRomStore(root) { (1L shl 30) + 16383L }
+        val checked = inspectRomPackage(source)
+        val selection = checked.manifest.extraction
+        val required = requireNotNull(selection.requiredBytes)
+        assertEquals((1L shl 30) + 16384L, required)
+        val limited = PreparedRomStore(root) { required - 1 }
         assertThrows(IllegalArgumentException::class.java) {
-            limited.prepare(source, inspectRomPackage(source))
+            limited.prepare(source, checked)
         }
         assertFalse(root.resolve("partial").exists())
         assertNull(store.current())
+        val prepared = PreparedRomStore(root) { required }.prepare(source, checked)
+        assertEquals(selection.partitions, prepared.partitions)
+        assertEquals(selection.bytes, prepared.bytes)
+    }
+
+    @Test fun inspectingANewPackageLeavesSavedPartitionsInPlace() {
+        val source = archive(data())
+        val saved = store.prepare(source, inspectRomPackage(source))
+        val other = archive(data() + byteArrayOf(1))
+        val checked = inspectRomPackage(other) {}
+        assertTrue(checked.fullSystemCandidate)
+        assertThrows(IllegalArgumentException::class.java) { store.prepare(other, checked) }
+        assertEquals(saved, store.current())
+        assertArrayEquals(second + zero + first, root.resolve("ready/system.img").readBytes())
+        assertFalse(root.resolve("partial").exists())
+    }
+
+    @Test fun temporaryAuditScansVerifiedImagesWithoutReplacingThePublishedSlot() = runBlocking {
+        val original = archive(data())
+        val saved = store.prepare(original, inspectRomPackage(original))
+        val receipt = root.resolve("ready/verified.txt").readBytes()
+        val other = archive(data() + byteArrayOf(42))
+        val checked = inspectRomPackage(other) {}
+        val required = requireNotNull(checked.manifest.extraction.auditRequiredBytes())
+        val partial = root.resolve("partial")
+        val auditor = PreparedRomStore(root) { if (it == partial) required else MIN_AUDIT_FREE_BYTES }
+        val report = PartitionAudit(2, 1, 20, 3, 0, 37, true, false)
+        val result = auditor.auditDocument(checked, {}, { read -> runRomIo { read(other) } }) { staged, limit ->
+            assertTrue(saved.id != staged.id)
+            assertEquals(staged.id, partial.resolve("verified.txt").readLines().first())
+            assertEquals(checked.manifest.extraction.partitions, staged.partitions)
+            assertArrayEquals(second + zero + first, partial.resolve("system.img").readBytes())
+            assertArrayEquals(first, partial.resolve("product.img").readBytes())
+            assertFalse(partial.resolve("boot.img").exists())
+            assertEquals(512L shl 20, limit)
+            assertArrayEquals(receipt, root.resolve("ready/verified.txt").readBytes())
+            report
+        }
+        assertEquals(report, result)
+        assertFalse(partial.exists())
+        assertArrayEquals(receipt, root.resolve("ready/verified.txt").readBytes())
+        assertEquals(saved, store.current())
+        assertTrue(other.isFile)
+    }
+
+    @Test fun temporaryAuditRejectsChangedDocumentsAndSpaceLossBeforeCallingTheScanner() {
+        val source = archive(data())
+        val checked = inspectRomPackage(source)
+        val required = requireNotNull(checked.manifest.extraction.auditRequiredBytes())
+        val partial = root.resolve("partial")
+        fun reject(file: File, before: Long = required, after: Long = MIN_AUDIT_FREE_BYTES) {
+            val auditor = PreparedRomStore(root) { if (it == partial) before else after }
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking {
+                    auditor.auditDocument(checked, {}, { it(file) }) { _, _ -> error("must not scan") }
+                }
+            }
+            assertFalse(partial.exists())
+            assertFalse(root.resolve("ready").exists())
+        }
+        reject(archive(data("missing")))
+        reject(source, before = required - 1)
+        reject(source, after = MIN_AUDIT_FREE_BYTES - 1)
+    }
+
+    @Test(timeout = 10000) fun temporaryAuditReleasesTheLockAndDeletesOnlyPartialOnFailureOrCancel() = runBlocking {
+        val source = archive(data())
+        val checked = inspectRomPackage(source)
+        val saved = store.prepare(source, checked)
+        val auditor = PreparedRomStore(root) { 4L shl 30 }
+        val started = CompletableDeferred<Unit>()
+        val worker = launch(Dispatchers.IO) {
+            auditor.auditDocument(checked, {}, { it(source) }) { _, _ ->
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        started.await()
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { auditor.audit(saved.id) { _, _ -> error("audit holds the slot") } }
+        }
+        worker.cancelAndJoin()
+        assertFalse(root.resolve("partial").exists())
+        assertThrows(java.io.IOException::class.java) {
+            runBlocking {
+                auditor.auditDocument(checked, {}, { it(source) }) { _, _ -> throw java.io.IOException() }
+            }
+        }
+        assertFalse(root.resolve("partial").exists())
+        assertEquals(saved, store.current())
+        assertTrue(source.isFile)
+    }
+
+    @Test fun selfContainedPartialTargetsCanBeScannedButNeverPublished() = runBlocking {
+        val file = archive(data("self-contained"))
+        val checked = inspectRomPackage(file)
+        assertFalse(checked.fullSystemCandidate)
+        assertTrue(checked.canAuditIndependently)
+        val auditor = PreparedRomStore(root) { 4L shl 30 }
+        assertThrows(IllegalArgumentException::class.java) { auditor.prepare(file, checked) }
+        val digest = auditor.auditDocument(checked, {}, { it(file) }) { staged, _ ->
+            assertEquals(listOf("system", "product"), staged.partitions)
+            assertArrayEquals(second + zero + first, root.resolve("partial/system.img").readBytes())
+            assertFalse(root.resolve("partial/boot.img").exists())
+            staged.payloadSha256
+        }
+        assertEquals(inspectRomPackage(file) {}.payloadSha256, digest)
+        assertFalse(root.resolve("partial").exists())
+        assertNull(auditor.current())
     }
 
     @Test fun differentDocumentCancellationAndInterruptedPublicationCannotLeakPartialResults() {
         val original = archive(data())
         val report = inspectRomPackage(original)
         assertThrows(IllegalArgumentException::class.java) { store.prepare(archive(data("missing")), report) }
-        for (stage in listOf("正在提取", "正在校验完整", "正在校验 product")) {
+        for (stage in listOf(OtaProgress.Writing::class, OtaProgress.Payload::class, OtaProgress.Verifying::class)) {
             assertThrows(CancellationException::class.java) {
-                store.prepare(original, report) { if (it.startsWith(stage)) throw CancellationException() }
+                store.prepare(original, report) { if (it::class == stage) throw CancellationException() }
             }
             assertFalse(root.resolve("partial").exists())
             assertNull(store.current())

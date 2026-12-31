@@ -26,6 +26,8 @@ private const val HEADER = 24
 private const val MAX_MANIFEST = 16 * 1024 * 1024
 private const val MAX_PACKAGE = 128L * 1024 * 1024 * 1024
 
+internal enum class RomPackageType { FULL_CANDIDATE, INCREMENTAL, PARTIAL, MISSING_SYSTEM, EMPTY_SYSTEM }
+
 internal data class RomPackageReport(
     val manifest: OtaManifest,
     val device: String?,
@@ -36,35 +38,29 @@ internal data class RomPackageReport(
     val declaredPayloadHash: String?,
     val payloadSha256: String? = null,
     val checkedPayloadHash: Boolean = false,
+    val declaredSdk: Int? = null,
+    private val auditBlocked: Boolean = false,
 ) {
-    val fullSystemCandidate get() = !incremental && !manifest.partialUpdate && manifest.hasSystemPayload
+    val type = when {
+        incremental -> RomPackageType.INCREMENTAL
+        manifest.partialUpdate -> RomPackageType.PARTIAL
+        "system" !in manifest.partitions -> RomPackageType.MISSING_SYSTEM
+        !manifest.hasSystemPayload -> RomPackageType.EMPTY_SYSTEM
+        else -> RomPackageType.FULL_CANDIDATE
+    }
+    val fullSystemCandidate get() = type == RomPackageType.FULL_CANDIDATE
 
-    fun describe(): String = buildString {
-        append(when {
-            incremental -> "增量 OTA，需要对应的旧版分区"
-            manifest.partialUpdate -> "部分分区更新，缺少完整系统"
-            "system" !in manifest.partitions -> "未找到 system 分区"
-            !manifest.hasSystemPayload -> "system 分区没有可用的镜像数据"
-            else -> "全量 OTA 候选"
-        })
-        if (manifest.dynamicPartitions) append(" · 动态分区")
-        device?.let { append("\n设备代号 ").append(it) }
-        build?.let { append("\n目标版本 ").append(it) }
-        val names = manifest.partitions
-        val important = listOf("system", "system_ext", "product", "vendor", "odm", "boot", "vendor_boot")
-        val preview = (important.filter { it in names } + names).distinct().take(8)
-        val size = manifest.expandedBytes
-        val display = if (size < 1048576) "$size B" else "${size / 1048576} MiB"
-        append("\n共 ${names.size} 个分区，声明展开大小 $display，块大小 ${manifest.blockSize} B")
-        append("\n").append(preview.joinToString("、"))
-        if (names.size > preview.size) append("…")
-        append("\n更新操作 ").append(manifest.operationTypes.joinToString("、").ifEmpty { "无" })
-        append(if (checkedMetadata) "\n清单摘要与包内声明一致。" else "\n没有可核对的清单摘要。")
-        if (payloadSha256 != null) {
-            append(if (checkedPayloadHash) "\npayload 全文摘要与包内声明一致。" else "\n包内未声明 payload 全文摘要。")
-            append("\nSHA-256 ").append(payloadSha256).append('\n')
-        }
-        append("未校验整包或签名，未导入。当前引擎仅能启动已适配的 Android 17 GSI。")
+    // An audit is disposable. Never use this predicate to publish a prepared ROM or allow boot.
+    val canAuditIndependently get() = !auditBlocked && (fullSystemCandidate || manifest.independentPartial)
+}
+
+private fun Map<String, String>.blocksIndependentAudit() = any { (key, value) ->
+    when (key.trim().lowercase().replace('_', '-')) {
+        "pre-build", "pre-build-incremental" -> value.isNotBlank()
+        "wipe", "ota-wipe", "powerwash", "downgrade", "ota-downgrade", "spl-downgrade",
+        "ota-spl-downgrade", "rollback", "is-rollback", "ota-rollback" ->
+            value.trim().lowercase() !in listOf("0", "no", "false")
+        else -> false
     }
 }
 
@@ -190,6 +186,11 @@ private fun readOta(
         checkedMetadata = "METADATA_HASH" in properties,
         metadataSha256 = actual.toHexString(),
         declaredPayloadHash = properties["FILE_HASH"],
+        // Optional display hint only. A vendor fingerprint may refer to an older platform.
+        declaredSdk = ota["post-sdk-level"]?.let { raw ->
+            raw.toIntOrNull()?.takeIf { it > 0 && it.toString() == raw }
+        },
+        auditBlocked = ota.blocksIndependentAudit() || properties.blocksIndependentAudit(),
     )
     if (verifyPayload == null) return report
 

@@ -649,7 +649,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         val isGsi = slot == ImageSlot.SYSTEM_GSI
         ImageSource(
             title = if (isGsi && ready) gsiName else stringResource(slot.titleRes),
-            isGsi = isGsi, ready = ready, busy = isBusy, useGsi = { selectSystem(null) },
+            isGsi = isGsi, ready = ready, busy = isBusy, current = isGsi && ota == null,
+            useGsi = { selectSystem(null) },
         ) {
             pendingSlotName = slot.name
             safPicker.launch(arrayOf("*/*"))
@@ -1005,15 +1006,13 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             }
             if (page == HomePage.IMAGES) {
                 item(key = "images") {
-                    HomePanels(system = { ImportSlot(ImageSlot.SYSTEM_GSI) }, details = {
-                        Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLowest) {
-                            Column(Modifier.fillMaxWidth().padding(20.dp)) {
-                                RomPackagePanel(rom, isBusy, verifyRom, onVerify = { verifyRom = it },
-                                    onUse = { selectSystem(prepared?.id) }) {
-                                    rom.clearSelection()
-                                    romPicker.launch(arrayOf("*/*"))
-                                }
-                            }
+                    HomePanels(system = {
+                        ImportSlot(ImageSlot.SYSTEM_GSI)
+                        PreparedSystem(rom, current = ota != null, busy = isBusy) { selectSystem(prepared?.id) }
+                    }, details = {
+                        RomPackagePanel(rom, isBusy, verifyRom, onVerify = { verifyRom = it }) {
+                            rom.clearSelection()
+                            romPicker.launch(arrayOf("*/*"))
                         }
                     })
                 }

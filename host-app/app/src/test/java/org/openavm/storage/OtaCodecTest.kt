@@ -15,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.tukaani.xz.BasicArrayCache
 import org.tukaani.xz.LZMA2Options
 import org.tukaani.xz.MemoryLimitException
 import org.tukaani.xz.XZOutputStream
@@ -34,6 +35,20 @@ class OtaCodecTest {
         }
         encoder.use { it.write(data) }
         return result.toByteArray()
+    }
+
+    @Test fun sharedScratchDoesNotLeakOutputAcrossIndependentOperations() {
+        val cache = BasicArrayCache()
+        val buffer = ByteArray(513) { -1 }
+        for ((index, type) in (all + "REPLACE_XZ").withIndex()) {
+            val target = ByteArray(256 * 1024 - index * 619) { (it + index).toByte() }
+            val packed = pack(type, target)
+            val output = ByteArrayOutputStream()
+            val size = decodeOtaOperation(type, packed.inputStream(), packed.size.toLong(), target.size.toLong(),
+                output, buffer, cache)
+            assertEquals(target.size.toLong(), size)
+            assertArrayEquals(target, output.toByteArray())
+        }
     }
 
     @Test fun streamsLargeReplacementsWithoutReadingTheNextOperationOrClosingCallerStreams() {

@@ -7,6 +7,7 @@ import java.io.InterruptedIOException
 import java.io.OutputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.apache.commons.io.input.BoundedInputStream
+import org.tukaani.xz.ArrayCache
 import org.tukaani.xz.SingleXZInputStream
 
 // Room for the 64 MiB dictionary of XZ preset 9 and decoder state.
@@ -24,8 +25,10 @@ internal fun decodeOtaOperation(
     packedBytes: Long,
     maxOutputBytes: Long,
     output: OutputStream,
+    buffer: ByteArray = ByteArray(COPY_BUFFER_BYTES),
+    xzCache: ArrayCache = ArrayCache.getDefaultCache(),
 ): Long {
-    require(packedBytes > 0 && maxOutputBytes > 0) { "OTA 更新操作长度异常" }
+    require(packedBytes > 0 && maxOutputBytes > 0 && buffer.isNotEmpty()) { "OTA 更新操作长度异常" }
     checkInterruption()
     val bounded = BoundedInputStream.builder().apply {
         setInputStream(CancellableInput(input))
@@ -40,12 +43,11 @@ internal fun decodeOtaOperation(
             require(packedBytes <= maxOutputBytes) { "OTA 原始数据超过目标范围" }
             source
         }
-        "REPLACE_XZ" -> SingleXZInputStream(source, XZ_MEMORY_KIB)
+        "REPLACE_XZ" -> SingleXZInputStream(source, XZ_MEMORY_KIB, xzCache)
         "REPLACE_BZ" -> BZip2CompressorInputStream(source, false)
         else -> throw IllegalArgumentException("不支持的 OTA 替换操作")
     }
     return decoder.use {
-        val buffer = ByteArray(COPY_BUFFER_BYTES)
         var written = 0L
         while (true) {
             checkInterruption()

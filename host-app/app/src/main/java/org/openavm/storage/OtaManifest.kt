@@ -23,6 +23,15 @@ internal data class OtaPartition(
     val generatedBlocks: Boolean,
 )
 
+// Extraction is limited to these fixed names. Firmware, boot and recovery stay in the package.
+internal val systemImages = listOf("system", "system_ext", "product", "vendor", "odm", "mi_ext")
+private const val GIB = 1L shl 30
+
+internal data class OtaExtraction(val partitions: List<String>, val bytes: Long) {
+    // Check the output limit before adding the reserve, even for a manifest near Long.MAX_VALUE.
+    val requiredBytes: Long? = if (bytes <= 32 * GIB) bytes + GIB else null
+}
+
 internal data class OtaManifest(
     val partitions: List<String>,
     val hasSource: Boolean,
@@ -32,7 +41,9 @@ internal data class OtaManifest(
     val operationTypes: Set<String>,
     val blockSize: Long,
     val hasSystemPayload: Boolean,
+    val extraction: OtaExtraction,
     val plan: List<OtaPartition> = emptyList(),
+    val independentPartial: Boolean = false,
 )
 
 /**
@@ -75,17 +86,21 @@ private enum class Operation(val usesSource: Boolean, val hasData: Boolean = tru
 private class ManifestReader(private val input: CodedInputStream, capturePlan: Boolean) {
     // Protobuf fields need not be ordered. Keep one summary per partition until
     // the manifest's block size, delta version and partial-update flag are known.
-    private data class Coverage(val bytes: Long, val endBlock: Long, val hasGap: Boolean)
+    private data class Coverage(
+        val bytes: Long, val endBlock: Long, val hasGap: Boolean, val directlyWritable: Boolean,
+    ) {
+        fun complete(block: Long) = !hasGap && endBlock == bytes / block && bytes % block == 0L
+    }
 
-    private val names = mutableListOf<String>()
     private val uniqueNames = mutableSetOf<String>()
     private val operations = mutableSetOf<String>()
-    private val coverage = mutableListOf<Coverage>()
+    private val coverage = linkedMapOf<String, Coverage>()
     private val plan = if (capturePlan) mutableListOf<OtaPartition>() else null
     private var hasSystemPayload = false
     private var minimumBlockSize = 1L
     private var maximumBlockSize = 0xffff_ffffL
     private var needsSource = false
+    private var sourceHints = false
     private var expanded = 0L
     private var dataEnd = 0L
     private var fieldsLeft = 1_000_000
@@ -97,6 +112,7 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
         var signatureSize: Long? = null
         var dynamic = false
         var partial = false
+        var minor = 0L
         fields(repeated = (1 shl 13) or (1 shl 17)) { number ->
             when (number) {
                 1, 2, in 6..11 -> throw IllegalArgumentException("OTA v2 清单混入旧版分区字段")
@@ -104,9 +120,8 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
                 4 -> signatureOffset = integer()
                 5 -> signatureSize = integer()
                 12 -> {
-                    val minor = integer()
+                    minor = integer()
                     require(minor <= 0xffff_ffffL) { "OTA 次版本号超出范围" }
-                    if (minor != 0L) needsSource = true
                 }
                 13 -> message { partition() }
                 15 -> {
@@ -117,33 +132,44 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
                 else -> skip()
             }
         }
-        require(names.isNotEmpty() && expanded > 0) { "OTA 清单缺少可用分区" }
+        require(coverage.isNotEmpty() && expanded > 0) { "OTA 清单缺少可用分区" }
         require(blockSize in minimumBlockSize..maximumBlockSize) { "OTA 块大小或原始数据长度异常" }
-        for (target in coverage) {
+        // Keep nonzero minor versions out of permanent imports, even without source operations.
+        val incremental = needsSource || minor != 0L
+        for (target in coverage.values) {
             val blocks = target.bytes / blockSize
             require(target.endBlock <= blocks) { "OTA 目标块超出分区范围" }
-            if (!needsSource && !partial) {
-                require(!target.hasGap && target.endBlock == blocks && target.bytes % blockSize == 0L) {
-                    "全量 OTA 未覆盖整个目标分区"
-                }
+            if (!incremental && !partial) {
+                require(target.complete(blockSize)) { "全量 OTA 未覆盖整个目标分区" }
             }
         }
         val end = signatureOffset ?: dataSize
         require((signatureOffset == null) == (signatureSize == null) && end <= dataSize &&
             (signatureSize ?: 0L) == dataSize - end && dataEnd <= end) { "OTA 数据范围与清单不符" }
+        val selected = systemImages.filter { (coverage[it]?.bytes ?: 0L) > 0 }
+        // AOSP payload_constants: partial updates start at minor 7, LZ4DIFF is minor 9.
+        // Only the temporary audit may consider these source-independent target images.
+        val independent = partial && minor in 7L..9L && !needsSource && !sourceHints && hasSystemPayload &&
+            selected.firstOrNull() == "system" && selected.all { name ->
+                val target = coverage.getValue(name)
+                target.directlyWritable && target.complete(blockSize)
+            }
         return OtaManifest(
-            names, needsSource, expanded, dynamic, partial, operations, blockSize, hasSystemPayload, plan.orEmpty(),
+            coverage.keys.toList(), incremental, expanded, dynamic, partial, operations, blockSize, hasSystemPayload,
+            OtaExtraction(selected, selected.sumOf { coverage.getValue(it).bytes }), plan.orEmpty(),
+            independentPartial = independent,
         )
     }
 
     private fun partition() {
-        require(names.size < 512) { "OTA 分区过多" }
+        require(coverage.size < 512) { "OTA 分区过多" }
         var name: String? = null
         var size: Long? = null
         var hash: ByteArray? = null
         var generated = false
         val steps = plan?.let { mutableListOf<OtaOperation>() }
         var hasReplacement = false
+        var supported = true
         // Only this per-partition index is sorted. A single replacement can
         // supply several out-of-order extents, in exactly the encoded sequence.
         val targets = mutableListOf<OtaExtent>()
@@ -161,13 +187,21 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
                 }
                 7 -> message { size = partitionSize { hash = it } }
                 8 -> message {
-                    val kind = operation(targets, steps)
-                    if (kind.hasData && !kind.usesSource) hasReplacement = true
+                    when (operation(targets, steps)) {
+                        Operation.REPLACE, Operation.REPLACE_BZ, Operation.REPLACE_XZ -> hasReplacement = true
+                        Operation.ZERO -> Unit
+                        else -> supported = false
+                    }
                 }
                 // update_engine may generate verity and FEC blocks locally.
                 11, 15 -> message {
                     generated = true
                     targets.add(destination())
+                }
+                18 -> {
+                    // COW merge operations can refer to the source partition during snapshot merge.
+                    sourceHints = true
+                    skip()
                 }
                 else -> skip()
             }
@@ -185,10 +219,9 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
             if (range.startBlock > end) gap = true
             end = range.startBlock + range.blockCount
         }
-        coverage += Coverage(bytes, end, gap)
+        coverage[id] = Coverage(bytes, end, gap, supported && !generated && hash != null)
         if (id == "system") hasSystemPayload = hasReplacement
         expanded += bytes
-        names += id
         plan?.add(OtaPartition(id, bytes, hash, steps.orEmpty(), generated))
     }
 
@@ -197,7 +230,7 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
         fields {
             when {
                 it == 1 -> size = integer()
-                it == 2 && plan != null && onHash != null -> onHash(sha256())
+                it == 2 && onHash != null -> onHash(sha256())
                 else -> skip()
             }
         }
@@ -246,7 +279,7 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
                     needsSource = true
                     message { fields { skip() } }
                 }
-                5 -> if (integer() > 0) needsSource = true
+                5 -> if (integer() > 0) needsSource = true else sourceHints = true
                 6 -> message {
                     val range = destination()
                     require(range.blockCount <= Long.MAX_VALUE - blocks) { "OTA 目标块总数溢出" }

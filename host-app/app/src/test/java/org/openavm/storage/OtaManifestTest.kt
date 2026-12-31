@@ -16,6 +16,7 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,7 +82,9 @@ class OtaManifestTest {
         assertEquals(4096L, report.manifest.blockSize)
         assertEquals(setOf("REPLACE", "ZERO"), report.manifest.operationTypes)
         assertTrue(report.manifest.hasSystemPayload)
-        assertTrue(report.describe().contains("全量 OTA 候选"))
+        assertEquals(RomPackageType.FULL_CANDIDATE, report.type)
+        assertTrue(report.fullSystemCandidate)
+        assertTrue(report.canAuditIndependently)
         ZipFile(zip).use {
             val text = it.getInputStream(it.getEntry("payload_properties.txt")).bufferedReader().use { r -> r.readText() }
             val encoded = text.lineSequence().single { line -> line.startsWith("FILE_HASH=") }.substringAfter('=')
@@ -91,9 +94,24 @@ class OtaManifestTest {
         val raw = inspectRomPackage(temp.newFile().apply { writeBytes(data) })
         assertEquals(report.manifest, raw.manifest)
         assertFalse(raw.checkedMetadata)
+        assertNull(raw.declaredSdk)
         // Optional, synthetic SAF fixture for the physical-device smoke test.
         System.getenv("OPENAVM_OTA_TEST_FIXTURES")?.let { dir ->
             zip.copyTo(File(dir, "OpenAVM-TEST-ONLY.zip"), overwrite = false)
+        }
+    }
+
+    @Test fun onlyAnExplicitPositiveDecimalSdkIsShownRegardlessOfTheBuildFingerprint() {
+        val bytes = payload()
+        val fingerprint = "post-build=brand/product/device:14/old/123:user/release-keys\n"
+        val file = archive(bytes, fingerprint + "post-sdk-level=37\n")
+        assertEquals(37, inspectRomPackage(file).declaredSdk)
+        assertEquals(37, inspectRomPackage(file) {}.declaredSdk)
+        assertNull(inspectRomPackage(archive(bytes, fingerprint)).declaredSdk)
+        for (invalid in listOf("", "-1", "+37", "0", "037", "37.0", "37|38", "2147483648", "７")) {
+            val checked = inspectRomPackage(archive(bytes, fingerprint + "post-sdk-level=$invalid\n"))
+            assertNull(checked.declaredSdk)
+            assertTrue(checked.fullSystemCandidate)
         }
     }
 
@@ -135,7 +153,9 @@ class OtaManifestTest {
     @Test fun requiredBaseOverridesFullCandidate() {
         val report = inspectRomPackage(archive(payload(), "pre-build-incremental=old\n"))
         assertTrue(report.incremental)
-        assertFalse(report.describe().contains("全量 OTA 候选"))
+        assertEquals(RomPackageType.INCREMENTAL, report.type)
+        assertFalse(report.fullSystemCandidate)
+        assertFalse(report.canAuditIndependently)
     }
 
     @Test fun metadataAndPayloadHaveBounds() {
@@ -176,11 +196,15 @@ class OtaManifestTest {
         name: String = "system",
         bytes: Long = 4096,
         op: ByteArray? = operation(6),
+        hash: ByteArray? = null,
         extra: CodedOutputStream.() -> Unit = {},
     ) = proto {
         writeByteArray(13, proto {
             writeString(1, name)
-            writeByteArray(7, proto { writeUInt64(1, bytes) })
+            writeByteArray(7, proto {
+                writeUInt64(1, bytes)
+                if (hash != null) writeByteArray(2, hash)
+            })
             if (op != null) writeByteArray(8, op)
             extra()
         })
@@ -188,6 +212,96 @@ class OtaManifestTest {
 
     private fun rejected(bytes: ByteArray, dataSize: Long = 0) {
         assertThrows(IllegalArgumentException::class.java) { inspectOtaManifest(bytes, dataSize) }
+    }
+
+    private val auditBlock = ByteArray(4096) { (it % 251).toByte() }
+    private fun auditPayload(parts: ByteArray, minor: Int = 7, partial: Boolean = true): ByteArray {
+        val manifest = parts + proto {
+            writeUInt32(12, minor)
+            writeBool(16, partial)
+        }
+        val header = ByteBuffer.allocate(24).putInt(0x43724155).putLong(2)
+            .putLong(manifest.size.toLong()).putInt(0)
+        return header.array() + manifest + auditBlock
+    }
+
+    @Test fun completePartialTargetsCanOnlyBeAuditedWithOrWithoutAPlan() {
+        val system = partition(op = operation(0, size = 4096), hash = sha256(auditBlock))
+        val parts = system + partition("vendor", hash = sha256(ByteArray(4096))) + partition("boot")
+        for (minor in 7..9) {
+            val file = archive(auditPayload(parts, minor), "wipe=0\nota-downgrade=no\n")
+            val preview = inspectRomPackage(file)
+            assertTrue(preview.manifest.plan.isEmpty())
+            assertTrue(preview.manifest.hasSource)
+            assertTrue(preview.incremental)
+            assertEquals(RomPackageType.INCREMENTAL, preview.type)
+            assertFalse(preview.fullSystemCandidate)
+            assertTrue(preview.canAuditIndependently)
+            val checked = readRomPackage(file, {}) { detail, _ ->
+                assertEquals(preview.manifest, detail.manifest.copy(plan = emptyList()))
+                assertTrue(detail.canAuditIndependently)
+                assertFalse(detail.fullSystemCandidate)
+            }
+            assertTrue(checked.checkedPayloadHash)
+            assertTrue(checked.canAuditIndependently)
+            assertFalse(checked.fullSystemCandidate)
+        }
+        for (minor in listOf(0, 6, 10, 100)) {
+            assertFalse(inspectRomPackage(archive(auditPayload(parts, minor))).canAuditIndependently)
+        }
+        assertFalse(inspectRomPackage(archive(auditPayload(parts, partial = false))).canAuditIndependently)
+        // Eligibility checks operation descriptors. Decoding and validating the output run in the writer.
+        for (kind in listOf(1, 8)) {
+            val compressed = partition(op = operation(kind, size = 128), hash = sha256(auditBlock))
+            assertTrue(inspectRomPackage(archive(auditPayload(compressed))).canAuditIndependently)
+        }
+    }
+
+    @Test fun partialAuditRequiresRealSystemDataAndDirectCoverageOfEachSelectedImage() {
+        val hash = sha256(auditBlock)
+        val replacement = operation(0, size = 4096)
+        val system = partition(op = replacement, hash = hash)
+        for (parts in listOf(
+            partition("vendor", op = replacement, hash = hash), partition(hash = hash),
+            partition(op = replacement), partition(op = replacement, hash = byteArrayOf()),
+            system + partition("vendor"), system + partition("product", op = operation(7), hash = hash),
+            system + partition("vendor", bytes = 8192, hash = hash),
+            system + partition("vendor", bytes = 8192, op = operation(6, start = 1), hash = hash),
+            system + partition("vendor", bytes = 4097, hash = hash),
+            system + partition("vendor", bytes = 8192, hash = hash) { writeByteArray(11, extent(1, 1)) },
+            system + partition("vendor", bytes = 8192, hash = hash) { writeByteArray(15, extent(1, 1)) },
+        )) {
+            assertFalse(inspectRomPackage(archive(auditPayload(parts))).canAuditIndependently)
+        }
+    }
+
+    @Test fun partialAuditRejectsSourceReferencesEvenOutsideTheSelectedImages() {
+        val system = partition(op = operation(0, size = 4096), hash = sha256(auditBlock))
+        for (other in listOf(
+            partition("boot") { writeByteArray(6, proto { writeUInt64(1, 4096) }) },
+            partition("boot") { writeByteArray(18, proto { writeByteArray(2, extent(0, 1)) }) },
+            partition("boot", op = operation(4)),
+            partition("boot", op = operation(6) + proto { writeByteArray(4, extent(0, 1)) }),
+            partition("boot", op = operation(6) + proto { writeUInt64(5, 0) }),
+            partition("boot", op = operation(6) + proto { writeUInt64(5, 4096) }),
+            partition("boot", op = operation(6) + proto { writeByteArray(9, sha256(auditBlock)) }),
+        )) {
+            assertFalse(inspectRomPackage(archive(auditPayload(system + other))).canAuditIndependently)
+        }
+    }
+
+    @Test fun baseRequirementsDowngradesAndWipesCannotUseTheIndependentAudit() {
+        val data = auditPayload(partition(op = operation(0, size = 4096), hash = sha256(auditBlock)))
+        for (metadata in listOf("pre-build=old", "pre-build-incremental=1", "wipe=1",
+            "ota-wipe=yes", "ota-downgrade=yes", "spl-downgrade=true", "ota-rollback=1")) {
+            val report = inspectRomPackage(archive(data, "$metadata\n"))
+            assertFalse(report.canAuditIndependently)
+            assertFalse(report.fullSystemCandidate)
+        }
+        assertFalse(inspectRomPackage(archive(data, props = "POWERWASH=1")).canAuditIndependently)
+        val full = inspectRomPackage(archive(payload(), "wipe=1\n"))
+        assertTrue(full.fullSystemCandidate)
+        assertFalse(full.canAuditIndependently)
     }
 
     @Test fun emptyZeroedOrDiscardedSystemIsNotAFullCandidateEvenWithOtherImageData() {
@@ -198,8 +312,42 @@ class OtaManifestTest {
                 .putLong(manifest.size.toLong()).putInt(0)
             val report = inspectRomPackage(archive(header.array() + manifest + ByteArray(4096)))
             assertFalse(report.manifest.hasSystemPayload)
-            assertFalse(report.describe().contains("全量 OTA 候选"))
+            assertEquals(RomPackageType.EMPTY_SYSTEM, report.type)
+            assertFalse(report.fullSystemCandidate)
         }
+    }
+
+    @Test fun partialUpdatesAndPackagesWithoutSystemAreDistinctAndCannotBeExtracted() {
+        fun check(manifest: ByteArray, expected: RomPackageType) {
+            val header = ByteBuffer.allocate(24).putInt(0x43724155).putLong(2)
+                .putLong(manifest.size.toLong()).putInt(0)
+            val report = inspectRomPackage(archive(header.array() + manifest + ByteArray(4096)))
+            assertEquals(expected, report.type)
+            assertFalse(report.fullSystemCandidate)
+        }
+        check(partition("vendor", op = operation(0, size = 4096)), RomPackageType.MISSING_SYSTEM)
+        check(partition(op = operation(0, size = 4096)) + proto { writeBool(16, true) }, RomPackageType.PARTIAL)
+    }
+
+    @Test fun extractionPreviewExcludesFirmwareAndEmptyPartitionsWithoutCapturingTheWritePlan() {
+        val bytes = partition("boot") + partition("mi_ext") + partition("vendor", bytes = 0, op = null) +
+            partition("product") + partition("system", op = operation(0, size = 4096)) + partition("vendor_boot")
+        val manifest = inspectOtaManifest(bytes, 4096)
+        assertTrue(manifest.plan.isEmpty())
+        assertEquals(5 * 4096L, manifest.expandedBytes)
+        assertEquals(listOf("system", "product", "mi_ext"), manifest.extraction.partitions)
+        assertEquals(3 * 4096L, manifest.extraction.bytes)
+        assertEquals((1L shl 30) + 3 * 4096, manifest.extraction.requiredBytes)
+    }
+
+    @Test fun extractionLimitAppliesToSelectedOutputBeforeAddingTheReserve() {
+        val limit = 32L shl 30
+        val system = partition(op = operation(0, size = 4096))
+        val product = partition("product", limit - 4096, operation(6, blocks = limit / 4096 - 1))
+        val bytes = system + product + partition("boot")
+        assertEquals(33L shl 30, inspectOtaManifest(bytes, 4096).extraction.requiredBytes)
+        assertNull(inspectOtaManifest(bytes + partition("vendor"), 4096).extraction.requiredBytes)
+        assertNull(OtaExtraction(listOf("system"), Long.MAX_VALUE).requiredBytes)
     }
 
     @Test fun lateBlockSizeAndUnorderedExtentsUseTheDeclaredGeometry() {

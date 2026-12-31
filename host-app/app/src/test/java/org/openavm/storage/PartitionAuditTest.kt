@@ -3,8 +3,8 @@ package org.openavm.storage
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.openavm.userspace.GuestOutput
 
@@ -21,15 +21,22 @@ class PartitionAuditTest {
         assertEquals(16 * gib, auditLimit(Long.MAX_VALUE))
     }
 
+    @Test fun temporaryAuditReservesTheScanBudgetOnceAndHonoursTheExtractionCap() {
+        val gib = 1L shl 30
+        assertEquals(5 * gib / 2, MIN_AUDIT_FREE_BYTES)
+        val selection = OtaExtraction(listOf("system"), 32 * gib)
+        assertEquals(32 * gib + MIN_AUDIT_FREE_BYTES, selection.auditRequiredBytes())
+        assertNull(selection.copy(bytes = 32 * gib + 1).auditRequiredBytes())
+        assertNull(selection.copy(bytes = Long.MAX_VALUE).auditRequiredBytes())
+    }
+
     @Test fun onlyTypedFieldsAreShown() {
         val report = readAuditResult(result, 5)
         assertEquals(PartitionAudit(5, 4, 12001, 44, 2, 37, true, false), report)
         assertEquals(report, readAuditResult(result.copy(output = row), 5))
-        assertTrue("ext4 1 个" in report.describe())
-        assertTrue("APEX 已展开 44 个，未选定 2 个候选文件" in report.describe())
+        assertEquals(1, report.partitions - report.erofs)
         assertEquals(0, readAuditResult(result.copy(output = row.replace("pending=2", "pending=0")), 5).pending)
-        assertTrue("未验证厂商签名" in report.describe())
-        assertFalse(result.stderr in report.describe())
+        assertFalse(result.stderr in report.toString())
     }
 
     @Test fun aReceiptCannotOverrideFailedIncompleteOrMismatchedScans() {

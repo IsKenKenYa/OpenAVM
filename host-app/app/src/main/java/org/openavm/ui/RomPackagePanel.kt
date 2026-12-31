@@ -5,18 +5,34 @@ import android.content.Context
 import android.icu.text.ListFormatter
 import android.net.Uri
 import android.text.format.Formatter
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.Switch
+import androidx.compose.material3.toShape
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -27,17 +43,22 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -49,9 +70,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openavm.BuildConfig
 import org.openavm.R
+import org.openavm.storage.PartitionAudit
 import org.openavm.storage.PreparedRom
 import org.openavm.storage.RomPackageReport
+import org.openavm.storage.RomPackageType
 import org.openavm.storage.auditPreparedRom
+import org.openavm.storage.auditRequiredBytes
+import org.openavm.storage.auditRomDocument
 import org.openavm.storage.currentPreparedRom
 import org.openavm.storage.discardPreparedRom
 import org.openavm.storage.inspectRomDocument
@@ -70,8 +95,8 @@ private enum class RomAction(
 }
 
 @Composable
-private fun partitionNames(saved: PreparedRom): String =
-    ListFormatter.getInstance(LocalConfiguration.current.locales[0]).format(saved.partitions)
+private fun partitionNames(names: List<String>): String =
+    ListFormatter.getInstance(LocalConfiguration.current.locales[0]).format(names)
 
 // The activity owns the job and the temporary SAF selection, even when the row
 // scrolls out of composition. Only committed partitions survive a process restart.
@@ -85,6 +110,8 @@ internal class RomPanelState(
     var prepared by mutableStateOf<PreparedRom?>(null)
         private set
     var pendingRemoval by mutableStateOf<PreparedRom?>(null)
+    var auditResult by mutableStateOf<PartitionAudit?>(null)
+        private set
     var storageError by mutableStateOf(false)
         private set
     var status by mutableStateOf("")
@@ -109,6 +136,8 @@ internal class RomPanelState(
         status = ""
     }
 
+    fun closeResult() { auditResult = null }
+
     fun inspect(uri: Uri, full: Boolean) = start(RomAction.CHECK) {
         val progress: ((Int) -> Unit)? = if (full) {
             { percent -> status = context.getString(R.string.rom_verifying, percent) }
@@ -119,7 +148,8 @@ internal class RomPanelState(
 
     fun extract() {
         val (uri, checked) = selected ?: return
-        if (!checked.fullSystemCandidate || prepared != null || storageError) return
+        if (!checked.fullSystemCandidate || checked.manifest.extraction.requiredBytes == null ||
+            prepared != null || storageError) return
         start(RomAction.EXTRACT) {
             prepared = prepareRomDocument(context, uri, checked) { status = it }
             clearSelection()
@@ -129,7 +159,20 @@ internal class RomPanelState(
     fun audit(saved: PreparedRom) {
         if (storageError || prepared?.id != saved.id) return
         start(RomAction.AUDIT) {
-            status = auditPreparedRom(context, saved.id).describe()
+            auditResult = auditPreparedRom(context, saved.id)
+            status = ""
+        }
+    }
+
+    fun auditSelection() {
+        val (uri, checked) = selected ?: return
+        if (!checked.canAuditIndependently || checked.manifest.extraction.auditRequiredBytes() == null ||
+            storageError || !BuildConfig.DEBUG || !BuildConfig.APPOS_RUNTIME) return
+        start(RomAction.AUDIT) {
+            val (verified, result) = auditRomDocument(context, uri, checked) { status = it }
+            selected = uri to verified
+            status = context.getString(R.string.rom_temp_released)
+            auditResult = result
         }
     }
 
@@ -191,46 +234,127 @@ internal class RomPanelState(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ImageSource(
-    title: String, isGsi: Boolean, ready: Boolean, busy: Boolean, useGsi: () -> Unit, pick: () -> Unit,
+    title: String, isGsi: Boolean, ready: Boolean, busy: Boolean, current: Boolean,
+    useGsi: () -> Unit, pick: () -> Unit,
 ) {
+    if (isGsi && ready) {
+        SystemTile(title, stringResource(R.string.images_gsi_ready), R.drawable.ic_layers, current, busy) {
+            if (BuildConfig.APPOS_RUNTIME) {
+                Button(onClick = useGsi, enabled = !busy, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.images_gsi_use))
+                }
+            }
+            TextButton(onClick = pick, enabled = !busy) { Text(stringResource(R.string.images_gsi_replace)) }
+        }
+        return
+    }
+    SegmentedListItem(
+        onClick = pick, enabled = !busy,
+        shapes = ListItemDefaults.segmentedShapes(0, 1),
+        leadingContent = { ActionIcon(R.drawable.ic_import) },
+        supportingContent = {
+            Text(stringResource(when {
+                isGsi -> R.string.images_gsi_help
+                ready -> R.string.flow_image_ready
+                else -> R.string.flow_image_missing
+            }))
+        },
+        trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), null) },
+    ) { Text(if (isGsi) stringResource(R.string.images_gsi_pick) else title) }
+}
+
+// Keep destructive and diagnostic actions out of the default instance list.
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun SystemTile(
+    title: String, subtitle: String, @DrawableRes icon: Int, current: Boolean, busy: Boolean,
+    actions: @Composable () -> Unit,
+) {
+    var expanded by rememberSaveable(title, subtitle) { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
+    val status = stringResource(if (expanded) R.string.images_hide_actions else R.string.images_show_actions)
     Surface(
         shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        color = if (current) colors.primaryContainer else colors.surfaceContainerLowest,
+        contentColor = if (current) colors.onPrimaryContainer else colors.onSurface,
     ) {
-        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                ActionIcon(if (isGsi) R.drawable.ic_layers else R.drawable.ic_import)
-                Column(Modifier.weight(1f)) {
-                    Text(title, Modifier.semantics { heading() }, style = type.titleMediumEmphasized)
-                    Text(
-                        stringResource(when {
-                            isGsi && ready -> R.string.images_gsi_ready
-                            ready -> R.string.flow_image_ready
-                            isGsi -> R.string.images_gsi_help
-                            else -> R.string.flow_image_missing
-                        }),
-                        style = type.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            if (isGsi && ready && BuildConfig.APPOS_RUNTIME) {
-                Button(onClick = useGsi, enabled = !busy, shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.images_gsi_use), textAlign = TextAlign.Center)
-                }
-            }
-            Button(
-                onClick = pick, enabled = !busy, shapes = ButtonDefaults.shapes(),
-                colors = if (isGsi && !ready) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(),
-                modifier = Modifier.fillMaxWidth(),
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .clickable(enabled = !busy, role = Role.Button, onClickLabel = status) { expanded = !expanded }
+                    .padding(horizontal = 16.dp, vertical = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(stringResource(when {
-                    isGsi && ready -> R.string.images_gsi_replace
-                    isGsi -> R.string.images_gsi_pick
-                    ready -> R.string.flow_image_replace
-                    else -> R.string.flow_image_select
-                }), textAlign = TextAlign.Center)
+                Box(
+                    Modifier.size(48.dp).background(
+                        if (current) colors.primary else colors.secondaryContainer,
+                        if (current) MaterialShapes.Cookie12Sided.toShape() else MaterialTheme.shapes.large,
+                    ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(painterResource(icon), null, tint = if (current) colors.onPrimary else colors.onSecondaryContainer)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(title, style = type.titleMediumEmphasized)
+                    Text(subtitle, style = type.bodySmall)
+                }
+                if (current) Surface(shape = MaterialTheme.shapes.extraLarge, color = colors.primary) {
+                    Text(stringResource(R.string.images_current), Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        style = type.labelMedium)
+                }
+                Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.rotate(if (expanded) 270f else 90f))
+            }
+            AnimatedVisibility(visible = expanded) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) { actions() }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun PreparedSystem(state: RomPanelState, current: Boolean, busy: Boolean, onUse: () -> Unit) {
+    if (state.storageError) {
+        Text(stringResource(R.string.rom_storage_error), color = MaterialTheme.colorScheme.error)
+        OutlinedButton(enabled = !busy, onClick = state::reload) { Text(stringResource(R.string.rom_retry)) }
+        return
+    }
+    val saved = state.prepared ?: return
+    val context = LocalContext.current
+    val type = MaterialTheme.typography
+    key(saved.id) {
+        SystemTile(
+            title = stringResource(if (saved.pinnedDp11) R.string.rom_pinned else R.string.rom_unsupported),
+            subtitle = stringResource(R.string.rom_saved, Formatter.formatFileSize(context, saved.bytes)),
+            icon = R.drawable.ic_storage, current = current, busy = busy,
+        ) {
+            if (saved.pinnedDp11 && BuildConfig.APPOS_RUNTIME) {
+                Button(enabled = !busy, onClick = onUse, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.rom_switch))
+                }
+            }
+            TextButton(enabled = !busy, onClick = { state.pendingRemoval = saved }) {
+                Text(stringResource(R.string.rom_discard), color = MaterialTheme.colorScheme.error)
+            }
+            Text(
+                if (saved.headers.isEmpty()) partitionNames(saved.partitions) else saved.headers.joinToString("\n") {
+                    "${it.name} · ${it.format} · ${Formatter.formatFileSize(context, it.bytes)}"
+                },
+                Modifier.fillMaxWidth(), style = type.bodySmall,
+            )
+            if (BuildConfig.DEBUG && BuildConfig.APPOS_RUNTIME) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(enabled = !busy, onClick = { state.audit(saved) }) {
+                        Text(stringResource(R.string.rom_inspect_files))
+                    }
+                    Text(stringResource(R.string.rom_inspect_explain), Modifier.weight(1f), style = type.bodySmall)
+                }
             }
         }
     }
@@ -239,82 +363,47 @@ internal fun ImageSource(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun RomPackagePanel(
-    state: RomPanelState, busy: Boolean, verify: Boolean, onVerify: (Boolean) -> Unit,
-    onUse: () -> Unit, onPick: () -> Unit,
+    state: RomPanelState, busy: Boolean, verify: Boolean, onVerify: (Boolean) -> Unit, onPick: () -> Unit,
 ) {
-    val context = LocalContext.current
     val type = MaterialTheme.typography
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ActionIcon(R.drawable.ic_folder_zip)
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.images_rom_title), Modifier.semantics { heading() },
-                    style = type.titleMediumEmphasized)
-                Text(stringResource(R.string.rom_help), style = type.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        FilledTonalButton(enabled = !busy, onClick = onPick, shapes = ButtonDefaults.shapes(),
-            modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.rom_pick), textAlign = TextAlign.Center)
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().toggleable(
-                value = verify, enabled = !busy, role = Role.Checkbox, onValueChange = onVerify,
-            ).minimumInteractiveComponentSize(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Checkbox(checked = verify, onCheckedChange = null, enabled = !busy)
-            Text(stringResource(R.string.rom_verify), modifier = Modifier.padding(start = 10.dp))
-        }
-        if (state.status.isNotBlank()) Text(state.status, style = type.bodyMedium)
-        state.cancelText?.let { label ->
-            OutlinedButton(onClick = state::cancel, shapes = ButtonDefaults.shapes()) { Text(label) }
-        }
-        if (state.storageError) {
-            Text(stringResource(R.string.rom_storage_error), color = MaterialTheme.colorScheme.error)
-            OutlinedButton(enabled = !busy, onClick = state::reload) { Text(stringResource(R.string.rom_retry)) }
-        } else state.prepared?.let { saved ->
-            Text(stringResource(R.string.rom_saved, Formatter.formatFileSize(context, saved.bytes)), style = type.titleMedium)
-            if (saved.headers.isEmpty()) {
-                Text(partitionNames(saved), style = type.bodyMedium)
-            } else {
-                Text(saved.headers.joinToString("\n") {
-                    "${it.name} · ${it.format} · ${Formatter.formatFileSize(context, it.bytes)}"
-                }, style = type.bodyMedium)
-            }
-            if (saved.pinnedDp11 && BuildConfig.APPOS_RUNTIME) {
-                Text(stringResource(R.string.rom_pinned), style = type.bodyMedium)
-                Button(enabled = !busy, onClick = onUse, shapes = ButtonDefaults.shapes()) {
-                    Text(stringResource(R.string.rom_switch))
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = MaterialTheme.shapes.extraLarge, color = colors.surfaceContainerLowest) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ActionIcon(R.drawable.ic_folder_zip)
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.images_rom_title), Modifier.semantics { heading() },
+                        style = type.titleMediumEmphasized)
+                    Text(stringResource(R.string.rom_help), style = type.bodySmall, color = colors.onSurfaceVariant)
                 }
-            } else {
-                Text(stringResource(R.string.rom_unsupported), style = type.bodyMedium)
-            }
-            if (BuildConfig.DEBUG && BuildConfig.APPOS_RUNTIME) {
-                OutlinedButton(enabled = !busy, onClick = { state.audit(saved) }, shapes = ButtonDefaults.shapes()) {
-                    Text(stringResource(R.string.rom_inspect_files))
+                FilledTonalButton(enabled = !busy, onClick = onPick, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(R.string.rom_pick))
                 }
-                Text(stringResource(R.string.rom_inspect_explain), style = type.bodySmall)
             }
-            OutlinedButton(enabled = !busy, onClick = { state.pendingRemoval = saved }, shapes = ButtonDefaults.shapes()) {
-                Text(stringResource(R.string.rom_discard))
+            Row(
+                modifier = Modifier.fillMaxWidth().toggleable(
+                    value = verify, enabled = !busy, role = Role.Switch, onValueChange = onVerify,
+                ).minimumInteractiveComponentSize(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.rom_verify), Modifier.weight(1f), style = type.bodyMedium)
+                Switch(checked = verify, onCheckedChange = null, enabled = !busy)
             }
-        }
-        val report = state.report
-        if (report != null) {
-            Text(report.describe(), style = type.bodyMedium)
-            if (report.fullSystemCandidate && !state.storageError) {
-                if (state.prepared == null) {
-                    val size = Formatter.formatFileSize(context, report.manifest.expandedBytes)
-                    Text(stringResource(R.string.rom_extract_explain, size), style = type.bodyMedium)
-                    Button(enabled = !busy, onClick = state::extract, shapes = ButtonDefaults.shapes()) {
-                        Text(stringResource(R.string.rom_extract_button))
-                    }
-                } else Text(stringResource(R.string.rom_remove_first), style = type.bodyMedium)
+            if (state.cancelText != null) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
+            if (state.status.isNotBlank()) Text(state.status, style = type.bodySmall, color = colors.onSurfaceVariant)
+            state.cancelText?.let { label ->
+                OutlinedButton(onClick = state::cancel, shapes = ButtonDefaults.shapes()) { Text(label) }
             }
         }
     }
+    state.report?.let { report ->
+        Surface(shape = MaterialTheme.shapes.extraLarge, color = colors.surfaceContainerLowest) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                RomInspectionResult(report, state, busy)
+            }
+        }
+    }
+    state.auditResult?.let { RomAuditResult(it, state::closeResult) }
 }
 
 @Composable
@@ -324,9 +413,181 @@ internal fun RomRemovalDialog(state: RomPanelState, saved: PreparedRom) {
         title = { Text(stringResource(R.string.rom_remove_title)) },
         text = {
             val size = Formatter.formatFileSize(LocalContext.current, saved.bytes)
-            Text(stringResource(R.string.rom_remove_body, partitionNames(saved), size))
+            Text(stringResource(R.string.rom_remove_body, partitionNames(saved.partitions), size))
         },
         confirmButton = { Button(onClick = { state.remove(saved) }) { Text(stringResource(R.string.rom_remove_confirm)) } },
         dismissButton = { TextButton(onClick = { state.pendingRemoval = null }) { Text(stringResource(R.string.flow_cancel)) } },
+    )
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, busy: Boolean) {
+    val context = LocalContext.current
+    val type = MaterialTheme.typography
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember(report) { mutableStateOf(false) }
+    val scanOnly = !report.fullSystemCandidate && report.canAuditIndependently
+    val title = if (scanOnly) R.string.rom_report_partial else when (report.type) {
+        RomPackageType.FULL_CANDIDATE -> R.string.rom_report_full
+        RomPackageType.INCREMENTAL -> R.string.rom_report_incremental
+        RomPackageType.PARTIAL -> R.string.rom_report_partial
+        RomPackageType.MISSING_SYSTEM -> R.string.rom_report_missing
+        RomPackageType.EMPTY_SYSTEM -> R.string.rom_report_empty
+    }
+    val payload = when {
+        report.checkedPayloadHash -> R.string.rom_report_payload_match
+        report.payloadSha256 == null -> R.string.rom_report_payload_unchecked
+        else -> R.string.rom_report_payload_unconfirmed
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ActionIcon(R.drawable.ic_phone)
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(title), Modifier.semantics { heading() }, style = type.titleMediumEmphasized)
+                val sdk = report.declaredSdk?.let { stringResource(R.string.rom_report_sdk, it) }
+                val target = listOfNotNull(report.device, sdk).joinToString(" · ")
+                if (target.isNotEmpty()) Text(target, style = type.bodyMedium, color = colors.onSurfaceVariant)
+            }
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(stringResource(if (expanded) R.string.rom_report_hide else R.string.rom_report_details))
+            }
+        }
+        Text(stringResource(R.string.rom_report_status, stringResource(payload)),
+            style = type.bodySmall, color = colors.onSurfaceVariant)
+        if (expanded) RomTechnicalDetails(report)
+    }
+    val temporary = (state.prepared != null || scanOnly) && report.canAuditIndependently &&
+        BuildConfig.DEBUG && BuildConfig.APPOS_RUNTIME
+    if (!report.fullSystemCandidate && !(temporary && scanOnly)) return
+    val selection = report.manifest.extraction
+    val required = if (temporary) selection.auditRequiredBytes() else selection.requiredBytes
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        SegmentedListItem(
+            shapes = ListItemDefaults.segmentedShapes(0, 2),
+            leadingContent = { Icon(painterResource(R.drawable.ic_layers), null) },
+            supportingContent = {
+                Text(stringResource(when {
+                    temporary -> R.string.rom_audit_temporary_help
+                    selection.partitions.size > 1 -> R.string.rom_report_extract_only
+                    else -> R.string.rom_report_boot_limit
+                }))
+            },
+            trailingContent = { Text(Formatter.formatFileSize(context, selection.bytes), style = type.titleSmall) },
+        ) { Text(stringResource(R.string.rom_extract_preview, selection.partitions.size)) }
+        SegmentedListItem(
+            shapes = ListItemDefaults.segmentedShapes(1, 2),
+            leadingContent = { Icon(painterResource(R.drawable.ic_storage), null) },
+            supportingContent = {
+                if (required == null) Text(stringResource(R.string.rom_extract_limit), color = colors.error)
+                else if (temporary) Text(stringResource(R.string.rom_audit_reserve))
+                else Text(stringResource(R.string.rom_report_reserve))
+            },
+            trailingContent = {
+                required?.let { Text(Formatter.formatFileSize(context, it), style = type.titleSmall) }
+            },
+        ) { Text(stringResource(R.string.rom_extract_explain)) }
+    }
+    if (required == null || state.storageError) return
+    if (temporary) {
+        FilledTonalButton(enabled = !busy, onClick = state::auditSelection, shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.rom_audit_temporary))
+        }
+    } else if (state.prepared != null) {
+        Text(stringResource(R.string.rom_remove_first), style = type.bodySmall, color = colors.onSurfaceVariant)
+    } else {
+        Button(enabled = !busy, onClick = state::extract, shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.rom_extract_button))
+        }
+    }
+}
+
+@Composable
+private fun RomTechnicalDetails(report: RomPackageReport) {
+    val manifest = report.manifest
+    val size = Formatter.formatFileSize(LocalContext.current, manifest.expandedBytes)
+    val type = MaterialTheme.typography
+    var showAll by remember(report) { mutableStateOf(false) }
+    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            report.build?.let { RomField(R.string.rom_report_build, it) }
+            if (manifest.dynamicPartitions) Text(stringResource(R.string.rom_report_dynamic), style = type.labelLarge)
+            Text(stringResource(R.string.rom_report_layout, manifest.partitions.size, size, manifest.blockSize),
+                style = type.bodySmall)
+            if (report.canAuditIndependently) {
+                RomField(R.string.rom_report_selected, partitionNames(manifest.extraction.partitions))
+            }
+            TextButton(onClick = { showAll = !showAll }) {
+                Text(stringResource(if (showAll) R.string.rom_report_hide else R.string.rom_report_all))
+            }
+            if (showAll) SelectionContainer {
+                Text(partitionNames(manifest.partitions), style = type.bodySmall)
+            }
+            RomField(R.string.rom_report_operations, partitionNames(manifest.operationTypes.toList()))
+            Text(stringResource(if (report.checkedMetadata) R.string.rom_report_metadata_match
+                else R.string.rom_report_metadata_absent), style = type.bodySmall)
+            RomField(R.string.rom_report_metadata_hash, report.metadataSha256, digest = true)
+            report.payloadSha256?.let { RomField(R.string.rom_report_payload_hash, it, digest = true) }
+        }
+    }
+}
+
+@Composable
+private fun RomField(@StringRes label: Int, value: String, digest: Boolean = false) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(stringResource(label), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        SelectionContainer {
+            Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = if (digest) FontFamily.Monospace else null)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun RomAuditResult(report: PartitionAudit, dismiss: () -> Unit) {
+    val type = MaterialTheme.typography
+    val colors = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = {
+            Column {
+                Text(stringResource(R.string.rom_audit_title), style = type.titleMediumEmphasized)
+                Text(stringResource(R.string.rom_audit_platform, report.api, report.entries),
+                    style = type.bodySmall, color = colors.onSurfaceVariant)
+            }
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ActionIcon(R.drawable.ic_layers)
+                    Column {
+                        Text(stringResource(R.string.rom_audit_volumes, report.partitions), style = type.titleSmall)
+                        Text(stringResource(R.string.rom_audit_formats, report.erofs, report.partitions - report.erofs),
+                            style = type.bodySmall)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ActionIcon(R.drawable.ic_folder_zip)
+                    Column {
+                        Text(stringResource(R.string.rom_audit_apex, report.apex), style = type.titleSmall)
+                        if (report.pending > 0) Text(stringResource(R.string.rom_audit_candidates, report.pending),
+                            style = type.bodySmall)
+                    }
+                }
+                for ((name, found) in listOf(R.string.rom_audit_policy to report.policy, R.string.rom_audit_vintf to report.vintf)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(name), Modifier.weight(1f), style = type.bodyMedium)
+                        Text(stringResource(if (found) R.string.rom_audit_found else R.string.rom_audit_missing),
+                            style = type.labelLarge, color = if (found) colors.primary else colors.error)
+                    }
+                }
+                Text(stringResource(R.string.rom_audit_disclaimer), style = type.bodySmall, color = colors.onSurfaceVariant)
+            }
+        },
+        confirmButton = {
+            Button(onClick = dismiss, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.rom_done)) }
+        },
     )
 }

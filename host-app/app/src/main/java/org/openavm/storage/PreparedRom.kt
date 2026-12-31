@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
+import org.openavm.R
 import org.openavm.nativebridge.ImageInspectModel
 import org.openavm.nativebridge.NativeEnvelopeParser
 import org.openavm.nativebridge.OpenAvmNativeBridge
@@ -21,6 +22,7 @@ import org.openavm.nativebridge.OpenAvmNativeBridge
 internal data class PreparedRom(
     val id: String, val bytes: Long, val partitions: List<String>, val pinnedDp11: Boolean = false,
     val headers: List<PartitionHeader> = emptyList(),
+    val payloadSha256: String? = null,
 )
 
 internal data class PartitionHeader(val name: String, val bytes: Long, val format: String)
@@ -55,9 +57,17 @@ internal suspend fun currentPreparedRom(context: Context, withHeaders: Boolean =
         context.romStore().current(if (withHeaders) ::inspectHeader else null)
     }
 
+internal fun Context.romProgress(event: OtaProgress): String = when (event) {
+    is OtaProgress.Payload -> getString(R.string.rom_verifying, event.percent)
+    is OtaProgress.Writing -> getString(R.string.rom_writing_partition, event.name, event.mebibytes)
+    is OtaProgress.Verifying -> getString(R.string.rom_check_partition, event.name)
+}
+
 internal suspend fun prepareRomDocument(
     context: Context, uri: Uri, checked: RomPackageReport, progress: (String) -> Unit,
-): PreparedRom = withRomDocument(context, uri) { context.romStore().prepare(it, checked, progress) }
+): PreparedRom = withRomDocument(context, uri) { file ->
+    context.romStore().prepare(file, checked) { progress(context.romProgress(it)) }
+}
 
 internal suspend fun discardPreparedRom(context: Context, expectedId: String) =
     runInterruptible(Dispatchers.IO) { context.romStore().discard(expectedId) }
@@ -155,7 +165,7 @@ internal class PreparedRomStore(
         }
         require("system" in names)
         require(directory.list()?.toSet() == names.map { "$it.img" }.toSet() + receipt) { "分区目录与校验记录不符" }
-        return PreparedRom(id, total, names, pinnedDp11 = isPinnedDp11(partitions))
+        return PreparedRom(id, total, names, pinnedDp11 = isPinnedDp11(partitions), payloadSha256 = rows[1])
     }
 
     fun discard(expectedId: String) = locked {
@@ -165,41 +175,79 @@ internal class PreparedRomStore(
     }
 
     fun prepare(
-        file: File, checked: RomPackageReport, progress: (String) -> Unit = {},
+        file: File, checked: RomPackageReport, progress: (OtaProgress) -> Unit = {},
     ): PreparedRom = locked {
-        require(checked.fullSystemCandidate) { "缺少完整系统，无法提取" }
-        require(Files.notExists(ready.toPath(), NOFOLLOW_LINKS)) { "已保留一组分区，请先确认移除" }
-        Files.createDirectory(staging.toPath())
         try {
-            val writer = OtaWriter(staging, progress)
-            var parts = emptyList<OtaPartition>()
-            val result = readRomPackage(file, { progress("正在校验完整 payload · $it%") }) { actual, data ->
-                // Reopening an SAF URI may yield different contents or a new
-                // provider. Bind to the exact header, manifest and OTA identity.
-                require(
-                    actual.metadataSha256 == checked.metadataSha256 &&
-                        actual.checkedMetadata == checked.checkedMetadata &&
-                        actual.declaredPayloadHash == checked.declaredPayloadHash &&
-                        actual.device == checked.device && actual.build == checked.build,
-                ) { "卡刷包已更改，请重新检查" }
-                parts = writer.write(actual, data, available(staging))
-            }
-            val digest = requireNotNull(result.payloadSha256)
-            require(checked.payloadSha256 == null || checked.payloadSha256 == digest) { "payload 已更改" }
-            writer.verify(parts)
-            staging.resolve(receipt).writeText(buildString {
-                appendLine(UUID.randomUUID().toString())
-                appendLine(digest)
-                for (part in parts) {
-                    appendLine("${part.name} ${part.size} ${requireNotNull(part.hash).toHexString()}")
-                }
-            })
-            val saved = readInventory(staging)
-            checkRomCancellation()
+            val saved = extract(file, checked, progress, temporary = false)
             Files.move(staging.toPath(), ready.toPath(), ATOMIC_MOVE)
             saved
         } finally {
             cleanPartial()
         }
+    }
+
+    // Keep both locks across the interruptible SAF read and the native scan.
+    // A temporary extraction never reads, moves or replaces the published slot.
+    suspend fun <T> auditDocument(
+        checked: RomPackageReport, progress: (OtaProgress) -> Unit,
+        open: suspend ((File) -> PreparedRom) -> PreparedRom,
+        scan: suspend (PreparedRom, Long) -> T,
+    ): T = locked(wait = false) {
+        currentCoroutineContext().ensureActive()
+        try {
+            val saved = open { extract(it, checked, progress, temporary = true) }
+            currentCoroutineContext().ensureActive()
+            // Space can change during extraction. Bound the native scratch
+            // against what is actually free now, including sparse-file effects.
+            scan(saved, auditLimit(available(root)))
+        } finally {
+            cleanPartial()
+        }
+    }
+
+    private fun extract(
+        file: File, checked: RomPackageReport, progress: (OtaProgress) -> Unit, temporary: Boolean,
+    ): PreparedRom {
+        require(if (temporary) checked.canAuditIndependently else checked.fullSystemCandidate) {
+            "缺少完整系统，无法提取"
+        }
+        if (!temporary) {
+            require(Files.notExists(ready.toPath(), NOFOLLOW_LINKS)) { "已保留一组分区，请先确认移除" }
+        }
+        Files.createDirectory(staging.toPath())
+        val writer = OtaWriter(staging, progress)
+        var parts = emptyList<OtaPartition>()
+        val result = readRomPackage(file, { progress(OtaProgress.Payload(it)) }) { actual, data ->
+            // Reopening an SAF URI may yield different contents or a new
+            // provider. Bind to the exact header, manifest and OTA identity.
+            require(
+                actual.metadataSha256 == checked.metadataSha256 &&
+                    actual.checkedMetadata == checked.checkedMetadata &&
+                    actual.declaredPayloadHash == checked.declaredPayloadHash &&
+                    actual.device == checked.device && actual.build == checked.build &&
+                    actual.type == checked.type && actual.declaredSdk == checked.declaredSdk,
+            ) { "卡刷包已更改，请重新检查" }
+            val free = available(staging)
+            if (temporary) {
+                val required = requireNotNull(actual.manifest.extraction.auditRequiredBytes()) {
+                    "所选系统分区超过 32 GiB"
+                }
+                require(free >= required) { "空间不足，临时提取后需保留 2.5 GiB" }
+            }
+            parts = writer.write(actual, data, free, temporary = temporary)
+        }
+        val digest = requireNotNull(result.payloadSha256)
+        require(checked.payloadSha256 == null || checked.payloadSha256 == digest) { "payload 已更改" }
+        writer.verify(parts)
+        staging.resolve(receipt).writeText(buildString {
+            appendLine(UUID.randomUUID().toString())
+            appendLine(digest)
+            for (part in parts) {
+                appendLine("${part.name} ${part.size} ${requireNotNull(part.hash).toHexString()}")
+            }
+        })
+        val saved = readInventory(staging)
+        checkRomCancellation()
+        return saved
     }
 }
