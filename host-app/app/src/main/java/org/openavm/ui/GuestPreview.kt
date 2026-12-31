@@ -6,10 +6,11 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.Window
 import android.widget.ImageView
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
-import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,6 +18,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.aspectRatio
@@ -40,10 +46,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -54,6 +62,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.LifecycleOwner
 import org.openavm.R
 import org.openavm.userspace.AppOsInput
@@ -79,11 +90,10 @@ internal class GuestFrame(val runId: String, val bitmap: Bitmap?, val width: Int
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun GuestControl(
-    key: GuestKey, @StringRes label: Int, @DrawableRes icon: Int,
-    enabled: Boolean, press: (GuestKey) -> Unit,
+    @StringRes label: Int, @DrawableRes icon: Int,
+    enabled: Boolean = true, topBar: Boolean = true, onClick: () -> Unit,
 ) {
     val text = stringResource(label)
-    val topBar = key == GuestKey.WAKEUP || key == GuestKey.POWER
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(
             if (topBar) TooltipAnchorPosition.Below else TooltipAnchorPosition.Above,
@@ -92,7 +102,7 @@ private fun GuestControl(
         state = rememberTooltipState(),
     ) {
         IconButton(
-            onClick = { press(key) }, enabled = enabled, shapes = IconButtonDefaults.shapes(),
+            onClick = onClick, enabled = enabled, shapes = IconButtonDefaults.shapes(),
             modifier = if (topBar) Modifier else Modifier.widthIn(min = 64.dp),
         ) {
             Icon(painterResource(icon), text)
@@ -104,13 +114,19 @@ private fun GuestControl(
 @Composable
 internal fun GuestControls(
     installStatus: GuestInstallStatus?, enabled: Boolean, press: (GuestKey) -> Unit,
+    fullscreen: Boolean, expand: () -> Unit,
     stop: () -> Unit, content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxSize(), color = colors.surfaceContainer) {
-        Column {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+        // Keep the AndroidView parent at the window origin. Removing inset
+        // padding from that parent can leave a stale touch offset after a bar animation.
+        val horizontal = WindowInsetsSides.Horizontal
+        Column(Modifier.fillMaxSize()) {
+            if (!fullscreen) Row(
+                Modifier.fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(horizontal + WindowInsetsSides.Top))
+                    .padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BoxWithConstraints(Modifier.weight(1f)) {
@@ -121,8 +137,9 @@ internal fun GuestControls(
                         Icon(painterResource(R.drawable.ic_phone), title)
                     }
                 }
-                GuestControl(GuestKey.WAKEUP, R.string.start_wake, R.drawable.ic_light_mode, enabled, press)
-                GuestControl(GuestKey.POWER, R.string.start_power, R.drawable.ic_power, enabled, press)
+                FullscreenButton(expand)
+                GuestControl(R.string.start_wake, R.drawable.ic_light_mode, enabled) { press(GuestKey.WAKEUP) }
+                GuestControl(R.string.start_power, R.drawable.ic_power, enabled) { press(GuestKey.POWER) }
                 Spacer(Modifier.width(4.dp))
                 FilledTonalButton(
                     onClick = stop, shapes = ButtonDefaults.shapes(),
@@ -130,15 +147,52 @@ internal fun GuestControls(
                         contentColor = colors.onErrorContainer),
                 ) { Text(stringResource(R.string.start_stop)) }
             }
-            installStatus?.let {
-                Text(stringResource(it.labelRes), Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+            if (!fullscreen) installStatus?.let {
+                Text(stringResource(it.labelRes), Modifier
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(horizontal))
+                    .padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
                     style = MaterialTheme.typography.labelMedium)
             }
             content()
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                GuestControl(GuestKey.BACK, R.string.start_back, R.drawable.ic_arrow_back, enabled, press)
-                GuestControl(GuestKey.HOME, R.string.start_home, R.drawable.ic_radio_button_unchecked, enabled, press)
-                GuestControl(GuestKey.RECENTS, R.string.start_recents, R.drawable.ic_crop_square, enabled, press)
+            if (!fullscreen) Row(
+                Modifier.fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(horizontal + WindowInsetsSides.Bottom)),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                GuestControl(R.string.start_back, R.drawable.ic_arrow_back, enabled, topBar = false) { press(GuestKey.BACK) }
+                GuestControl(R.string.start_home, R.drawable.ic_radio_button_unchecked, enabled, topBar = false) { press(GuestKey.HOME) }
+                GuestControl(R.string.start_recents, R.drawable.ic_crop_square, enabled, topBar = false) { press(GuestKey.RECENTS) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FullscreenButton(expand: () -> Unit) {
+    GuestControl(R.string.start_fullscreen, R.drawable.ic_open_in_full, onClick = expand)
+}
+
+/** Scope immersive mode to the display window. Keep the host's system gestures available. */
+@Composable
+internal fun DisplaySystemBars(window: Window?, fullscreen: Boolean) {
+    val dark = isSystemInDarkTheme()
+    DisposableEffect(window, fullscreen, dark) {
+        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val bars = WindowInsetsCompat.Type.systemBars()
+        controller?.apply {
+            isAppearanceLightStatusBars = !dark && !fullscreen
+            isAppearanceLightNavigationBars = !dark && !fullscreen
+            if (fullscreen) {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(bars)
+            } else {
+                show(bars)
+            }
+        }
+        onDispose {
+            if (fullscreen) {
+                controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+                controller?.show(bars)
             }
         }
     }
@@ -147,16 +201,21 @@ internal fun GuestControls(
 @Composable
 internal fun GuestPreview(
     frame: GuestFrame, input: AppOsInput?, owner: LifecycleOwner,
-    installStatus: GuestInstallStatus? = null, windowRate: Float, stop: () -> Unit,
+    installStatus: GuestInstallStatus? = null, windowRate: Float, startFullscreen: Boolean, stop: () -> Unit,
 ) {
+    // Keep the same window, touch binding and SurfaceView across both layouts.
+    var fullscreen by remember(frame.runId) { mutableStateOf(startFullscreen) }
     Dialog(
-        // Android's Back gesture belongs to the visible Guest. Stopping the
-        // instance is a separate, explicit action even if input disconnects.
-        onDismissRequest = { input?.keyTap(frame.runId, GuestKey.BACK) },
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
+        onDismissRequest = {
+            if (fullscreen) fullscreen = false else input?.keyTap(frame.runId, GuestKey.BACK)
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false, dismissOnClickOutside = false, decorFitsSystemWindows = false,
+        ),
     ) {
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
         DisposableEffect(window, windowRate) {
+            window?.let { WindowCompat.enableEdgeToEdge(it) }
             val previous = window?.attributes?.preferredRefreshRate
             if (window != null && windowRate > 0f) {
                 window.attributes = window.attributes.apply { preferredRefreshRate = windowRate }
@@ -167,7 +226,9 @@ internal fun GuestPreview(
                 }
             }
         }
-        GuestControls(installStatus, input != null, { input?.keyTap(frame.runId, it) }, stop) {
+        DisplaySystemBars(window, fullscreen)
+        GuestControls(installStatus, input != null, { input?.keyTap(frame.runId, it) },
+            fullscreen, { fullscreen = true }, stop) {
             val context = LocalContext.current
             val view = remember(context) {
                 ImageView(context).apply {
@@ -176,7 +237,10 @@ internal fun GuestPreview(
                 }
             }
             Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().background(Color.Black),
+                modifier = Modifier.weight(1f).fillMaxWidth().windowInsetsPadding(
+                    if (fullscreen) WindowInsets(0, 0, 0, 0)
+                    else WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+                ),
                 contentAlignment = Alignment.Center,
             ) {
                 if (input != null) GuestSurface(frame, input, view, windowRate)

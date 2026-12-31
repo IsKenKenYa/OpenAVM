@@ -4,9 +4,11 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,16 +19,20 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import org.openavm.R
 import org.openavm.display.SurfaceHostController
 import org.openavm.display.VmDisplaySessionRegistry
 import org.openavm.service.VmSupervisorService
@@ -39,7 +45,7 @@ import org.openavm.ui.theme.OpenAvmTheme
  */
 class VmDisplayActivity : ComponentActivity() {
     private var lastFrameDeltaNs by mutableLongStateOf(0L)
-    private var lastResizeLabel by mutableStateOf("等待 Guest 帧输出")
+    private var lastResizeLabel by mutableStateOf<String?>(null)
 
     private lateinit var surfaceHost: SurfaceHostController
 
@@ -57,7 +63,7 @@ class VmDisplayActivity : ComponentActivity() {
                 lastFrameDeltaNs = (deadlineNs - frameNs).coerceAtLeast(0L)
             },
             onLiveResize = { w, h ->
-                lastResizeLabel = "${w}x${h} · 热重绑 ${surfaceHost.state.rebindCount}"
+                lastResizeLabel = getString(R.string.display_resize, w, h, surfaceHost.state.rebindCount)
                 val resizeIntent = Intent(this, VmSupervisorService::class.java).apply {
                     action = VmSupervisorService.ACTION_RESIZE_DISPLAY
                     putExtra(VmSupervisorService.EXTRA_DISPLAY_WIDTH, w)
@@ -69,17 +75,23 @@ class VmDisplayActivity : ComponentActivity() {
 
         setContent {
             OpenAvmTheme {
+                var fullscreen by rememberSaveable { mutableStateOf(false) }
+                BackHandler(enabled = fullscreen) { fullscreen = false }
+                DisplaySystemBars(window, fullscreen)
                 Scaffold(
+                    contentWindowInsets = if (fullscreen) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                     topBar = {
-                        TopAppBar(
+                        if (!fullscreen) TopAppBar(
                             title = {
                                 Text(
-                                    text = "$lastResizeLabel · VSync ${lastFrameDeltaNs / 1_000_000}ms",
+                                    text = stringResource(R.string.display_timing,
+                                        lastResizeLabel ?: stringResource(R.string.display_waiting), lastFrameDeltaNs / 1_000_000),
                                     style = MaterialTheme.typography.titleSmall,
                                 )
                             },
                             actions = {
+                                FullscreenButton { fullscreen = true }
                                 FilledTonalButton(
                                     modifier = Modifier.padding(end = 8.dp),
                                     shapes = ButtonDefaults.shapes(),
@@ -95,7 +107,7 @@ class VmDisplayActivity : ComponentActivity() {
                                         finish()
                                     },
                                 ) {
-                                    Text("停止实例")
+                                    Text(stringResource(R.string.start_stop))
                                 }
                             },
                             colors = TopAppBarDefaults.topAppBarColors(

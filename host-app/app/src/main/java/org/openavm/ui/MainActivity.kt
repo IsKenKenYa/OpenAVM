@@ -161,9 +161,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private const val START_FULLSCREEN = "start_fullscreen"
+
 @Composable
-private fun previewScreen(): AppOsScreen {
+private fun previewScreen(fullscreen: Boolean): AppOsScreen {
     val window = LocalWindowInfo.current.containerSize
+    if (fullscreen) return AppOsScreen.fit(window.width, window.height)
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
     val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout)
@@ -274,6 +277,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             .maxOfOrNull { it.refreshRate } ?: mode.refreshRate
     }
     var displaySettings by remember { mutableStateOf<SharedPreferences?>(null) }
+    var startFullscreen by remember { mutableStateOf(false) }
     val frameCaps = remember { mutableStateMapOf<String, AppOsFrameCap>() }
     val chosenCap = frameCaps[destination] ?: AppOsFrameCap.DISPLAY
     val frameCap = if (chosenCap.availableAt(peakHz)) chosenCap else AppOsFrameCap.DISPLAY
@@ -281,16 +285,22 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         frameCaps[destination] = cap
         displaySettings?.edit { putString(destination, cap.name) }
     }
-    val screen = if (fitScreen) previewScreen() else AppOsScreen.LEGACY
+    val screen = if (fitScreen) previewScreen(startFullscreen) else AppOsScreen.LEGACY
     val rate = frameCap.windowRate(peakHz)
     val hz = if (frameCap.fps > 0) frameCap.fps else if (rate > 0f) kotlin.math.round(rate).toInt().coerceIn(10, 240) else 60
     val phone = mode?.let {
         AppOsGpuDisplay.physical(it.physicalWidth, it.physicalHeight, configuration.densityDpi, display.rotation, hz)
     }
-    val desktop = if (gpuDesktop) phone?.takeIf { nativeGpu } ?: AppOsGpuDisplay.fitted(screen, hz) else null
+    val window = LocalWindowInfo.current.containerSize
+    val desktop = when {
+        !gpuDesktop -> null
+        nativeGpu && phone != null -> phone
+        startFullscreen && fitScreen -> AppOsGpuDisplay.fitted(screen, hz).fitWindow(window.width, window.height)
+        else -> AppOsGpuDisplay.fitted(screen, hz)
+    }
     guestFrame?.let { frame ->
         GuestPreview(frame, guestInput, androidx.lifecycle.compose.LocalLifecycleOwner.current, installStatus,
-            rate) {
+            rate, startFullscreen && installStatus == null) {
             activeSession?.requestStop() ?: guestCheck?.cancel()
         }
     }
@@ -521,6 +531,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             if (value is Boolean) networkChoices[key] = value
         }
         displaySettings = prefs
+        startFullscreen = saved[START_FULLSCREEN] == true
         for ((slot, value) in saved) {
             AppOsFrameCap.entries.firstOrNull { it.name == value }?.let { frameCaps[slot] = it }
         }
@@ -664,12 +675,15 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             }
             if (page == HomePage.OPTIONS) {
                 item {
-                    RunOptions(isBusy, screen, fitScreen, { fitScreen = it }, frameCap, ::selectRate, peakHz,
+                    RunOptions(isBusy, screen, desktop, fitScreen, { fitScreen = it }, frameCap, ::selectRate, peakHz,
                         trimCached, { trimCached = it }, internet.enabled,
                         { saveNetwork(internet.copy(enabled = it)) }, internet.regionalProbe,
                         { saveNetwork(internet.copy(regionalProbe = it)) },
-                        gpuDesktop, { gpuDesktop = it }, phone?.let { android.util.Size(it.width, it.height) },
-                        nativeGpu, { nativeGpu = it })
+                        { gpuDesktop = it }, phone,
+                        nativeGpu, { nativeGpu = it }, startFullscreen, { enabled ->
+                            startFullscreen = enabled
+                            displaySettings?.edit { putBoolean(START_FULLSCREEN, enabled) }
+                        })
                 }
             }
             if (page == HomePage.DIAGNOSTICS) {

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.ui
 
-import android.util.Size
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
@@ -23,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import org.openavm.BuildConfig
 import org.openavm.R
 import org.openavm.userspace.AppOsFrameCap
+import org.openavm.userspace.AppOsGpuDisplay
 import org.openavm.userspace.AppOsScreen
 import org.openavm.userspace.GuestStorageDetails
 import org.openavm.userspace.displayLabel
@@ -35,6 +35,7 @@ internal fun AppOsFrameCap.availableAt(peakHz: Float): Boolean =
 internal fun RunOptions(
     busy: Boolean,
     screen: AppOsScreen,
+    desktop: AppOsGpuDisplay?,
     fitScreen: Boolean,
     onFitScreen: (Boolean) -> Unit,
     frameCap: AppOsFrameCap,
@@ -42,19 +43,20 @@ internal fun RunOptions(
     peakHz: Float,
     trimCached: Boolean, onTrim: (Boolean) -> Unit,
     network: Boolean, onNetwork: (Boolean) -> Unit, regionalProbe: Boolean, onRegional: (Boolean) -> Unit,
-    gpuDesktop: Boolean, onGpu: (Boolean) -> Unit,
-    nativeSize: Size?, nativeGpu: Boolean, onNativeGpu: (Boolean) -> Unit,
+    onGpu: (Boolean) -> Unit,
+    phone: AppOsGpuDisplay?, nativeGpu: Boolean, onNativeGpu: (Boolean) -> Unit,
+    startFullscreen: Boolean, onFullscreen: (Boolean) -> Unit,
 ) {
-    val phone = nativeSize?.takeIf { it.width > 0 && it.height > 0 }
+    val gpuDesktop = desktop != null
     val native = phone?.takeIf { gpuDesktop && nativeGpu }
     val canChooseNative = BuildConfig.GFX_DESKTOP && gpuDesktop && phone != null
     var showRates by rememberSaveable { mutableStateOf(false) }
 
     HomePanels(system = {
-        ResolutionSummary(phone, native?.width ?: screen.width, native?.height ?: screen.height)
+        ResolutionSummary(phone, desktop?.width ?: screen.width, desktop?.height ?: screen.height)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             SectionHeading(R.string.start_page_options)
-            val count = 2 + (if (BuildConfig.GFX_DESKTOP) 1 else 0) + (if (canChooseNative) 1 else 0)
+            val count = 3 + (if (BuildConfig.GFX_DESKTOP) 1 else 0) + (if (canChooseNative) 1 else 0)
             SegmentedListItem(
                 onClick = { showRates = true }, enabled = !busy,
                 shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -76,6 +78,10 @@ internal fun RunOptions(
             if (canChooseNative) {
                 SettingSwitch(R.drawable.ic_phone, R.string.start_native_gpu, nativeGpu, !busy, onNativeGpu, 3, count)
             }
+            SettingSwitch(
+                R.drawable.ic_crop_square, R.string.start_fullscreen_default, startFullscreen, !busy,
+                onFullscreen, count - 1, count, hint = R.string.start_fullscreen_help,
+            )
         }
     }, details = {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -107,7 +113,7 @@ internal fun RunOptions(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ResolutionSummary(phone: Size?, width: Int, height: Int) {
+private fun ResolutionSummary(phone: AppOsGpuDisplay?, width: Int, height: Int) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     @Composable fun Metric(@StringRes name: Int, value: String) {

@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.userspace
 
+import kotlin.math.roundToInt
+
 /** One immutable mode for both Ranchu and the host window throughout a boot. */
 internal data class AppOsGpuDisplay(val width: Int, val height: Int, val density: Int, val hz: Int) {
     init {
         require(width > 0 && height > 0 && density > 0 && hz in 10..240)
+    }
+
+    /** Ranchu accepts a window-sized mode. Downsample both axes by the same
+     * integer so the fitted short edge stays within budget and text keeps its dp size. */
+    fun fitWindow(windowWidth: Int, windowHeight: Int): AppOsGpuDisplay {
+        val short = minOf(windowWidth, windowHeight)
+        if (short <= 0) return this
+        val budget = minOf(width, height)
+        val divisor = 1 + (short - 1) / budget
+        val dpi = (density.toDouble() * (short / divisor) / budget).roundToInt()
+        if (dpi <= 0) return this
+        return copy(width = windowWidth / divisor, height = windowHeight / divisor, density = dpi)
     }
 
     companion object {

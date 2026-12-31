@@ -5,6 +5,24 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AppOsScreenTest {
+    @Test fun fullscreenUsesTheEntireWindowIncludingGestureAndCutoutAreas() {
+        val portrait = AppOsGpuDisplay.fitted(AppOsScreen.LONG, 144)
+        assertEquals(AppOsGpuDisplay(632, 1400, 277, 144), portrait.fitWindow(1264, 2800))
+        val landscape = AppOsGpuDisplay.fitted(AppOsScreen.CINEMA, 120)
+        assertEquals(AppOsGpuDisplay(1400, 632, 277, 120), landscape.fitWindow(2800, 1264))
+        assertEquals(AppOsGpuDisplay(540, 1200, 236, 120), landscape.fitWindow(1080, 2400))
+        assertEquals(portrait, portrait.fitWindow(0, 2800))
+        assertEquals(portrait, portrait.fitWindow(1264, -1))
+    }
+
+    @Test fun fullscreenKeepsTheGuestModeStableForWindowControlsAndOddDimensions() {
+        val preset = AppOsGpuDisplay.fitted(AppOsScreen.HD, 90)
+        val mode = preset.fitWindow(1081, 1921)
+        assertEquals(AppOsGpuDisplay(540, 960, 236, 90), mode)
+        assertEquals(preset, preset.fitWindow(640, 1136))
+        assertEquals(AppOsGpuDisplay(640, 1136, 280, 90), preset)
+    }
+
     @Test fun physicalModeFollowsRotationAndKeepsDensity() {
         val phone = AppOsGpuDisplay(1264, 2800, 560, 144)
         for (rotation in 0..3) {
