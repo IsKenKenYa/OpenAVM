@@ -105,6 +105,14 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 验收时需核对 Guest 图形服务、宿主 GPU 渲染器、桌面内容、输入命中和窗口重绑。检查捕获进程和实际像素传输，分别测量新帧呈现率与同机同负载吞吐。仅有组件校验成功、窗口创建、合成计数或下方探针结果，均不足以证明桌面无整帧回读或达到性能目标。
 
+### Android Vulkan 内存回归
+
+同一个 `VkBuffer` 声明可以有多种合规分配方式。在 Adreno 830 上实测，16 和 64 MiB 的存储缓冲区声明 AHB 后，使用普通设备本地内存时 `vkBindBufferMemory` 返回 `5`。使用同一显存类型并匹配 [AHB 导出声明](https://docs.vulkan.org/refpages/latest/refpages/source/vkBindBufferMemory.html)后可完成绑定。
+
+Qualcomm 的 Android AHB 路径复用 gfxstream 的 Guest 内存类型转换，将 GPU 专用缓冲区和普通图像分配到不同的别名。仅缓冲区别名进入 AHB 导出，保留原生设备本地属性，不向 CPU 映射。类型表容量不足时沿用上游分配。统一内存设备继续使用原有的平铺图像别名。
+
+[GoogleTest 用例](../../scripts/appos/vk-memory-test.cpp)覆盖 Adreno 830 和 Mali-G720 的类型表、共享目标保留位及线性图像。用 NDK 的 `sources/third_party/googletest` 和相同构建中的 `vk_emulated_physical_device_memory.cpp.o`、`features.cpp.o`、`logging.cpp.o` 链接测试，无需重编整个引擎。真机还需通过 [六种 Vulkan 负载](reuse-and-refresh.md#单独测-vulkan-的六种负载)及桌面回归，单测不覆盖厂商驱动。
+
 ## PPG-AN00 独立 GLES 验证
 
 2026-12-29 的 USB 实测使用调试包 `8664ff36`、4 KiB 页和已有 DP11 实例。独立进程直接调用 AppOS 的 C 导出，复用上游 `m3_06_probe`、Goldfish pipe 和 gfxstream，在 Guest 进程内运行 Cuttlefish 17174557 EGL/GLES 编码器。只获准加载固定测试文件。普通 Android 启动使用原显示栈。
