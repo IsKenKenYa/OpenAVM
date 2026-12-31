@@ -95,6 +95,7 @@ fn put(dir: &str, name: &str, bytes: &[u8]) -> Result<(), i32> {
     file.write_all(bytes).map_err(|_| libc::EIO)?;
     meta_set(&path, [libc::S_IFREG | 0o644, 0, 0, 0])?;
     let ty = match name {
+        name if name.starts_with("usr/idc/") => "vendor_idc_file",
         "etc/selinux/vendor_service_contexts" => "vendor_service_contexts_file",
         "overlay/OpenAvmNetwork.apk" | "overlay/OpenAvmSnapshots.apk" => "vendor_overlay_file",
         _ => "vendor_configs_file",

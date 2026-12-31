@@ -125,6 +125,12 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 显示会话使用 [BIND_IMPORTANT](https://developer.android.com/reference/android/content/Context#BIND_IMPORTANT) 绑定独立图形服务，使渲染进程可跟随前台客户端的调度级别。会话结束时解除绑定。系统仍可按资源与温度调整性能。对照时可检查应用与图形进程的 `/proc/<pid>/cpuset`，并用实际帧时间和离屏负载验证影响。
 
+### 触屏唤醒
+
+Goldfish 的 GLES 和 Vulkan 桌面都直接向 Surface 提交画面。仅为 Guest 虚拟触屏生成 `/vendor/usr/idc/virtio_input_multi_touch_1.idc`，按 [AOSP 文件上下文](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/main/private/file_contexts#486) 标为 `vendor_idc_file`。[输入映射器](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/inputflinger/reader/mapper/TouchInputMapper.cpp#448) 读取 `touch.wake = 1`，唤醒和锁屏由 Guest 的 [窗口策略](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/policy/PhoneWindowManager.java#5867) 处理。无需抓取桌面检测黑屏。软件预览保留原来的唤醒键路径。
+
+分别等 Guest 自动息屏、用工具栏电源键息屏。轻点一次应回到 Guest 锁屏，上滑后应能操作桌面并打开应用。比较前后系统和桌面进程、检查显示读回和提交失败计数。若点击无效，分开排查输入设备名、显示状态与图形服务存活情况。
+
 ### Android Vulkan 内存回归
 
 同一个 `VkBuffer` 声明可以有多种合规分配方式。在 Adreno 830 上实测，16 和 64 MiB 的存储缓冲区声明 AHB 后，使用普通设备本地内存时 `vkBindBufferMemory` 返回 `5`。使用同一显存类型并匹配 [AHB 导出声明](https://docs.vulkan.org/refpages/latest/refpages/source/vkBindBufferMemory.html)后可完成绑定。

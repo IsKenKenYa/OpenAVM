@@ -357,6 +357,12 @@ pub(super) struct Services {
 // The Ranchu services and mapper must use the same gralloc handles as the
 // emulation drivers. Do not mix in the Cuttlefish V2, minigbm or DRM HALs.
 fn stage_goldfish(dir: &str) -> Result<Services, i32> {
+    // The direct surface has no CPU bitmap. Let Android's input policy wake
+    // this AppOS evdev touchscreen, even when the display isn't posting.
+    stage_dir(dir, "usr", "vendor_file")?;
+    stage_dir(dir, "usr/idc", "vendor_idc_file")?;
+    put(dir, "usr/idc/virtio_input_multi_touch_1.idc", b"touch.wake = 1\n")?;
+
     // The renderer reports the capability after gfxstream initialization. Never
     // mix two caches or publish a Vulkan property before verifying the whole set.
     let candidate = if crate::bootconfig::goldfish_vulkan() {
