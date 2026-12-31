@@ -51,6 +51,8 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 ### 共享缓冲和读回边界
 
+命令传输沿用 AppOS 图形管道。VFS 在同一接收线程复用 64 KiB 暂存区，仅图形管道采用较大上限。渲染端直接读入 gfxstream 的 `RenderChannel::Buffer`，小请求走内联存储，读满后下一次最多取 64 KiB。读取只取当前可用字节，不等凑满一包。原有合成扫描器在转移缓冲所有权前检查有效字节，通道接受后才计入合成数。这项改动处理命令分片，像素读回另计。
+
 [Android 合成目标](../../scripts/appos/gfx-android-target.patch)在主屏尺寸的 RGBA8 合成目标首次使用时申请 [AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer)。复用 gfxstream 的 EGLImage 导入流程，使用 [EGL_NATIVE_BUFFER_ANDROID](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_image_native_buffer.txt) 绑定纹理。合成会覆盖目标像素，导入时无需保存旧图。按 [EGL 客户端缓冲生命周期](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_get_native_client_buffer.txt)释放分配方的引用。分配、导入或首次帧缓冲检查失败时沿用普通 GL 存储，同一目标不逐帧重试。
 
 宿主仍经过 gfxstream 的 GL 绘制和 EGL 窗口交换。没有把同一缓冲直接交给屏幕扫描，也未消除驱动内部可能发生的复制。
@@ -61,6 +63,7 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 | 计数 | 解释 |
 | --- | --- |
+| `pipe_reads`、`bytes_in`、`bytes_out` | gfxstream 从图形管道成功读取的次数、收到的命令字节和返回的字节。用同一时段的 `Δbytes_in / Δpipe_reads` 观察分片，读次数为零时不计算。一次读取可含多条命令，也可能只含半条。 |
 | `ahb_import`、`ahb_fallback` | 首次导入并通过帧缓冲检查的目标数、尝试后回退的目标数。一份成功导入的目标可服务很多帧，持续绘制时导入计数可以不变。 |
 | `buffer_reads`、`display_reads`、`read_pixels` | gfxstream FrameBuffer 的 RGB/YUV 读取请求数、其中与虚拟屏幕同尺寸或宽高对调的请求数、所有请求的累计像素面积。面积不等于传输字节数。应用的其他 GL 读像素指令和驱动内部复制可能未统计。 |
 | `surface_fences`、`triggers`、`incs`、`unanswered` | 直连窗口路径处理的合成栅栏、触发等待、时间线推进和未响应请求。各计数涉及的操作范围不同。 |

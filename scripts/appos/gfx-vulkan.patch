@@ -52,7 +52,12 @@
  namespace {
 
  const char* kTag = "AppOSGfx";
-@@ -102,6 +105,12 @@
+@@ -98,10 +101,17 @@
+
+ struct Stats {
+     std::atomic<uint64_t> sessions{0}, pipes{0}, pipesOpen{0}, bytesIn{0}, bytesOut{0};
++    std::atomic<uint64_t> pipeReads{0};
+     std::atomic<uint64_t> triggers{0}, incs{0}, unanswered{0}, dma{0}, dmaMiss{0};
      std::atomic<uint64_t> processes{0}, cleanups{0}, orphanCleanups{0}, cbCloses{0}, refused{0}, queries{0};
      std::atomic<uint64_t> composes{0}, composePosts{0}, composePostFails{0}, scanBroken{0};
      std::atomic<uint64_t> ahbImports{0}, ahbFallbacks{0};
@@ -65,7 +70,18 @@
      std::atomic<uint64_t> glReadBytes{0}, glRead565{0}, glReadRepacks{0}, glReadUs{0};
      std::atomic<uint64_t> bufferReads{0}, displayReads{0}, readPixels{0};
      std::atomic<uint64_t> swaps{0}, swapFails{0}, surfaceFences{0};
-@@ -123,6 +132,8 @@
+@@ -112,17 +122,14 @@
+
+ // OpenAVM uses the scanner for diagnostics only. gfxstream now posts the
+ // completed target once, from its own compose path.
+-void noteCompose(uint32_t displayId, uint32_t target) {
+-    if (displayId != 0 || target == 0) return;
+-    sStats.composes++;
+-}
+-
+ struct Session {
+     int fd = -1;
+     uint64_t token = 0;
      uint8_t* area = nullptr;
      size_t areaSize = 0;
      std::mutex writeLock;
@@ -74,7 +90,7 @@
      std::set<uint64_t> puids;    // GLProcessPipe processes not yet cleaned up
      bool send(uint32_t type, uint64_t a, uint64_t b, uint64_t c) {
          uint8_t rec[APPOS_GFX_RECORD_SIZE] = {};
-@@ -190,7 +201,10 @@
+@@ -190,7 +197,10 @@
          wait = it->second;
          sState->waits.erase(it);
      }
@@ -86,7 +102,7 @@
      wait.session->send(APPOS_GFX_REC_TIMELINE_INC, wait.id, howmuch, 0);
  }
  void syncDestroyTimeline(uint64_t) {}
-@@ -233,7 +247,7 @@
+@@ -233,7 +243,7 @@
      return ok;
  }
 
@@ -95,7 +111,7 @@
      gfxstream::host::FeatureSet f;
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, EglOnEgl, true);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlesDynamicVersion, true);
-@@ -251,9 +265,17 @@
+@@ -251,9 +261,17 @@
      // ANDROID_EMU_native_sync_v2: eglSwapBuffers and EGL_ANDROID_native_fence_sync take
      // goldfish_sync fences, which the kernel service hands back here as trigger waits.
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlAsyncSwap, true);
@@ -116,7 +132,7 @@
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanAllocateHostVisibleAsUdmabuf, false);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, ExternalBlob, false);
      return f;
-@@ -270,7 +292,9 @@
+@@ -270,7 +288,9 @@
      s.kernel66 = gfxstream::base::IsAndroidKernel6_6();
      s.udmabufDevice = gfxstream::base::HasUdmabufDevice();
      gfxstream::host::SetGfxstreamLogCallback(toLogcat);
@@ -127,7 +143,7 @@
      s.vulkanFeature = features.Vulkan.enabled();
      s.udmabufFeature = features.VulkanAllocateHostVisibleAsUdmabuf.enabled();
      s.lib = gfxstream::initLibrary();
-@@ -357,16 +381,28 @@
+@@ -357,16 +377,28 @@
              status = -ENODEV;
          } else {
              if (sState->hasGl) flags |= APPOS_GFX_HELLO_GLES;
@@ -161,7 +177,7 @@
      logf(ANDROID_LOG_INFO, "instance %llu attached, area %zu bytes", (unsigned long long)token,
           session->areaSize);
      for (;;) {
-@@ -385,9 +421,11 @@
+@@ -385,9 +417,11 @@
                  sStats.triggers++;
                  auto trigger = sTriggerWait.load();
                  if (!trigger) {
@@ -175,7 +191,7 @@
                      break;
                  }
                  uint64_t handle;
-@@ -403,6 +441,11 @@
+@@ -403,6 +437,11 @@
                  sStats.processes++;
                  session->puids.insert(a);
                  sState->renderer->onGuestGraphicsProcessCreate(a);
@@ -187,10 +203,70 @@
                  break;
              case APPOS_GFX_REC_PROCESS_CLEANUP:
                  if (!session->puids.erase(a)) break;
-@@ -547,6 +590,27 @@
+@@ -465,15 +504,31 @@
+     // Guest -> host.
+     appos::ComposeScanner scan;
+     bool scanning = true;
++    // Small commands fit the channel's inline storage. Once full, let
++    // recv drain a burst without waiting for the rest of a packet.
++    constexpr size_t small = RenderChannel::Buffer::kSmallSize;
++    constexpr size_t burst = 64u << 10;
++    size_t capacity = small;
+     for (;;) {
+-        char data[16384];
+-        ssize_t n = read(fd, data, sizeof(data));
++        RenderChannel::Buffer buffer;
++        buffer.resize_noinit(capacity);
++        const ssize_t n = read(fd, buffer.data(), buffer.size());
+         if (n < 0 && errno == EINTR) continue;
+         if (n <= 0) break;
+-        sStats.bytesIn += static_cast<uint64_t>(n);
+-        RenderChannel::Buffer buffer;
+-        buffer.resize_noinit(static_cast<size_t>(n));
+-        memcpy(buffer.data(), data, static_cast<size_t>(n));
++        const size_t bytes = static_cast<size_t>(n);
++        capacity = bytes >= small ? burst : small;
++        buffer.resize_noinit(bytes);
++        sStats.bytesIn += bytes;
++        sStats.pipeReads.fetch_add(1, std::memory_order_relaxed);
++        // Inspect only the initialized portion before tryWrite takes
++        // ownership. Count posts only once the channel accepted them.
++        uint32_t composes = 0;
++        if (scanning) {
++            scan.feed(reinterpret_cast<const uint8_t*>(buffer.data()), bytes,
++                      [&composes](uint32_t displayId, uint32_t target) {
++                          if (displayId == 0 && target != 0) ++composes;
++                      });
++        }
+         bool sent = false;
+         for (;;) {
+             auto result = channel->tryWrite(std::move(buffer));
+@@ -482,14 +537,12 @@
+             channel->waitUntilWritable();
+         }
+         if (!sent) break;
+-        if (scanning) {
+-            scan.feed(reinterpret_cast<const uint8_t*>(data), static_cast<size_t>(n), noteCompose);
+-            if (scan.broken()) {
+-                scanning = false;
+-                sStats.scanBroken++;
+-                logf(ANDROID_LOG_WARN, "pipe stream framing lost after %llu packets",
+-                     (unsigned long long)scan.packets());
+-            }
++        if (composes) sStats.composes.fetch_add(composes, std::memory_order_relaxed);
++        if (scanning && scan.broken()) {
++            scanning = false;
++            sStats.scanBroken++;
++            logf(ANDROID_LOG_WARN, "pipe stream framing lost after %llu packets",
++                 (unsigned long long)scan.packets());
+         }
+     }
+     channel->stop();
+@@ -547,6 +600,28 @@
          json += buf;
          json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
          json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
++        json += "\"pipe_reads\":" + std::to_string(sStats.pipeReads.load()) + ",";
 +        json += "\"vk_submits\":" + std::to_string(sStats.vkSubmits.load()) + ",";
 +        json += "\"vk_cb_imports\":" + std::to_string(sStats.vkCbImports.load()) + ",";
 +        json += "\"vk_cb_releases\":" + std::to_string(sStats.vkCbReleases.load()) + ",";
@@ -215,7 +291,7 @@
          json += "\"ahb_import\":" + std::to_string(sStats.ahbImports.load()) + ",";
          json += "\"ahb_fallback\":" + std::to_string(sStats.ahbFallbacks.load()) + ",";
          json += "\"buffer_reads\":" + std::to_string(sStats.bufferReads.load()) + ",";
-@@ -672,6 +736,35 @@
+@@ -672,6 +747,35 @@
      return true;
  }
 
@@ -251,7 +327,7 @@
  void serveConnection(int fd) {
      uint32_t kind = 0;
      uint64_t arg = 0;
-@@ -691,6 +784,11 @@
+@@ -691,6 +795,11 @@
              if (memfd >= 0) close(memfd);
              serveQuery(fd, arg);
              return;
@@ -263,7 +339,7 @@
          case APPOS_GFX_KIND_GESTURE:
              if (memfd >= 0) close(memfd);
              serveGesture(fd, arg);
-@@ -724,6 +822,92 @@
+@@ -724,6 +833,92 @@
  }
 
  }  // namespace
@@ -356,7 +432,7 @@
 
  // The address-space memfd is the only DMA target for this Guest.
  extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void* ptr, uint32_t size) {
-@@ -757,6 +941,19 @@
+@@ -757,6 +952,19 @@
  extern "C" __attribute__((visibility("hidden"))) bool openavmDesktopTarget(int w, int h) {
      return sState && sState->name.rfind("openavm.desktop.", 0) == 0 &&
             w == sState->host.width && h == sState->host.height;

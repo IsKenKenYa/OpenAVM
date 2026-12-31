@@ -44,6 +44,16 @@ class AppOsGfxTest {
         assertTrue(report.contains("gl_to_vk_bytes=unknown"))
     }
 
+    @Test fun commandReadsAreSeparateFromDisplayReads() {
+        val start = JSONObject().put("pipe_reads", 17).put("bytes_in", 11L).put("display_reads", 0)
+        val end = JSONObject().put("pipe_reads", 20).put("bytes_in", 98_315L).put("display_reads", 0)
+        val report = end.gfxReport(start, 144, true)
+        assertTrue(report.contains("bytes_in=98304 "))
+        assertTrue(report.contains("pipe_reads=3 "))
+        assertTrue(report.contains("display_reads=0 "))
+        assertTrue(end.gfxReport(JSONObject(), 144).contains("pipe_reads=unknown "))
+    }
+
     @Test fun mappedSnapshotReadsDoNotDisappearWhenGlReadsAreZero() {
         val before = JSONObject().put("gl_read_bytes", 0).put("ahb_read_bytes", 120L)
             .put("ahb_read_us", 30).put("ahb_read_fails", 1)

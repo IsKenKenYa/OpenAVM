@@ -866,3 +866,88 @@
 +        let fd = SyncFd { gfx, file: file.clone(), signal };
          let (guest_fd, _) = self.vfs.install(call, node, libc::O_RDONLY as u32, Arc::new(fd))?;
          Ok(guest_fd)
+--- a/ukernel/service/src/vfs.rs
++++ b/ukernel/service/src/vfs.rs
+@@ -30,4 +30,5 @@
+ const MAX_OBJECTS: usize = SHM_SLOT_CAP - 1;
+ const STREAM_CHUNK: usize = 4096;
++const GFX_PIPE_CHUNK: usize = 64 << 10;
+ /// `read`/`write` move at most this much per round with the guest.
+ const RW_CHUNK: usize = 1024 * 1024;
+@@ -215,4 +216,8 @@
+
+     fn pump(&self) -> Pumped {
++        self.pump_into(&mut [0u8; STREAM_CHUNK])
++    }
++
++    fn pump_into(&self, buf: &mut [u8]) -> Pumped {
+         let Some(peer) = &self.peer else {
+             return Pumped::Idle;
+@@ -220,7 +225,6 @@
+         // Taken across the callback, so one open file's bytes stay in order.
+         let _order = self.pump.lock().expect("stream order");
+-        let mut buf = [0u8; STREAM_CHUNK];
+         loop {
+-            match peer.try_recv(&mut buf) {
++            match peer.try_recv(buf) {
+                 Ok(Some(0)) => return Pumped::Eof,
+                 Ok(Some(n)) => {
+@@ -380,4 +384,7 @@
+
+     fn react(self: Arc<Self>) {
++        // One buffer per reactor. A large graphics command can be drained in
++        // fewer reads, without waiting for small writes to fill the buffer.
++        let mut graphics = vec![0u8; GFX_PIPE_CHUNK];
+         loop {
+             let ready = match self.epoll.wait() {
+@@ -393,5 +400,10 @@
+                 let of = self.inner.lock().expect("vfs").peers.get(&fd).cloned();
+                 if let Some(of) = of {
+-                    if matches!(of.pump(), Pumped::Eof) {
++                    let result = if of.file().as_any().is_some_and(|f| f.is::<crate::gfxdev::PipeFile>()) {
++                        of.pump_into(&mut graphics)
++                    } else {
++                        of.pump()
++                    };
++                    if matches!(result, Pumped::Eof) {
+                         self.finish(&of);
+                     }
+@@ -990,2 +1002,38 @@
+     Ok((st.st_dev as u64, st.st_ino as u64))
+ }
++
++#[test]
++fn gfx_pipe_reactor_keeps_split_handshake_and_short_tail_in_order() {
++    use std::io::{Read, Write};
++    use std::os::unix::net::UnixStream;
++    use std::time::Duration;
++
++    let vfs = Vfs::new(false).unwrap();
++    crate::gfxdev::Gfx::new(vfs.clone()).register();
++    let node = vfs.node_id("/dev/goldfish_pipe_dprctd").unwrap();
++    let opener = vfs.inner.lock().unwrap().nodes[&node].clone();
++    let flags = libc::O_RDWR as u32;
++    let (mut guest, peer) = UnixStream::pair().unwrap();
++    guest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++    guest.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
++    let key = fstat_key(guest.as_raw_fd()).unwrap();
++    let of = vfs.make(key, flags, opener.open(flags).unwrap(), Some(Sock::from(OwnedFd::from(peer))));
++    of.file.attached(Arc::downgrade(&of));
++    guest.write_all(b"pipe:open").unwrap();
++    vfs.settle(&of);
++    assert!(vfs.insert(of.clone(), node) >= 0);
++
++    // The stock opengles service echoes exactly the bytes after the first NUL.
++    let mut request = b"gles\0".to_vec();
++    request.extend((0..GFX_PIPE_CHUNK + 17).map(|i| (i % 251) as u8));
++    guest.write_all(&request).unwrap();
++    let mut reply = vec![0; request.len() - 5];
++    guest.read_exact(&mut reply).unwrap();
++    assert_eq!(reply.as_slice(), &request[5..]);
++    guest.write_all(b"end").unwrap();
++    guest.read_exact(&mut reply[..3]).unwrap();
++    assert_eq!(&reply[..3], b"end");
++    drop(guest);
++    vfs.settle(&of);
++    assert!(of.done.load(Ordering::Acquire));
++}
