@@ -54,7 +54,11 @@ V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组
 
 两次厂商包临时检查均从 SAF 选择，手机和主机的 payload 摘要、各目标分区 SHA-256 及文件检查结果一致。两次检查前后，原 DP11 的已保存回执摘要相同。部分更新的其他分区未展开，该结果不覆盖整个设备系统。
 
-两个 Android 17 全量样本还做了离线策略编译。按 [DP11 的编译参数](../../host-app/app/src/main/java/org/openavm/userspace/NativePolicy.kt)分别使用各自的 system、system_ext 和 product 策略、202604 映射与固定虚拟 Vendor。保留 neverallow，两份结果都通过 Starnix 的加载及服务注册允许、拒绝用例。它们与 DP11 的策略摘要不同，运行时仍只接受原 DP11。软件 KeyMint 需要[按目标库单独检查链接](native-arm64.md#软件-keymint-与全部-apex)。完整 VINTF 兼容检查与实际启动尚未完成。
+两个 Android 17 全量样本还做了离线策略编译。按 [DP11 的编译参数](../../host-app/app/src/main/java/org/openavm/userspace/NativePolicy.kt)分别使用各自的 system、system_ext 和 product 策略、202604 映射与固定虚拟 Vendor。保留 neverallow，两份结果都通过 Starnix 的加载及服务注册允许、拒绝用例。它们与 DP11 的策略摘要不同，运行时仍只接受原 DP11。软件 KeyMint 需要[按目标库单独检查链接](native-arm64.md#软件-keymint-与全部-apex)。
+
+V2417A 离线复用 DP11 的 AOSP `libvintf`。DP11 对照和上述两套 Android 17 均用各自的系统 XML，搭配现有虚拟 Vendor、Goldfish 和软件 KeyMint 声明。设备与框架两个方向的静态检查均通过。将副本的设备 SELinux 版本改成不匹配的值，检查按预期拒绝。
+
+另用 `hasAidlInstance` 核对框架侧 KeyMint 5/default。仅移除这份声明的副本仍通过前述矩阵检查，实例查询能区分缺失。图形设备清单声明了分配器和合成器，尚未确认 Gatekeeper、SecureClock 与 SharedSecret 可用。这次检查未加载原厂 Vendor、运行期 APEX、内核或 AVB 数据，不能验证服务注册或启动。
 
 ## 可复验的样本
 
