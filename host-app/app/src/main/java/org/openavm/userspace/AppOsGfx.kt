@@ -146,7 +146,11 @@ internal suspend fun <T> withAppOsGfx(
     val unavailable = context.getString(org.openavm.R.string.start_gpu_unavailable)
     val connection = RendererConnection(session)
     val intent = Intent().setClassName(context, "org.openavm.userspace.AppOsGraphicsService")
-    val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+    // The visible Guest cannot make progress without this renderer. Let Android
+    // match it to the client while bound, including when the client goes away.
+    val bound = context.bindService(
+        intent, connection, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+    )
     try {
         check(bound) { unavailable }
         val renderer = withTimeoutOrNull(5_000L) { connection.ready.await() } ?: error(unavailable)

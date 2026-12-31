@@ -105,6 +105,8 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 验收时需核对 Guest 图形服务、宿主 GPU 渲染器、桌面内容、输入命中和窗口重绑。检查捕获进程和实际像素传输，分别测量新帧呈现率与同机同负载吞吐。仅有组件校验成功、窗口创建、合成计数或下方探针结果，均不足以证明桌面无整帧回读或达到性能目标。
 
+显示会话使用 [BIND_IMPORTANT](https://developer.android.com/reference/android/content/Context#BIND_IMPORTANT) 绑定独立图形服务，使渲染进程可跟随前台客户端的调度级别。会话结束时解除绑定。系统仍可按资源与温度调整性能。对照时可检查应用与图形进程的 `/proc/<pid>/cpuset`，并用实际帧时间和离屏负载验证影响。
+
 ### Android Vulkan 内存回归
 
 同一个 `VkBuffer` 声明可以有多种合规分配方式。在 Adreno 830 上实测，16 和 64 MiB 的存储缓冲区声明 AHB 后，使用普通设备本地内存时 `vkBindBufferMemory` 返回 `5`。使用同一显存类型并匹配 [AHB 导出声明](https://docs.vulkan.org/refpages/latest/refpages/source/vkBindBufferMemory.html)后可完成绑定。
