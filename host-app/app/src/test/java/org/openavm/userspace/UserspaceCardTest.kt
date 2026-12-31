@@ -6,6 +6,31 @@ import org.junit.Test
 
 class UserspaceCardTest {
     @Test
+    fun leavingTheDesktopAndStoppingByButtonAreNeutral() {
+        val message = "Virtual machine session ended"
+        val active = UserspaceState(running = true, progress = "starting", nativeStatus = "loader ok")
+        val stopped = active.stopped(true, message)
+        assertEquals(active.copy(running = false, progress = "", notice = message), stopped)
+        assertEquals(message, stopped.homeMessage)
+        val manual = UserspaceState(notice = AppOsSession.End.USER.message).stopped(true, message)
+        assertEquals("", manual.error)
+        assertEquals(message, manual.homeMessage)
+    }
+
+    @Test
+    fun stoppingPreservesWarningsAndProbeFailures() {
+        val message = "虚拟机会话已结束"
+        for (warning in listOf(AppOsSession.End.THERMAL.message, AppOsSession.End.DISCONNECTED.message,
+            AppOsSession.End.USER.message + "，日志管道收尾超时", "安装结果未确认")) {
+            assertEquals(warning, UserspaceState(notice = warning).stopped(true, message).homeMessage)
+        }
+        val failed = UserspaceState(running = true, error = "安装失败")
+        assertEquals("安装失败", failed.stopped(true, message).homeMessage)
+        assertEquals("安装失败\n检查已停止", failed.stopped(false, "检查已停止").homeMessage)
+        assertEquals("Check stopped", UserspaceState(running = true).stopped(false, "Check stopped").error)
+    }
+
+    @Test
     fun homeShowsTheOutcomeInsteadOfEarlierDiagnosticSteps() {
         val state = UserspaceState(nativeStatus = "loader ok", notice = "显示连接中断")
         assertEquals("显示连接中断", state.homeMessage)

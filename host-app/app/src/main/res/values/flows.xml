@@ -17,6 +17,7 @@
     <string name="flow_apk_error">APK import failed · %1$s</string>
     <string name="flow_probe_start">Checking host virtualization support…</string>
     <string name="flow_probe_stopped">Check stopped</string>
+    <string name="flow_vm_ended">Virtual machine session ended</string>
     <string name="flow_probe_gsi_error">Native GSI interface unavailable · %1$s</string>
     <string name="flow_probe_failed">Host check failed. %1$s</string>
     <string name="flow_probe_check_libs">Check that the native libraries are loaded.</string>

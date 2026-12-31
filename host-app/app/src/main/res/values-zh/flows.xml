@@ -17,6 +17,7 @@
     <string name="flow_apk_error">APK 导入失败 · %1$s</string>
     <string name="flow_probe_start">正在探测宿主虚拟化能力</string>
     <string name="flow_probe_stopped">检查已停止</string>
+    <string name="flow_vm_ended">虚拟机会话已结束</string>
     <string name="flow_probe_gsi_error">GSI 原生接口不可用 · %1$s</string>
     <string name="flow_probe_failed">探测失败：%1$s</string>
     <string name="flow_probe_check_libs">请检查原生库加载状态</string>

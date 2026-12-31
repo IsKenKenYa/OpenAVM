@@ -46,6 +46,16 @@ internal data class UserspaceState(
 ) {
     // Technical checks belong in diagnostics, even after the guest stops.
     val homeMessage: String get() = if (running) "" else error.ifBlank { notice }
+
+    fun stopped(desktop: Boolean, message: String): UserspaceState = if (desktop) {
+        // Localize only a plain user stop. Preserve any runtime warning or installation result.
+        copy(running = false, progress = "", notice = when (notice) {
+            "", AppOsSession.End.USER.message -> message
+            else -> notice
+        })
+    } else {
+        copy(running = false, error = listOf(error, message).filter(String::isNotBlank).joinToString("\n"))
+    }
 }
 
 @Composable

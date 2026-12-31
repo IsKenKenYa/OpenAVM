@@ -334,6 +334,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         val image = importedPaths[ImageSlot.SYSTEM_GSI]
         if (image == null && (!native || ota == null)) return
         if (apk != null && apkDestination != destination) return
+        val stopped = resources.getString(if (native) R.string.flow_vm_ended else R.string.flow_probe_stopped)
         isBusy = true
         installStatus = apk?.let { GuestInstallStatus.PENDING }
         if (apk != null) pendingApk = null
@@ -367,13 +368,12 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         },
                         apk = apk,
                         onInstall = { installStatus = it },
-                    ) { userspace = it }
+                    ) { userspace = if (it.running) it else it.stopped(native, stopped) }
                 } else {
                     UserspaceCheck.run(context.applicationContext, File(requireNotNull(image)), includePolicy, includeGraphics) { userspace = it }
                 }
             } catch (err: CancellationException) {
-                userspace = userspace.copy(running = false, error = listOf(userspace.error, resources.getString(R.string.flow_probe_stopped))
-                    .filter(String::isNotBlank).joinToString("\n"))
+                userspace = userspace.stopped(native, stopped)
                 throw err
             } catch (err: Exception) {
                 Log.e("OpenAVM", "GSI 检查失败", err)
