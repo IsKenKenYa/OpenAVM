@@ -11,6 +11,9 @@ struct queue_report {
     VkResult create;
     int queue;
     const char *readback;
+    // Optional extra check for the test APK, using the same queue and device.
+    const char *(*check_buffer)(VkPhysicalDevice, VkDevice, uint32_t, VkQueue);
+    const char *buffer;
 };
 
 /* Only inspect the first physical device. Never log its identity or handles. */
@@ -52,7 +55,11 @@ static int inspect_queue(VkPhysicalDevice physical, struct queue_report *report)
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(device, index, 0, &queue);
     report->queue = queue != VK_NULL_HANDLE;
-    if (report->queue) report->readback = check_readback(physical, device, index, queue);
+    if (report->queue) {
+        report->readback = check_readback(physical, device, index, queue);
+        if (report->check_buffer)
+            report->buffer = report->check_buffer(physical, device, index, queue);
+    }
     vkDestroyDevice(device, NULL);
     return 1;
 }

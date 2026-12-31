@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../userspace/guest-vulkan-queue.h"
+#include "vulkan-buffer.h"
 
 /* Exposed device class and extensions are hints, not proof of hardware presentation. */
 static const char *kind(VkPhysicalDeviceType type) {
@@ -31,13 +32,13 @@ static void describe(VkPhysicalDevice gpu, char *text, size_t size) {
         }
         free(ext);
     }
-    struct queue_report report = {0};
+    struct queue_report report = { .check_buffer = check_buffer };
     int ok = inspect_queue(gpu, &report);
     const char *result = !ok ? "invalid device" : !report.graphics ? "no graphics queue" :
         !report.queue ? "queue unavailable" : report.readback;
-    snprintf(text, size, "Vulkan %u.%u (%s), 4x4 transfer: %s\nAHB: %s, semaphore FD: %s",
+    snprintf(text, size, "Vulkan %u.%u (%s), 4x4 transfer: %s\n64 KiB copy: %s\nAHB: %s, semaphore FD: %s",
              VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
-             kind(props.deviceType), result, ahb, sync);
+             kind(props.deviceType), result, report.buffer ? report.buffer : "skipped", ahb, sync);
 }
 
 JNIEXPORT jstring JNICALL Java_org_openavm_guestsmoke_MainActivity_vulkanInfo(
