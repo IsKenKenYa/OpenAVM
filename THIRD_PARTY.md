@@ -40,6 +40,8 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 ### 后端 B · Guest 图形分配器与独立调试探针
 
+[AppOS 图形入口补丁](scripts/appos/gfx-vulkan.patch)中的 `entry/appos_gfx_reply.h` 是 OpenAVM 对 AppOS 图形管道的 Apache-2.0 适配，复用原有的文件描述符传递和回程队列。[套接字回归测试](scripts/appos/gfx-reply-test.cpp)使用 NDK 随附的 GoogleTest，仅用于测试。未引入新的运行时依赖。
+
 沿用 [Android 17 Cuttlefish 17174557 的 target_files](https://ci.android.com/builds/submitted/17174557/aosp_cf_arm64_only_phone-userdebug/latest/view/aosp_cf_arm64_only_phone-target_files-17174557.zip)，目标 `aosp_cf_arm64_only_phone-userdebug`，版本 `CP4A.261205.010`。[官方 Vendor 清单](https://ci.android.com/builds/submitted/17174557/aosp_cf_arm64_only_phone-userdebug/latest/view/installed-files-vendor.json)中的 `VENDOR/apex/com.google.cf.gralloc.apex` 为 3,383,296 字节，SHA-256 为 `7bae03ebe472cd3a0073b2e0998e5a48944a16dea7b0c1a019df8719af414963`。未验证完整归档或 AVB 信任链。
 
 | APEX 内的原版 ARM64 文件 | 许可及声明 | SHA-256 |

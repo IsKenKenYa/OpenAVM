@@ -85,7 +85,8 @@ internal fun JSONObject.newDesktopPost(before: JSONObject): Boolean =
         (delta(before, "native_swaps") ?: 0) > 0 &&
         (!before.optBoolean("posted") || (delta(before, "compose_posts") ?: 0) > 0)
 
-private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "pipe_reads", "dma", "dma_miss",
+private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "pipe_reads", "reply_direct_bytes",
+    "dma", "dma_miss",
     "composes", "compose_posts", "compose_post_fails", "scan_broken", "inputs", "input_drops",
     "buffer_reads", "display_reads", "read_pixels",
     "gl_read_bytes", "gl_read_565", "gl_read_repacks", "gl_read_us",

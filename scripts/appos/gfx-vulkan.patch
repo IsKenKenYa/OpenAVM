@@ -3,7 +3,18 @@
 # Optional Vulkan negotiation, Android-native AHB sharing and measured copy fallback.
 --- a/entry/appos_gfx_wire.h
 +++ b/entry/appos_gfx_wire.h
-@@ -35,6 +35,7 @@
+@@ -13,7 +13,9 @@
+  *   CONTROL: arg = instance token (the service's pid). The header's sendmsg carries one
+  *            fd, the instance's address_space area memfd. Then 32-byte records both
+  *            ways: u32 type, u32 0, u64 a, u64 b, u64 c. The App's first record is HELLO.
+- *   PIPE:    arg = instance token. Then the guest's `opengles` bytes, raw, both ways.
++ *   PIPE:    arg = instance token. Raw OpenGL ES / Vulkan bytes both ways.
++ *            Optional SCM_RIGHTS: the service's stream peer for ordered replies.
++ *            A receiver may ignore it and continue replying via this connection.
+  *   QUERY:   arg = n points (<= APPOS_GFX_QUERY_POINTS), then n pairs of i32 x, i32 y in
+  *            Surface pixels. The App answers u32 length, then that much JSON, and closes.
+  *   GESTURE: arg = n steps (<= APPOS_GFX_GESTURE_STEPS), then n × {i32 op, i32 a, i32 b,
+@@ -35,6 +37,7 @@
  #define APPOS_GFX_KIND_PIPE 2
  #define APPOS_GFX_KIND_QUERY 3
  #define APPOS_GFX_KIND_GESTURE 4
@@ -11,7 +22,7 @@
  #define APPOS_GFX_GESTURE_STEPS 64
 
  #define APPOS_GFX_GESTURE_DOWN 0
-@@ -55,6 +56,10 @@
+@@ -55,6 +58,10 @@
                                                * event of /dev/input/eventN; SYN_REPORT ends a batch (M4-01) */
 
  #define APPOS_GFX_HELLO_GLES 1               /* the renderer is up with GLES emulation */
@@ -22,6 +33,64 @@
  #define APPOS_GFX_HELLO_NATIVE_SYNC 2        /* ANDROID_EMU_native_sync_v2 is offered */
 
  #endif
+--- /dev/null
++++ b/entry/appos_gfx_reply.h
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: Apache-2.0
++// OpenAVM's optional fast return path for AppOS graphics pipes.
++#pragma once
++
++#include <errno.h>
++#include <stdint.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace appos {
++
++// The service opens the channel. The guest's vfd shim creates the
++// placeholder socketpair and hands one end to that service. They have
++// the same Android uid but different pids.
++inline bool isReplyPeer(int channel, int fd, uint64_t token) {
++    ucred service{};
++    socklen_t len = sizeof(service);
++    if (getsockopt(channel, SOL_SOCKET, SO_PEERCRED, &service, &len) ||
++        len != sizeof(service) || service.uid != getuid() || service.pid <= 0 ||
++        static_cast<uint64_t>(service.pid) != token) return false;
++    sockaddr_un addr{};
++    len = sizeof(addr);
++    if (getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len) ||
++        addr.sun_family != AF_UNIX || len != sizeof(addr.sun_family)) return false;
++    int type = 0;
++    len = sizeof(type);
++    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM) return false;
++    ucred cred{};
++    len = sizeof(cred);
++    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) &&
++           len == sizeof(cred) && cred.uid == service.uid;
++}
++
++// One writer. A short write permanently hands the suffix and all later
++// replies to GuestTx so a later direct send cannot overtake a queued tail.
++// The original descriptor belongs to the service. Never shutdown its peer.
++inline ssize_t sendReplyPrefix(int& peer, const void* data, size_t size) {
++    if (peer < 0 || !size) return 0;
++    ssize_t n;
++    do {
++        n = send(peer, data, size, MSG_DONTWAIT | MSG_NOSIGNAL);
++    } while (n < 0 && errno == EINTR);
++    if (n < 0) {
++        if (errno == EPIPE || errno == ECONNRESET) return -1;
++        n = 0;
++    }
++    if (static_cast<size_t>(n) < size) {
++        close(peer);
++        peer = -1;
++    }
++    return n;
++}
++
++}  // namespace appos
 --- a/entry/appos_gfx.cpp
 +++ b/entry/appos_gfx.cpp
 @@ -19,8 +19,8 @@
@@ -43,7 +112,15 @@
  #include <sys/socket.h>
  #include <sys/stat.h>
  #include <sys/un.h>
-@@ -83,6 +84,8 @@
+@@ -49,6 +50,7 @@
+
+ #include "appos_compose_scan.h"
+ #include "appos_gfx_wire.h"
++#include "appos_gfx_reply.h"
+ #include "frame_buffer.h"
+ #include "gfxstream/common/logging.h"
+ #include "gfxstream/host/features.h"
+@@ -83,6 +85,8 @@
  };
  }
 
@@ -52,11 +129,13 @@
  namespace {
 
  const char* kTag = "AppOSGfx";
-@@ -98,10 +101,17 @@
+@@ -97,11 +101,18 @@
+ }
 
  struct Stats {
-     std::atomic<uint64_t> sessions{0}, pipes{0}, pipesOpen{0}, bytesIn{0}, bytesOut{0};
-+    std::atomic<uint64_t> pipeReads{0};
+-    std::atomic<uint64_t> sessions{0}, pipes{0}, pipesOpen{0}, bytesIn{0}, bytesOut{0};
++    std::atomic<uint64_t> sessions{0}, pipes{0}, pipesOpen{0}, bytesIn{0};
++    std::atomic<uint64_t> pipeReads{0}, replyDirect{0}, replyRelayed{0};
      std::atomic<uint64_t> triggers{0}, incs{0}, unanswered{0}, dma{0}, dmaMiss{0};
      std::atomic<uint64_t> processes{0}, cleanups{0}, orphanCleanups{0}, cbCloses{0}, refused{0}, queries{0};
      std::atomic<uint64_t> composes{0}, composePosts{0}, composePostFails{0}, scanBroken{0};
@@ -70,7 +149,7 @@
      std::atomic<uint64_t> glReadBytes{0}, glRead565{0}, glReadRepacks{0}, glReadUs{0};
      std::atomic<uint64_t> bufferReads{0}, displayReads{0}, readPixels{0};
      std::atomic<uint64_t> swaps{0}, swapFails{0}, surfaceFences{0};
-@@ -112,17 +122,14 @@
+@@ -112,17 +123,14 @@
 
  // OpenAVM uses the scanner for diagnostics only. gfxstream now posts the
  // completed target once, from its own compose path.
@@ -90,7 +169,7 @@
      std::set<uint64_t> puids;    // GLProcessPipe processes not yet cleaned up
      bool send(uint32_t type, uint64_t a, uint64_t b, uint64_t c) {
          uint8_t rec[APPOS_GFX_RECORD_SIZE] = {};
-@@ -190,7 +197,10 @@
+@@ -190,7 +198,10 @@
          wait = it->second;
          sState->waits.erase(it);
      }
@@ -102,7 +181,7 @@
      wait.session->send(APPOS_GFX_REC_TIMELINE_INC, wait.id, howmuch, 0);
  }
  void syncDestroyTimeline(uint64_t) {}
-@@ -233,7 +243,7 @@
+@@ -233,7 +244,7 @@
      return ok;
  }
 
@@ -111,7 +190,7 @@
      gfxstream::host::FeatureSet f;
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, EglOnEgl, true);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlesDynamicVersion, true);
-@@ -251,9 +261,17 @@
+@@ -251,9 +262,17 @@
      // ANDROID_EMU_native_sync_v2: eglSwapBuffers and EGL_ANDROID_native_fence_sync take
      // goldfish_sync fences, which the kernel service hands back here as trigger waits.
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlAsyncSwap, true);
@@ -132,7 +211,7 @@
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanAllocateHostVisibleAsUdmabuf, false);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, ExternalBlob, false);
      return f;
-@@ -270,7 +288,9 @@
+@@ -270,7 +289,9 @@
      s.kernel66 = gfxstream::base::IsAndroidKernel6_6();
      s.udmabufDevice = gfxstream::base::HasUdmabufDevice();
      gfxstream::host::SetGfxstreamLogCallback(toLogcat);
@@ -143,7 +222,7 @@
      s.vulkanFeature = features.Vulkan.enabled();
      s.udmabufFeature = features.VulkanAllocateHostVisibleAsUdmabuf.enabled();
      s.lib = gfxstream::initLibrary();
-@@ -357,16 +377,28 @@
+@@ -357,16 +378,28 @@
              status = -ENODEV;
          } else {
              if (sState->hasGl) flags |= APPOS_GFX_HELLO_GLES;
@@ -177,7 +256,7 @@
      logf(ANDROID_LOG_INFO, "instance %llu attached, area %zu bytes", (unsigned long long)token,
           session->areaSize);
      for (;;) {
-@@ -385,9 +417,11 @@
+@@ -385,9 +418,11 @@
                  sStats.triggers++;
                  auto trigger = sTriggerWait.load();
                  if (!trigger) {
@@ -191,7 +270,7 @@
                      break;
                  }
                  uint64_t handle;
-@@ -403,6 +437,11 @@
+@@ -403,6 +438,11 @@
                  sStats.processes++;
                  session->puids.insert(a);
                  sState->renderer->onGuestGraphicsProcessCreate(a);
@@ -203,7 +282,54 @@
                  break;
              case APPOS_GFX_REC_PROCESS_CLEANUP:
                  if (!session->puids.erase(a)) break;
-@@ -465,15 +504,31 @@
+@@ -436,11 +476,17 @@
+     logf(ANDROID_LOG_INFO, "instance %llu detached", (unsigned long long)token);
+ }
+
+-void servePipe(int fd) {
++void servePipe(int fd, uint64_t token, int peer) {
+     RenderChannelPtr channel;
++    bool direct = peer >= 0 && appos::isReplyPeer(fd, peer, token);
+     {
+         std::lock_guard<std::mutex> hold(sState->lock);
++        direct = direct && sState->current && sState->current->token == token;
+         if (sState->renderer) channel = sState->renderer->createRenderChannel();
++    }
++    if (peer >= 0 && (!direct || !channel)) {
++        close(peer);
++        peer = -1;
+     }
+     if (!channel) {
+         sStats.refused++;
+@@ -450,30 +496,55 @@
+     sStats.pipes++;
+     sStats.pipesOpen++;
+     // Host -> guest: everything the render thread has, in order, until it stops.
+-    std::thread toGuest([channel, fd] {
++    std::thread toGuest([channel, fd, peer]() mutable {
+         for (;;) {
+             RenderChannel::Buffer buffer;
+             auto result =
+                 channel->readBefore(&buffer, gfxstream::base::getUnixTimeUs() + 500 * 1000);
+             if (result == RenderChannel::IoResult::Timeout) continue;
+             if (result != RenderChannel::IoResult::Ok) break;
+-            if (!writeFully(fd, buffer.data(), buffer.size())) break;
+-            sStats.bytesOut += buffer.size();
+-        }
++            const size_t size = buffer.size();
++            if (!size) continue;
++            const ssize_t n = appos::sendReplyPrefix(peer, buffer.data(), size);
++            if (n < 0) break;
++            const size_t sent = static_cast<size_t>(n);
++            if (sent) sStats.replyDirect.fetch_add(sent, std::memory_order_relaxed);
++            if (sent < size) {
++                if (!writeFully(fd, buffer.data() + sent, size - sent)) break;
++                sStats.replyRelayed.fetch_add(size - sent, std::memory_order_relaxed);
++            }
++        }
++        if (peer >= 0) close(peer);
+         shutdown(fd, SHUT_RDWR);
+     });
      // Guest -> host.
      appos::ComposeScanner scan;
      bool scanning = true;
@@ -241,7 +367,7 @@
          bool sent = false;
          for (;;) {
              auto result = channel->tryWrite(std::move(buffer));
-@@ -482,14 +537,12 @@
+@@ -482,14 +553,12 @@
              channel->waitUntilWritable();
          }
          if (!sent) break;
@@ -262,11 +388,22 @@
          }
      }
      channel->stop();
-@@ -547,6 +600,28 @@
+@@ -528,6 +597,9 @@
+ }
+
+ std::string statusJson(const std::vector<int32_t>& points) {
++    // Sample each path once. A reply may arrive while building the JSON.
++    const uint64_t direct = sStats.replyDirect.load(std::memory_order_relaxed);
++    const uint64_t bytesOut = direct + sStats.replyRelayed.load(std::memory_order_relaxed);
+     std::string json;
+     char buf[1024];
+     {
+@@ -547,6 +619,29 @@
          json += buf;
          json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
          json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
 +        json += "\"pipe_reads\":" + std::to_string(sStats.pipeReads.load()) + ",";
++        json += "\"reply_direct_bytes\":" + std::to_string(direct) + ",";
 +        json += "\"vk_submits\":" + std::to_string(sStats.vkSubmits.load()) + ",";
 +        json += "\"vk_cb_imports\":" + std::to_string(sStats.vkCbImports.load()) + ",";
 +        json += "\"vk_cb_releases\":" + std::to_string(sStats.vkCbReleases.load()) + ",";
@@ -291,7 +428,25 @@
          json += "\"ahb_import\":" + std::to_string(sStats.ahbImports.load()) + ",";
          json += "\"ahb_fallback\":" + std::to_string(sStats.ahbFallbacks.load()) + ",";
          json += "\"buffer_reads\":" + std::to_string(sStats.bufferReads.load()) + ",";
-@@ -672,6 +747,35 @@
+@@ -572,7 +667,7 @@
+              "\"input_drops\":%llu,\"gestures\":%llu,\"density\":%d",
+              udmabufFds(), (unsigned long long)sStats.sessions.load(),
+              (unsigned long long)sStats.pipes.load(), (unsigned long long)sStats.pipesOpen.load(),
+-             (unsigned long long)sStats.bytesIn.load(), (unsigned long long)sStats.bytesOut.load(),
++             (unsigned long long)sStats.bytesIn.load(), (unsigned long long)bytesOut,
+              (unsigned long long)sStats.triggers.load(), (unsigned long long)sStats.incs.load(),
+              (unsigned long long)sStats.unanswered.load(), (unsigned long long)sStats.dma.load(),
+              (unsigned long long)sStats.dmaMiss.load(), (unsigned long long)sStats.processes.load(),
+@@ -631,7 +726,7 @@
+     close(fd);
+ }
+
+-// The header, and for CONTROL the area memfd riding on it.
++// One optional fd: the CONTROL mapping or the PIPE reply peer.
+ bool readHeader(int fd, uint32_t* kind, uint64_t* arg, int* memfd) {
+     uint8_t header[APPOS_GFX_HEADER_SIZE];
+     char control[CMSG_SPACE(sizeof(int))];
+@@ -672,6 +767,35 @@
      return true;
  }
 
@@ -327,23 +482,29 @@
  void serveConnection(int fd) {
      uint32_t kind = 0;
      uint64_t arg = 0;
-@@ -691,6 +795,11 @@
+@@ -684,12 +808,16 @@
+     switch (kind) {
+         case APPOS_GFX_KIND_CONTROL: serveControl(fd, arg, memfd); return;
+         case APPOS_GFX_KIND_PIPE:
+-            if (memfd >= 0) close(memfd);
+-            servePipe(fd);
++            servePipe(fd, arg, memfd);
+             return;
+         case APPOS_GFX_KIND_QUERY:
              if (memfd >= 0) close(memfd);
              serveQuery(fd, arg);
-             return;
++            return;
 +        case APPOS_GFX_KIND_VK_MAP:
 +            if (memfd >= 0) close(memfd);
 +            else serveVkMap(fd, arg);
 +            close(fd);
-+            return;
+             return;
          case APPOS_GFX_KIND_GESTURE:
              if (memfd >= 0) close(memfd);
-             serveGesture(fd, arg);
-@@ -724,6 +833,92 @@
- }
+@@ -725,6 +853,92 @@
 
  }  // namespace
-+
+
 +// Android HWUI imports AHBs and submits queues directly. A WSI release
 +// alone cannot tell us whether the UI performed any Vulkan work.
 +__attribute__((visibility("hidden"))) void openavmVkSubmit() {
@@ -429,10 +590,11 @@
 +    (upload ? sStats.vkLinearIn : sStats.vkLinearOut).fetch_add(size, std::memory_order_relaxed);
 +    return true;
 +}
-
++
  // The address-space memfd is the only DMA target for this Guest.
  extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void* ptr, uint32_t size) {
-@@ -757,6 +952,19 @@
+     std::lock_guard<std::mutex> hold(sState->lock);
+@@ -757,6 +971,19 @@
  extern "C" __attribute__((visibility("hidden"))) bool openavmDesktopTarget(int w, int h) {
      return sState && sState->name.rfind("openavm.desktop.", 0) == 0 &&
             w == sState->host.width && h == sState->host.height;

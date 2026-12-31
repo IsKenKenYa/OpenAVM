@@ -145,7 +145,7 @@ SELECT k,count(*) AS samples,
     CASE WHEN count(DISTINCT upid)=1 AND count(*)=n AND count(DISTINCT poll)=n
               AND min(v)>=0 AND min(delta)>=0 THEN max(v)-min(v) END AS window_change
 FROM selected CROSS JOIN expected
-WHERE k IN ('sessions','bytes_in','bytes_out','pipe_reads','composes','compose_posts','compose_post_fails',
+WHERE k IN ('sessions','bytes_in','bytes_out','pipe_reads','reply_direct_bytes','composes','compose_posts','compose_post_fails',
             'native_swaps','native_swap_us','native_swap_fails','egl_lock_us',
             'ahb_import','ahb_fallback','display_reads','buffer_reads',
             'read_pixels','gl_read_bytes','gl_read_565','gl_read_repacks','gl_read_us',

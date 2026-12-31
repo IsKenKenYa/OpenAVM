@@ -54,6 +54,16 @@ class AppOsGfxTest {
         assertTrue(end.gfxReport(JSONObject(), 144).contains("pipe_reads=unknown "))
     }
 
+    @Test fun directReplyBytesArePartOfTotalAndOptionalForOlderBackends() {
+        val before = JSONObject().put("reply_direct_bytes", 4_300_000_000L).put("bytes_out", 4_300_000_128L)
+        val after = JSONObject().put("reply_direct_bytes", 4_300_000_004L).put("bytes_out", 4_300_000_140L)
+        val report = after.gfxReport(before, 144)
+        assertTrue(report.contains("reply_direct_bytes=4 "))
+        assertTrue(report.contains("bytes_out=12 "))
+        assertTrue(before.gfxReport(after, 144).contains("reply_direct_bytes=unknown "))
+        assertTrue(JSONObject().gfxReport(before, 144).contains("reply_direct_bytes=unknown "))
+    }
+
     @Test fun mappedSnapshotReadsDoNotDisappearWhenGlReadsAreZero() {
         val before = JSONObject().put("gl_read_bytes", 0).put("ahb_read_bytes", 120L)
             .put("ahb_read_us", 30).put("ahb_read_fails", 1)
