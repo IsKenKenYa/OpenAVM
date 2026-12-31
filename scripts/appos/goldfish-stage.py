@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Build the private ARM64 Goldfish graphics cache from an extracted Vendor.
 
-Usage: python goldfish-stage.py VENDOR_ROOT LLVM_READELF
+Usage: python goldfish-stage.py VENDOR_ROOT LLVM_READELF [--vulkan]
+The optional Vulkan candidate has a separate directory and tar. It is not auto-loaded.
 Input: sdk_phone64_arm64 CE4A.260930.018 / 17096306. No downloads or APK assets.
 """
 
@@ -20,6 +21,8 @@ HERE = Path(__file__).resolve().parent
 CHECKED = runpy.run_path(str(HERE / "stage-vendor.py"))["checked"]
 PINS = "8660dae507dd0f108c2410927b04a371c974a18db59d9d54bf6a501654f5c18d"
 BUNDLE = "openavm-goldfish-17096306"
+VK_DRIVER = "vulkan.ranchu.so"
+VK_PINS = "3e54a2f4ee750e18d9df088390600026543b0c8e924bcbdf656df00085a58471"
 NOTICE = "NOTICE.xml.gz"
 SERVICES = {"android.hardware.graphics.allocator-service.ranchu",
             "android.hardware.graphics.composer3-service.ranchu"}
@@ -37,7 +40,7 @@ def source(name: str) -> str:
         return f"bin/hw/{name}"
     if name in EGL:
         return f"lib64/egl/{name}"
-    if name == "mapper.ranchu.so":
+    if name in {"mapper.ranchu.so", VK_DRIVER}:
         return f"lib64/hw/{name}"
     if name in {"allocator.xml", "mapper.ranchu.xml", "hwc3.xml"}:
         return f"etc/vintf/manifest/{name}"
@@ -46,9 +49,11 @@ def source(name: str) -> str:
     raise ValueError(f"unexpected Goldfish input: {name}")
 
 
-def closure(root: Path, readelf: str) -> set[str]:
+def closure(root: Path, readelf: str, *, vulkan: bool = False) -> set[str]:
     # EGL loads both interfaces via dlopen. The mapper is selected by suffix.
     pending = SERVICES | EGL | {"mapper.ranchu.so"}
+    if vulkan:
+        pending.add(VK_DRIVER)
     seen = set()
     while pending:
         name = pending.pop()
@@ -62,30 +67,40 @@ def closure(root: Path, readelf: str) -> set[str]:
     return seen
 
 
-def stage(root: Path, readelf: str) -> Path:
-    raw = (HERE / "goldfish-17096306.txt").read_bytes().replace(b"\r\n", b"\n").rstrip(b"\n")
-    if hashlib.sha256(raw).hexdigest() != PINS:
+def manifest(name: str, digest: str) -> bytes:
+    raw = (HERE / name).read_bytes().replace(b"\r\n", b"\n").rstrip(b"\n")
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("unexpected Goldfish manifest")
+    return raw
+
+
+def stage(root: Path, readelf: str, *, vulkan: bool = False) -> Path:
+    raw = manifest("goldfish-17096306.txt", PINS)
+    bundle = BUNDLE
+    if vulkan:
+        raw += b"\n" + manifest("goldfish-vulkan-17096306.txt", VK_PINS)
+        bundle += "-vulkan"
     files = {}
     for row in raw.decode("ascii").splitlines():
         digest, length, name = row.split("  ")
         files[name] = CHECKED(root / source(name), int(length), digest)
-    if closure(root, readelf) != files.keys() - {NOTICE, "allocator.xml", "mapper.ranchu.xml", "hwc3.xml"}:
+    expected = files.keys() - {NOTICE, "allocator.xml", "mapper.ranchu.xml", "hwc3.xml"}
+    if closure(root, readelf, vulkan=vulkan) != expected:
         raise ValueError("incomplete or unused Goldfish libraries")
     # Keep the pinned aggregate intact. It contains unrelated malformed XML.
     notices = gzip.decompress(files[NOTICE])
     for name in files.keys() - {NOTICE}:
         if f">/vendor/{source(name)}</file-name>".encode("ascii") not in notices:
             raise ValueError(f"missing Goldfish notice: {name}")
-    out = HERE.parents[1] / "target/goldfish-37.2" / f"{BUNDLE}.tar"
+    out = HERE.parents[1] / "target/goldfish-37.2" / f"{bundle}.tar"
     out.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(out, "w", format=tarfile.USTAR_FORMAT) as archive:
-        folder = tarfile.TarInfo(BUNDLE)
+        folder = tarfile.TarInfo(bundle)
         folder.type = tarfile.DIRTYPE
         folder.mode = 0o700
         archive.addfile(folder)
         for name, data in files.items():
-            info = tarfile.TarInfo(f"{BUNDLE}/{name}")
+            info = tarfile.TarInfo(f"{bundle}/{name}")
             info.mode = 0o600
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
@@ -93,9 +108,9 @@ def stage(root: Path, readelf: str) -> Path:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 3 and not (len(sys.argv) == 4 and sys.argv[3] == "--vulkan"):
         sys.exit(__doc__)
     try:
-        print(stage(Path(sys.argv[1]), sys.argv[2]))
+        print(stage(Path(sys.argv[1]), sys.argv[2], vulkan=len(sys.argv) == 4))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(f"goldfish-stage: {exc}")

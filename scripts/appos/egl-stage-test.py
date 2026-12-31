@@ -3,6 +3,7 @@
 """Exercise egl-stage.py against the same local assets used by the Debug build."""
 import gzip
 import importlib.util
+import runpy
 import shutil
 import tempfile
 import unittest
@@ -53,6 +54,18 @@ class StageTests(unittest.TestCase):
             egl.companion_pins(raw.replace(b"mapper.ranchu", b"mapper.other"), goldfish=True)
         with self.assertRaises(ValueError):
             egl.stage(self.root)
+
+    def test_vulkan_candidate_does_not_change_the_desktop_cache(self):
+        goldfish = runpy.run_path(str(HERE / "goldfish-stage.py"))
+        read = goldfish["manifest"]
+        base = read("goldfish-17096306.txt", goldfish["PINS"])
+        extra = read("goldfish-vulkan-17096306.txt", goldfish["VK_PINS"])
+        names = {line.split()[-1] for line in extra.decode("ascii").splitlines()}
+        self.assertEqual(names, {"vulkan.ranchu.so", "libz.so", "libzstd.so"})
+        self.assertTrue(names.isdisjoint(base.decode("ascii").split()))
+        self.assertEqual(goldfish["source"]("vulkan.ranchu.so"), "lib64/hw/vulkan.ranchu.so")
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            read("goldfish-vulkan-17096306.txt", goldfish["PINS"])
 
     def test_primary_display_uses_the_negotiated_hwc_rate(self):
         egl.stage(self.root)
