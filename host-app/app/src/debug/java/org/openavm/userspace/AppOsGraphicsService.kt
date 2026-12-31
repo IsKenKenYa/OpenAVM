@@ -15,9 +15,11 @@ import org.openavm.BuildConfig
 class AppOsGraphicsService : Service() {
     private val renderer = object : IAppOsGraphics.Stub() {
         @Synchronized
-        override fun start(window: Surface, width: Int, height: Int, hz: Int, density: Int): String = try {
+        override fun start(
+            window: Surface, width: Int, height: Int, hz: Int, density: Int, vulkan: Boolean,
+        ): String = try {
             require(window.isValid && width > 0 && height > 0 && density > 0 && hz in 10..240)
-            val name = "openavm.desktop.$hz." + UUID.randomUUID().toString().replace("-", "")
+            val name = desktopHost(hz, vulkan, UUID.randomUUID())
             System.loadLibrary("apposgfx")
             check(Main.gfxStart(window, width, height, density, name) == 0)
             name

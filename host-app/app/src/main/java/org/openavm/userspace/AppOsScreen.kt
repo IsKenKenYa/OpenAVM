@@ -4,7 +4,9 @@ package org.openavm.userspace
 import kotlin.math.roundToInt
 
 /** One immutable mode for both Ranchu and the host window throughout a boot. */
-internal data class AppOsGpuDisplay(val width: Int, val height: Int, val density: Int, val hz: Int) {
+internal data class AppOsGpuDisplay(
+    val width: Int, val height: Int, val density: Int, val hz: Int, val vulkan: Boolean = false,
+) {
     init {
         require(width > 0 && height > 0 && density > 0 && hz in 10..240)
     }

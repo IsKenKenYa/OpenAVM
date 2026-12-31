@@ -5,7 +5,7 @@ import android.view.Surface;
 
 // Only session control and input cross Binder. Graphics stay in the native renderer.
 interface IAppOsGraphics {
-    String start(in Surface window, int width, int height, int hz, int density);
+    String start(in Surface window, int width, int height, int hz, int density, boolean vulkan);
     // A replacement can disappear while Binder delivers it. The caller owns the attachment identity.
     boolean rebind(in Surface window);
     String status();

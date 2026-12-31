@@ -114,5 +114,10 @@ FROM selected CROSS JOIN expected
 WHERE k IN ('sessions','composes','compose_posts','compose_post_fails','native_swaps',
             'native_swap_fails','ahb_import','ahb_fallback','display_reads','buffer_reads',
             'read_pixels','gl_read_bytes','gl_read_565','gl_read_repacks','gl_read_us',
+            'vk_shared','vk_unshared','vk_to_gl_bytes','gl_to_vk_bytes',
+            'vk_blocks','vk_maps','vk_map_errors','vk_linear_in','vk_linear_out',
+            'vk_native_releases','vk_staged_releases','vk_staged_bytes',
+            'vk_submits','vk_cb_imports','vk_cb_releases','vk_cb_wait_us',
+            'vk_queue_idle','vk_queue_idle_us',
             'inputs','input_drops','dma_miss','scan_broken','unanswered')
 GROUP BY k ORDER BY k;

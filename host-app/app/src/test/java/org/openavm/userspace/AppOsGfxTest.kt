@@ -3,6 +3,7 @@ package org.openavm.userspace
 
 import com.jacksonlin.labs.appos.Main
 import java.lang.reflect.Modifier
+import java.util.UUID
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,6 +19,63 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppOsGfxTest {
+    @Test fun vulkanIsExplicitAndFitsTheExistingAppOsSocketLimit() {
+        val nonce = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
+        val display = AppOsGpuDisplay(640, 1136, 280, 144)
+        assertFalse(display.vulkan)
+        assertTrue(display.copy(vulkan = true).fitWindow(1264, 2800).vulkan)
+        assertEquals("openavm.desktop.144.1234567890abcdef1234567890abcdef", desktopHost(144, false, nonce))
+        val requested = desktopHost(240, true, nonce)
+        assertEquals("openavm.desktop.240.vk.1234567890abcdef1234567890abcdef", requested)
+        assertTrue(requested.length <= 64)
+        assertThrows(IllegalArgumentException::class.java) { desktopHost(241, true, nonce) }
+    }
+
+    @Test fun vulkanRequestIsNotEvidenceOfHostOrGuestSupport() {
+        val status = JSONObject().put("vulkan_feature", true).put("dl_vulkan", true)
+        assertTrue(status.gfxReport(JSONObject(), 144, true).contains("vk_requested=true host_vk=false"))
+        status.put("has_vk", true)
+        assertTrue(status.gfxReport(JSONObject(), 144, true).contains("vk_requested=true host_vk=true"))
+        val before = JSONObject().put("vk_shared", 2).put("vk_to_gl_bytes", 1024)
+        status.put("vk_shared", 5).put("vk_to_gl_bytes", 4096)
+        val report = status.gfxReport(before, 144, true)
+        assertTrue(report.contains("vk_shared=3 "))
+        assertTrue(report.contains("vk_to_gl_bytes=3072 "))
+        assertTrue(report.contains("gl_to_vk_bytes=unknown"))
+    }
+
+    @Test fun hwuiCanSubmitImportedColorBuffersWithoutWsiOrReadback() {
+        val counters = listOf(
+            "vk_submits", "vk_cb_imports", "vk_cb_releases", "vk_cb_wait_us",
+            "vk_queue_idle", "vk_queue_idle_us", "vk_native_releases", "gl_read_bytes",
+        )
+        val before = JSONObject(counters.associateWith { 9L })
+        val after = JSONObject(counters.associateWith { 9L })
+            .put("vk_submits", 110L).put("vk_cb_imports", 12L)
+            .put("vk_cb_releases", 89L).put("vk_cb_wait_us", 6_000_000_009L)
+            .put("vk_queue_idle", 59L).put("vk_queue_idle_us", 120L)
+        val report = after.gfxReport(before, 144, true)
+        assertTrue(report.contains("vk_submits=101 vk_cb_imports=3 vk_cb_releases=80 vk_cb_wait_us=6000000000"))
+        assertTrue(report.contains("vk_queue_idle=50 vk_queue_idle_us=111"))
+        assertTrue(report.contains("vk_native_releases=0 "))
+        assertTrue(report.contains("gl_read_bytes=0 "))
+    }
+
+    @Test fun mappedBlobsAndExplicitLinearTransfersAreIndependentOfDisplayReadbacks() {
+        val counters = listOf("vk_blocks", "vk_maps", "vk_map_errors", "vk_linear_in", "vk_linear_out",
+            "vk_native_releases", "vk_staged_releases", "vk_staged_bytes",
+            "display_reads", "gl_read_bytes")
+        val before = JSONObject(counters.associateWith { 8L })
+        val after = JSONObject(counters.associateWith { 8L })
+            .put("vk_blocks", 11).put("vk_maps", 10).put("vk_map_errors", 9)
+            .put("vk_linear_out", 5564).put("vk_native_releases", 28)
+        val report = after.gfxReport(before, 144, true)
+        assertTrue(report.contains("vk_blocks=3 vk_maps=2 vk_map_errors=1 vk_linear_in=0 vk_linear_out=5556"))
+        assertTrue(report.contains("vk_native_releases=20 vk_staged_releases=0 vk_staged_bytes=0"))
+        assertTrue(report.contains("display_reads=0 "))
+        assertTrue(report.contains("gl_read_bytes=0 "))
+    }
+
     private class Window(var valid: Boolean = true)
 
     @Test(timeout = 3_000) fun skipsDetachedAndSupersededWindowsWhileRebinding() = runBlocking {

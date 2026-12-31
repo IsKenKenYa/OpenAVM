@@ -10,6 +10,9 @@ import android.os.RemoteException
 import android.os.Trace
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -24,6 +27,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+
+// AppOS permits 64 characters for this private socket. Keep the full nonce.
+internal fun desktopHost(hz: Int, vulkan: Boolean, nonce: UUID): String {
+    require(hz in 10..240)
+    val mode = if (vulkan) "vk." else ""
+    return "openavm.desktop.$hz.$mode" + nonce.toString().replace("-", "")
+}
 
 /** AppOsInputMotion REC_INPUT records to gfx_jni.c (device, type, code, value) tuples. */
 internal fun appOsGfxQuads(batch: ByteArray): IntArray {
@@ -80,6 +90,11 @@ private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "dma
     "gl_read_bytes", "gl_read_565", "gl_read_repacks", "gl_read_us",
     "native_swaps", "native_swap_fails",
     "native_swap_us", "egl_lock_us", "ahb_import", "ahb_fallback",
+    "vk_shared", "vk_unshared", "vk_to_gl_bytes", "gl_to_vk_bytes",
+    "vk_blocks", "vk_maps", "vk_map_errors", "vk_linear_in", "vk_linear_out",
+    "vk_native_releases", "vk_staged_releases", "vk_staged_bytes",
+    "vk_submits", "vk_cb_imports", "vk_cb_releases", "vk_cb_wait_us",
+    "vk_queue_idle", "vk_queue_idle_us",
     "surface_fences", "triggers", "incs", "unanswered")
 
 // Reuse the control connection's 250 ms status poll. No per-frame Binder calls
@@ -91,11 +106,12 @@ private fun JSONObject.traceDesktop(before: JSONObject) {
     }
 }
 
-internal fun JSONObject.gfxReport(initial: JSONObject, hz: Int): String {
+internal fun JSONObject.gfxReport(initial: JSONObject, hz: Int, vulkan: Boolean = false): String {
     // Do not log the raw renderer string, paths, listener name or driver diagnostics.
     val driver = Regex("""Adreno(?: \(TM\))? [0-9]{3,4}|Mali-[A-Za-z0-9]+|SwiftShader|llvmpipe""")
         .find(optString("driver"))?.value?.replace(" (TM)", "")?.replace(' ', '-') ?: "unknown"
     return "gpu hz=$hz sync=${optInt("sync_hz")} gl=${optBoolean("has_gl")} driver=$driver " +
+        "vk_requested=$vulkan host_vk=${optBoolean("has_vk")} " +
         "posted=${newDesktopPost(initial)} " + counters.joinToString(" ") { key ->
             val value = delta(initial, key) ?: "unknown"
             "$key=$value"
@@ -138,7 +154,11 @@ internal suspend fun <T> withAppOsGfx(
             input.displaySurfaces.filterNotNull().first { it.surface.isValid }
         } ?: error(unavailable)
         val host = try {
-            renderer.start(window.surface, desktop.width, desktop.height, desktop.hz, desktop.density)
+            // The kernel separately authenticates every file before publishing the HAL.
+            val tryVulkan = desktop.vulkan && Files.isDirectory(
+                context.cacheDir.resolve("openavm-goldfish-17096306-vulkan").toPath(), NOFOLLOW_LINKS,
+            )
+            renderer.start(window.surface, desktop.width, desktop.height, desktop.hz, desktop.density, tryVulkan)
         } catch (failure: IllegalStateException) {
             throw IllegalStateException(unavailable, failure)
         }
@@ -170,7 +190,7 @@ internal suspend fun <T> withAppOsGfx(
                 control.cancelAndJoin()
                 val final = status()
                 final.traceDesktop(initial)
-                summary(final.gfxReport(initial, desktop.hz), final.newDesktopPost(initial))
+                summary(final.gfxReport(initial, desktop.hz, desktop.vulkan), final.newDesktopPost(initial))
             }
         }
     } catch (error: RemoteException) {

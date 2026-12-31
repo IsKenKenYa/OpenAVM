@@ -170,7 +170,8 @@ internal object AppOsRuntime {
         """init: processing action \(sys\.boot_completed=1\) from \(/system/etc/init/hw/init\.rc:[0-9]+\)""")
     private val displayRecord = Regex(
         """appos-kernel: (?:touch channel attached|touch report queued|Guest DRM render handle released|""" +
-            """Guest Goldfish 17096306 graphics verified|desktop graphics attach failed|""" +
+            """Guest Goldfish 17096306 graphics verified(?: vulkan=(?:true|false))?|desktop graphics attach failed|""" +
+            """Goldfish Vulkan (?:cache absent|verification failed \([0-9]{1,4}\)), using GLES|""" +
             """Guest (?:power|wake|navigation) key queued|""" +
             """display import failed status=-?[0-9]{1,5}|""" +
             """stream (?:ready|cap=display|cap fps=(?:10|20|30|60|90|120|144|165)|opened|first frame|refused writer|(?:unavailable|failed) errno=[0-9]{1,4}|closed frames=[0-9]{1,6})|""" +
