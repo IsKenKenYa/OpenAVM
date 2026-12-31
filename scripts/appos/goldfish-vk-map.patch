@@ -194,13 +194,27 @@
          return Ok(n as usize);
 --- a/ukernel/service/src/gfxhost.rs
 +++ b/ukernel/service/src/gfxhost.rs
-@@ -25,4 +25,5 @@
+@@ -19,13 +19,17 @@
+ //!
+ //! The vfs reactor hands guest bytes to `Endpoint::from_guest`, which must not block and
+-//! gets no backpressure; each pipe has a writer thread fed by an unbounded channel, and
+-//! a reader thread that queues the App's bytes for the guest through `GuestTx`.
++//! gets no backpressure. A pipe tries a nonblocking send first. Its writer drains
++//! any backlog in order, and its reader queues replies through `GuestTx`.
+
+ use crate::evdev::{self, Input};
  use crate::gfxdev::{Endpoint, Gfx, GuestTx, Service, SyncHost, TimelineRef};
  use crate::gfxwire::{self, Header, Record, Records, Waits};
++use crate::net::Sock;
 +use std::collections::HashMap;
  use std::io::{Read, Write};
  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-@@ -120,7 +121,10 @@
+ use std::os::unix::net::UnixStream;
++#[cfg(any(test, feature = "debug-switches"))]
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::mpsc;
+ use std::sync::{Arc, Mutex};
+@@ -120,7 +124,10 @@
      token: u64,
      control: Mutex<UnixStream>,
 -    waits: Mutex<Waits<TimelineRef>>,
@@ -212,14 +226,14 @@
 +    semaphore: Option<(u64, u64)>,
  }
 
-@@ -130,4 +134,6 @@
+@@ -130,4 +137,6 @@
          if let Err(error) = control.write_all(&record.encode()) {
              eprintln!("appos-kernel: gfx host {}: control write: {error}", self.name);
 +            // Wake the reader so pending GLProcessPipes see EOF as well.
 +            let _ = control.shutdown(std::net::Shutdown::Both);
          }
      }
-@@ -185,4 +191,14 @@
+@@ -185,4 +194,14 @@
          return Err(format!("bad DISPLAY {display:?}"));
      }
 +    let semaphore = if hello.b & gfxwire::HELLO_VK_SYNC != 0 {
@@ -234,7 +248,7 @@
 +    };
      stream.set_read_timeout(None).map_err(|e| format!("timeout: {e}"))?;
      let reader = stream.try_clone().map_err(|e| format!("clone: {e}"))?;
-@@ -191,7 +207,9 @@
+@@ -191,7 +210,9 @@
          token: token as u64,
          control: Mutex::new(stream),
 -        waits: Mutex::new(Waits::new()),
@@ -245,7 +259,7 @@
 +        semaphore,
      });
      let weak = Arc::downgrade(&host);
-@@ -254,8 +272,22 @@
+@@ -254,8 +275,22 @@
          let Some(host) = host.upgrade() else { break };
          for record in records.push(&buf[..n]) {
 -            if record.ty == gfxwire::REC_TIMELINE_INC {
@@ -271,7 +285,7 @@
 +                    }
                  }
              } else if record.ty == gfxwire::REC_INPUT && (record.a >> 32) as u32 == MACHINE {
-@@ -273,10 +305,55 @@
+@@ -273,10 +308,55 @@
          }
      }
 +    if let Some(host) = host.upgrade() {
@@ -328,7 +342,160 @@
 +        drop(active);
          self.send(Record::new(gfxwire::REC_TRIGGER_WAIT, glsync, thread, id));
      }
-@@ -362,11 +439,29 @@
+@@ -287,38 +367,107 @@
+
+ struct Pipe {
+-    to_app: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
++    to_app: Mutex<Option<PipeWriter>>,
++    #[cfg(any(test, feature = "debug-switches"))]
++    stats: Arc<PipeStats>,
++}
++
++struct PipeWriter {
++    socket: Sock,
++    queue: mpsc::Sender<Vec<u8>>,
++    // Includes the item already dequeued until write_all finishes.
++    pending: usize,
++}
++
++#[cfg(any(test, feature = "debug-switches"))]
++#[derive(Default)]
++struct PipeStats {
++    direct: AtomicU64,
++    queued: AtomicU64,
++    partial: AtomicU64,
+ }
+
+ impl Endpoint for Pipe {
+     fn from_guest(&self, data: &[u8]) {
+-        if let Some(tx) = self.to_app.lock().expect("gfx pipe").as_ref() {
+-            let _ = tx.send(data.to_vec());
+-        }
+-    }
++        if data.is_empty() {
++            return;
++        }
++        let mut output = self.to_app.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(out) = output.as_mut() else { return };
++        let mut rest = data;
++        if out.pending == 0 {
++            // Per-send MSG_DONTWAIT leaves the worker's write_all blocking.
++            let Ok(n) = out.socket.try_send(data) else {
++                output.take();
++                return;
++            };
++            if n == data.len() {
++                #[cfg(any(test, feature = "debug-switches"))]
++                self.stats.direct.fetch_add(1, Ordering::Relaxed);
++                return;
++            }
++            #[cfg(any(test, feature = "debug-switches"))]
++            if n > 0 {
++                self.stats.partial.fetch_add(1, Ordering::Relaxed);
++            }
++            rest = &data[n..];
++        }
++        if out.queue.send(rest.to_vec()).is_err() {
++            output.take();
++            return;
++        }
++        out.pending += 1;
++        #[cfg(any(test, feature = "debug-switches"))]
++        self.stats.queued.fetch_add(1, Ordering::Relaxed);
++    }
++
+     fn closed(&self) {
+         // The writer drains what is queued, then shuts the stream: the render thread ends.
+-        self.to_app.lock().expect("gfx pipe").take();
+-    }
+-}
+-
+-struct PipeService(Arc<Host>);
+-
+-impl Service for PipeService {
+-    fn connect(&self, _args: &str, tx: GuestTx) -> Result<Arc<dyn Endpoint>, i32> {
+-        let stream = self.0.open_pipe()?;
+-        let mut writer = stream.try_clone().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+-        let mut reader = stream;
++        self.to_app.lock().unwrap_or_else(|e| e.into_inner()).take();
++    }
++}
++
++impl Pipe {
++    fn open(stream: UnixStream, tx: GuestTx) -> Result<Arc<Self>, i32> {
++        let reader = Arc::new(stream.try_clone().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?);
++        let writer = reader.clone();
+         let (to_app, queue) = mpsc::channel::<Vec<u8>>();
++        let pipe = Arc::new(Pipe {
++            to_app: Mutex::new(Some(PipeWriter {
++                socket: Sock::from(OwnedFd::from(stream)),
++                queue: to_app,
++                pending: 0,
++            })),
++            #[cfg(any(test, feature = "debug-switches"))]
++            stats: Arc::default(),
++        });
++        // Neither worker may keep the channel's sender alive while waiting.
++        let weak = Arc::downgrade(&pipe);
++        #[cfg(feature = "debug-switches")]
++        let stats = pipe.stats.clone();
+         std::thread::Builder::new()
+             .name("gfx-pipe-out".into())
+             .spawn(move || {
+                 for data in queue {
+-                    if writer.write_all(&data).is_err() {
++                    if (&*writer).write_all(&data).is_err() {
+                         break;
++                    }
++                    if let Some(pipe) = weak.upgrade() {
++                        let mut output = pipe.to_app.lock().unwrap_or_else(|e| e.into_inner());
++                        if let Some(out) = output.as_mut() {
++                            out.pending -= 1;
++                        }
+                     }
+                 }
+                 let _ = writer.shutdown(std::net::Shutdown::Both);
++                #[cfg(feature = "debug-switches")]
++                eprintln!(
++                    "appos-kernel: gfx pipe: direct={} queued={} partial={}",
++                    stats.direct.load(Ordering::Relaxed),
++                    stats.queued.load(Ordering::Relaxed),
++                    stats.partial.load(Ordering::Relaxed),
++                );
+             })
+             .map_err(|_| libc::EAGAIN)?;
++        let weak = Arc::downgrade(&pipe);
+         std::thread::Builder::new()
+             .name("gfx-pipe-in".into())
+@@ -326,5 +475,5 @@
+                 let mut buf = vec![0u8; 64 << 10];
+                 loop {
+-                    match reader.read(&mut buf) {
++                    match (&*reader).read(&mut buf) {
+                         Ok(0) | Err(_) => break,
+                         Ok(n) => {
+@@ -333,8 +482,19 @@
+                     }
+                 }
++                if let Some(pipe) = weak.upgrade() {
++                    pipe.closed();
++                }
+                 tx.hang_up();
+             })
+             .map_err(|_| libc::EAGAIN)?;
+-        Ok(Arc::new(Pipe { to_app: Mutex::new(Some(to_app)) }))
++        Ok(pipe)
++    }
++}
++
++struct PipeService(Arc<Host>);
++
++impl Service for PipeService {
++    fn connect(&self, _args: &str, tx: GuestTx) -> Result<Arc<dyn Endpoint>, i32> {
++        Ok(Pipe::open(self.0.open_pipe()?, tx)?)
+     }
+ }
+@@ -362,11 +522,29 @@
          let puid = self.host.puids.next();
          st.1 = puid;
 +        // AppOS sends process creation and Vulkan commands on independent
@@ -360,6 +527,106 @@
 +            }
              self.host.send(Record::new(gfxwire::REC_PROCESS_CLEANUP, puid, 0, 0));
          }
+@@ -419,4 +597,92 @@
+     use crate::gfxwire::{KIND_CONTROL, KIND_PIPE, RECORD_SIZE};
+     use std::os::unix::net::UnixListener;
++
++    fn small_pipe() -> (Arc<Pipe>, UnixStream, GuestTx) {
++        let (stream, peer) = UnixStream::pair().unwrap();
++        let size: libc::c_int = 4096;
++        let result = unsafe {
++            libc::setsockopt(
++                stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF,
++                std::ptr::addr_of!(size).cast(), std::mem::size_of_val(&size) as _,
++            )
++        };
++        assert_eq!(result, 0);
++        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
++        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        let tx = GuestTx::detached();
++        (Pipe::open(stream, tx.clone()).unwrap(), peer, tx)
++    }
++
++    fn eventually(done: impl Fn() -> bool) {
++        let start = std::time::Instant::now();
++        while !done() {
++            assert!(start.elapsed() < Duration::from_secs(5), "pipe worker did not finish");
++            std::thread::yield_now();
++        }
++    }
++
++    #[test]
++    fn pipe_partial_write_preserves_fifo_then_resumes_direct_sends() {
++        let (pipe, mut peer, _) = small_pipe();
++        let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
++        pipe.from_guest(&data);
++        pipe.from_guest(b"tail");
++        assert_eq!(pipe.stats.partial.load(Ordering::Relaxed), 1);
++        assert_eq!(pipe.stats.queued.load(Ordering::Relaxed), 2);
++        let mut got = vec![0; data.len() + 4];
++        peer.read_exact(&mut got).unwrap();
++        assert_eq!(&got[..data.len()], data.as_slice());
++        assert_eq!(&got[data.len()..], b"tail");
++        eventually(|| pipe.to_app.lock().unwrap().as_ref().unwrap().pending == 0);
++        pipe.from_guest(b"next");
++        assert_eq!(pipe.stats.direct.load(Ordering::Relaxed), 1);
++        pipe.closed();
++        pipe.from_guest(b"late");
++        got.clear();
++        peer.read_to_end(&mut got).unwrap();
++        assert_eq!(got.as_slice(), b"next");
++    }
++
++    #[test]
++    fn pipe_full_socket_queues_whole_concurrent_writes_and_drains_on_close() {
++        let (pipe, mut peer, _) = small_pipe();
++        let mut filled = 0;
++        {
++            let output = pipe.to_app.lock().unwrap();
++            let socket = &output.as_ref().unwrap().socket;
++            loop {
++                let n = socket.try_send(&[0; 4096]).unwrap();
++                if n == 0 {
++                    break;
++                }
++                filled += n;
++            }
++        }
++        let a = vec![1u8; 16384];
++        let b = vec![2u8; 16384];
++        std::thread::scope(|s| {
++            s.spawn(|| pipe.from_guest(&a));
++            s.spawn(|| pipe.from_guest(&b));
++        });
++        assert_eq!(pipe.stats.partial.load(Ordering::Relaxed), 0);
++        assert_eq!(pipe.stats.queued.load(Ordering::Relaxed), 2);
++        pipe.closed();
++        let mut got = Vec::new();
++        peer.read_to_end(&mut got).unwrap();
++        assert!(got[..filled].iter().all(|byte| *byte == 0));
++        let chunks = got[filled..].split_at(a.len());
++        assert!(chunks == (&a[..], &b[..]) || chunks == (&b[..], &a[..]));
++    }
++
++    #[test]
++    fn pipe_disconnect_releases_backlog_and_wakes_guest() {
++        let (pipe, peer, tx) = small_pipe();
++        pipe.from_guest(&vec![3; 256 * 1024]);
++        drop(peer);
++        eventually(|| tx.hung_up());
++        assert!(pipe.to_app.lock().unwrap().is_none());
++        pipe.from_guest(b"late");
++        pipe.closed();
++    }
+
+     /// A fake App: listen on an abstract name, as the backend does.
+@@ -511,5 +777,5 @@
+         assert_eq!(display, Display { width: 480, height: 800, density: 240 });
+         // No TimelineRef can be made outside gfxdev, so check the table's bookkeeping.
+-        let id = host.waits.lock().unwrap().len();
++        let id = host.waits.lock().unwrap().as_ref().unwrap().len();
+         assert_eq!(id, 0);
+         host.send(Record::new(gfxwire::REC_TRIGGER_WAIT, 11, 22, 1));
 --- a/ukernel/service/src/gfxabi.rs
 +++ b/ukernel/service/src/gfxabi.rs
 @@ -31,4 +31,8 @@
