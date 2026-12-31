@@ -74,16 +74,24 @@ def manifest(name: str, digest: str) -> bytes:
     return raw
 
 
-def stage(root: Path, readelf: str, *, vulkan: bool = False) -> Path:
+def pinned_files(*, vulkan: bool = False) -> dict[str, tuple[int, str]]:
+    """One allowlist for the local archive and the Guest's compiled verifier."""
     raw = manifest("goldfish-17096306.txt", PINS)
-    bundle = BUNDLE
     if vulkan:
         raw += b"\n" + manifest("goldfish-vulkan-17096306.txt", VK_PINS)
-        bundle += "-vulkan"
-    files = {}
+    pins = {}
     for row in raw.decode("ascii").splitlines():
         digest, length, name = row.split("  ")
-        files[name] = CHECKED(root / source(name), int(length), digest)
+        if name in pins:
+            raise ValueError(f"duplicate Goldfish library: {name}")
+        pins[name] = (int(length), digest)
+    return pins
+
+
+def stage(root: Path, readelf: str, *, vulkan: bool = False) -> Path:
+    bundle = BUNDLE + ("-vulkan" if vulkan else "")
+    files = {name: CHECKED(root / source(name), length, digest)
+             for name, (length, digest) in pinned_files(vulkan=vulkan).items()}
     expected = files.keys() - {NOTICE, "allocator.xml", "mapper.ranchu.xml", "hwc3.xml"}
     if closure(root, readelf, vulkan=vulkan) != expected:
         raise ValueError("incomplete or unused Goldfish libraries")

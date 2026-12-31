@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM: map Vulkan BLOBs and publish GLProcessPipe ids after renderer registration.
+--- a/ukernel/service/src/gfxwire.rs
++++ b/ukernel/service/src/gfxwire.rs
+@@ -11,4 +11,22 @@
+ use std::sync::atomic::{AtomicU64, Ordering};
+
++pub fn blob_fd(fds: Vec<std::os::fd::OwnedFd>, len: u64) -> Result<std::os::fd::OwnedFd, i32> {
++    use std::fs::File;
++    if len == 0 {
++        return Err(libc::EINVAL);
++    }
++    let mut data = None;
++    for fd in fds {
++        let file = File::from(fd);
++        if file.metadata().map_err(|_| libc::EIO)?.len() == len {
++            if data.is_some() {
++                return Err(libc::EINVAL);
++            }
++            data = Some(file.into());
++        }
++    }
++    data.ok_or(libc::ENXIO)
++}
++
+ pub const MAGIC: u32 = 0x5846_4741; // "AGFX"
+ pub const HEADER_SIZE: usize = 16;
+@@ -20,4 +38,7 @@
+ pub const KIND_QUERY: u32 = 3;
+ pub const KIND_GESTURE: u32 = 4;
++/// Header arg = session token, then area offset and length. The reply is a
++/// single zero byte for the regular area, or the exported Android BLOB.
++pub const KIND_VK_MAP: u32 = 5;
+ pub const GESTURE_STEPS: usize = 64;
+
+@@ -39,4 +60,6 @@
+ /// M4-01: one evdev event, a = N<<32 | type<<16 | code, b = value.
+ pub const REC_INPUT: u32 = 19;
++/// Reply to REC_PROCESS_CREATE with b=1 after gfxstream creates the process.
++pub const REC_PROCESS_READY: u32 = 20;
+
+ pub const HELLO_GLES: u64 = 1;
+@@ -86,4 +109,13 @@
+
+ impl Record {
++    /// Consume only the matching GLProcessPipe once, even if replies race a close.
++    pub fn take_ready<T>(&self, pending: &mut HashMap<u64, T>) -> Option<T> {
++        if self.ty == REC_PROCESS_READY && self.b == 0 && self.c == 0 {
++            pending.remove(&self.a)
++        } else {
++            None
++        }
++    }
++
+     pub fn new(ty: u32, a: u64, b: u64, c: u64) -> Record {
+         Record { ty, a, b, c }
+@@ -268,4 +300,24 @@
+     use super::*;
+     use std::collections::BTreeMap;
++
++    #[test]
++    fn blob_selection_requires_one_exact_fd() -> std::io::Result<()> {
++        use std::os::fd::FromRawFd;
++        fn block(len: u64) -> std::io::Result<std::os::fd::OwnedFd> {
++            let raw = unsafe { libc::syscall(libc::SYS_memfd_create, b"vk-test\0".as_ptr(), libc::MFD_CLOEXEC) };
++            if raw < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            let file = unsafe { std::fs::File::from_raw_fd(raw as i32) };
++            file.set_len(len)?;
++            Ok(file.into())
++        }
++        assert!(blob_fd(vec![block(16384)?, block(65536)?], 65536).is_ok());
++        assert!(blob_fd(vec![block(65536)?, block(16384)?], 65536).is_ok());
++        assert!(matches!(blob_fd(vec![block(16384)?], 65536), Err(libc::ENXIO)));
++        assert!(matches!(blob_fd(vec![block(65536)?, block(65536)?], 65536), Err(libc::EINVAL)));
++        assert!(blob_fd(vec![], 0).is_err());
++        Ok(())
++    }
+
+     #[test]
+@@ -407,4 +459,20 @@
+
+     #[test]
++    fn ready_reply_cannot_release_another_process_or_a_closed_pipe() {
++        let puids = Puids::new(23);
++        let a = puids.next();
++        let b = puids.next();
++        let mut pending = HashMap::from([(a, 1), (b, 2)]);
++        let ready = Record::new(REC_PROCESS_READY, b, 0, 0);
++        assert_eq!(Record::new(REC_TIMELINE_INC, b, 0, 0).take_ready(&mut pending), None);
++        assert_eq!(Record::new(REC_PROCESS_READY, b, 1, 0).take_ready(&mut pending), None);
++        assert_eq!(Record::new(REC_PROCESS_READY, Puids::new(24).next(), 0, 0).take_ready(&mut pending), None);
++        assert_eq!(Record::decode(&ready.encode()).and_then(|r| r.take_ready(&mut pending)), Some(2));
++        assert_eq!(ready.take_ready(&mut pending), None);
++        assert_eq!(pending.remove(&a), Some(1));
++        assert_eq!(Record::new(REC_PROCESS_READY, a, 0, 0).take_ready(&mut pending), None);
++    }
++
++    #[test]
+     fn puids_start_nonzero_and_preserve_tokens() {
+         for token in [0, 1, 0x1234_5678, u32::MAX] {
+@@ -535,4 +603,5 @@
+             ("APPOS_GFX_KIND_QUERY", u64::from(KIND_QUERY)),
+             ("APPOS_GFX_KIND_GESTURE", u64::from(KIND_GESTURE)),
++            ("APPOS_GFX_KIND_VK_MAP", u64::from(KIND_VK_MAP)),
+             ("APPOS_GFX_GESTURE_STEPS", GESTURE_STEPS as u64),
+             ("APPOS_GFX_GESTURE_DOWN", u64::from(GESTURE_DOWN)),
+@@ -554,4 +623,5 @@
+             ("APPOS_GFX_REC_DISPLAY", u64::from(REC_DISPLAY)),
+             ("APPOS_GFX_REC_INPUT", u64::from(REC_INPUT)),
++            ("APPOS_GFX_REC_PROCESS_READY", u64::from(REC_PROCESS_READY)),
+             ("APPOS_GFX_HELLO_GLES", HELLO_GLES),
+             ("APPOS_GFX_HELLO_VULKAN", HELLO_VULKAN),
+--- a/ukernel/service/src/ctl.rs
++++ b/ukernel/service/src/ctl.rs
+@@ -164,5 +164,5 @@
+
+ /// Bytes and any fds of one recvmsg. Ok(0 bytes) is the App's end.
+-fn recv_some(stream: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> Result<usize, i32> {
++pub(crate) fn recv_some(stream: &UnixStream, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> Result<usize, i32> {
+     // SAFETY: CMSG_SPACE is a pure size computation.
+     let space = unsafe { libc::CMSG_SPACE((FDS_MAX * std::mem::size_of::<RawFd>()) as u32) } as usize;
+@@ -198,4 +198,8 @@
+                 c = libc::CMSG_NXTHDR(&msg, c);
+             }
++        }
++        // Extracted fds are already owned even on truncation.
++        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
++            return Err(libc::EMSGSIZE);
+         }
+         return Ok(n as usize);
+--- a/ukernel/service/src/gfxhost.rs
++++ b/ukernel/service/src/gfxhost.rs
+@@ -25,4 +25,5 @@
+ use crate::gfxdev::{Endpoint, Gfx, GuestTx, Service, SyncHost, TimelineRef};
+ use crate::gfxwire::{self, Header, Record, Records, Waits};
++use std::collections::HashMap;
+ use std::io::{Read, Write};
+ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+@@ -122,4 +123,6 @@
+     waits: Mutex<Waits<TimelineRef>>,
+     puids: gfxwire::Puids,
++    // None once the control socket is closed. GuestTx queues without blocking.
++    creating: Mutex<Option<HashMap<u64, GuestTx>>>,
+     flags: u64,
+ }
+@@ -130,4 +133,6 @@
+         if let Err(error) = control.write_all(&record.encode()) {
+             eprintln!("appos-kernel: gfx host {}: control write: {error}", self.name);
++            // Wake the reader so pending GLProcessPipes see EOF as well.
++            let _ = control.shutdown(std::net::Shutdown::Both);
+         }
+     }
+@@ -193,4 +198,5 @@
+         waits: Mutex::new(Waits::new()),
+         puids: gfxwire::Puids::new(token),
++        creating: Mutex::new(Some(HashMap::new())),
+         flags: hello.b,
+     });
+@@ -254,5 +260,12 @@
+         let Some(host) = host.upgrade() else { break };
+         for record in records.push(&buf[..n]) {
+-            if record.ty == gfxwire::REC_TIMELINE_INC {
++            if record.ty == gfxwire::REC_PROCESS_READY {
++                let mut creating = host.creating.lock().unwrap_or_else(|e| e.into_inner());
++                let tx = creating.as_mut().and_then(|map| record.take_ready(map));
++                drop(creating);
++                if let Some(tx) = tx {
++                    tx.send(&record.a.to_le_bytes());
++                }
++            } else if record.ty == gfxwire::REC_TIMELINE_INC {
+                 let wait = host.waits.lock().expect("gfx waits").take(record.a);
+                 if let Some(timeline) = wait {
+@@ -273,8 +286,36 @@
+         }
+     }
++    if let Some(host) = host.upgrade() {
++        let pending = host.creating.lock().unwrap_or_else(|e| e.into_inner()).take();
++        for tx in pending.into_iter().flat_map(HashMap::into_values) {
++            tx.hang_up();
++        }
++    }
+     eprintln!("appos-kernel: gfx host: control connection closed");
+ }
+
+ impl SyncHost for Host {
++    fn vk_block(&self, off: u64, len: u64) -> Result<Option<OwnedFd>, i32> {
++        if self.flags & gfxwire::HELLO_VULKAN == 0 {
++            return Ok(None);
++        }
++        let mut stream = connect(&self.name)?;
++        let timeout = Some(Duration::from_secs(2));
++        stream.set_read_timeout(timeout).map_err(|_| errno())?;
++        stream.set_write_timeout(timeout).map_err(|_| errno())?;
++        send_header(&stream, Header { kind: gfxwire::KIND_VK_MAP, arg: self.token }, None)?;
++        stream.write_all(&off.to_le_bytes()).map_err(|_| errno())?;
++        stream.write_all(&len.to_le_bytes()).map_err(|_| errno())?;
++        let mut payload = [0; 4096];
++        let mut fds = Vec::new();
++        let n = crate::ctl::recv_some(&stream, &mut payload, &mut fds)?;
++        if n == 1 && payload[0] == 0 && fds.is_empty() {
++            return Ok(None);
++        }
++        // BLOB gralloc handles may also carry private metadata. Take only
++        // the unique data fd of the requested size, never assume fd order.
++        gfxwire::blob_fd(fds, len).map(Some)
++    }
++
+     fn trigger_wait(&self, glsync: u64, thread: u64, timeline: TimelineRef) {
+         let id = self.waits.lock().expect("gfx waits").insert(timeline);
+@@ -362,11 +403,29 @@
+         let puid = self.host.puids.next();
+         st.1 = puid;
++        // AppOS sends process creation and Vulkan commands on independent
++        // sockets. The latter must not race the sequence counter allocation.
++        let wait = self.host.flags & gfxwire::HELLO_VULKAN != 0;
++        if wait {
++            let mut creating = self.host.creating.lock().unwrap_or_else(|e| e.into_inner());
++            let Some(pending) = creating.as_mut() else {
++                drop(creating);
++                drop(st);
++                self.tx.hang_up();
++                return;
++            };
++            pending.insert(puid, self.tx.clone());
++        }
++        self.host.send(Record::new(gfxwire::REC_PROCESS_CREATE, puid, u64::from(wait), 0));
+         drop(st);
+-        self.host.send(Record::new(gfxwire::REC_PROCESS_CREATE, puid, 0, 0));
+-        self.tx.send(&puid.to_le_bytes());
++        if !wait {
++            self.tx.send(&puid.to_le_bytes());
++        }
+     }
+     fn closed(&self) {
+         let puid = self.st.lock().expect("gfx process").1;
+         if puid != 0 {
++            if let Some(map) = self.host.creating.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++                map.remove(&puid);
++            }
+             self.host.send(Record::new(gfxwire::REC_PROCESS_CLEANUP, puid, 0, 0));
+         }
+--- a/ukernel/service/src/gfxdev.rs
++++ b/ukernel/service/src/gfxdev.rs
+@@ -694,8 +694,21 @@
+     fn mmap(&self, _of: &OpenFile, _call: &Call, req: &MmapReq) -> Result<Mapping, i64> {
+         let len = req.len.checked_add(PAGE - 1).ok_or(err(libc::EINVAL))? & !(PAGE - 1);
+-        {
+-            let st = self.st.lock().expect("as file");
+-            if !st.owned.covers(req.off, len) && !st.claimed.covers(req.off, len) {
++        let owned = {
++            let st = self.st.lock().map_err(|_| err(libc::EIO))?;
++            let owned = st.owned.covers(req.off, len);
++            if !owned && !st.claimed.covers(req.off, len) {
+                 return Err(err(libc::EPERM));
++            }
++            owned
++        };
++        // Only this file's allocation may be replaced. A claim must not
++        // provide access to another client's Vulkan memory.
++        if owned {
++            let host = self.gfx.host.lock().map_err(|_| err(libc::EIO))?.clone();
++            if let Some(fd) = host.vk_block(req.off, len).map_err(err)? {
++                if req.prot & libc::PROT_EXEC != 0 || req.flags & libc::MAP_SHARED == 0 {
++                    return Err(err(libc::EACCES));
++                }
++                return Ok(Mapping { fd, off: 0, prot: req.prot, flags: req.flags, notify: false, dontfork: false });
+             }
+         }
+@@ -722,4 +735,8 @@
+ /// What waits for a guest's GL fences.
+ pub trait SyncHost: Send + Sync {
++    fn vk_block(&self, _off: u64, _len: u64) -> Result<Option<OwnedFd>, i32> {
++        Ok(None)
++    }
++
+     /// CMD_TRIGGER_HOST_WAIT: wait for host fence `glsync` on sync thread `thread`, then
+     /// `timeline.inc(1)`. Must not block the caller.

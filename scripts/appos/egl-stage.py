@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 import re
+import runpy
 import stat
 import sys
 from pathlib import Path
@@ -43,24 +44,20 @@ def composer_pins(source: str) -> str:
     return "\n".join(out + ["];",""])
 
 
-def companion_pins(raw: bytes, audio: bool = False, *, goldfish: bool = False) -> str:
+def companion_pins(raw: bytes, audio: bool = False) -> str:
     """Only generate digests. Companion APK/APEX payloads stay outside the build."""
     raw = raw.replace(b"\r\n", b"\n").rstrip(b"\n")
     expected = ("e0b473132e80883cfa48e4c8525aa77b87cfa2d6e911e8a0e324cee8e76e38bd" if audio else
                 "31be08332d05e5e2f0b1074ed00f5e9489c436a9bde0321681f685598c69d860")
-    if goldfish:
-        expected = "8660dae507dd0f108c2410927b04a371c974a18db59d9d54bf6a501654f5c18d"
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("unexpected graphics or companion manifest")
     rows = [line.split("  ") for line in raw.decode("ascii").splitlines()]
     out = []
     kinds = ("audio",) if audio else ("health", "power")
-    if goldfish:
-        kinds = ("goldfish",)
     for kind in kinds:
         out.append(f"const {kind.upper()}_PINS: Pins = &[")
         for sha, size, relative in rows:
-            if goldfish or relative.startswith(kind + "/"):
+            if relative.startswith(kind + "/"):
                 out.append(f'    ("{Path(relative).name}", {int(size)}, "{sha}"),')
         out.append("];")
     return "\n".join(out + [""])
@@ -108,9 +105,13 @@ def gralloc(vendor: Path, assets: Path) -> None:
 
 def stage_goldfish(vendor: Path, original: bytes) -> None:
     src = Path(__file__).resolve().parent
-    pins = companion_pins((src / "goldfish-17096306.txt").read_bytes(), goldfish=True)
+    pinned_files = runpy.run_path(str(src / "goldfish-stage.py"))["pinned_files"]
     with (vendor / "goldfish_pins.rs").open("x", encoding="ascii", newline="\n") as output:
-        output.write(pins)
+        for vulkan, profile in ((False, "GOLDFISH"), (True, "GOLDFISH_VULKAN")):
+            output.write(f"const {profile}_PINS: Pins = &[\n")
+            for name, (size, digest) in pinned_files(vulkan=vulkan).items():
+                output.write(f'    ("{name}", {size}, "{digest}"),\n')
+            output.write("];\n")
     with (vendor / "goldfish.rc").open("xb") as output:
         output.write((src / "goldfish.rc").read_bytes().replace(b"\r\n", b"\n"))
     with (vendor / "display_port_0.xml").open("xb") as output:

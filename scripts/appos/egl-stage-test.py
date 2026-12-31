@@ -44,14 +44,21 @@ class StageTests(unittest.TestCase):
         self.assertIn(b"ro.hardware.egl=emulation", props)
         self.assertFalse(any(b"pastel" in p or b"angle" in p for p in props))
         pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
-        self.assertEqual(pins.count('    ("'), 47)
+        base, candidate = pins.split("const GOLDFISH_VULKAN_PINS: Pins = &[\n")
+        self.assertEqual(base.count('    ("'), 47)
+        self.assertEqual(candidate.count('    ("'), 50)
+        self.assertNotIn("vulkan.ranchu.so", base)
+        self.assertIn("vulkan.ranchu.so", candidate)
+        self.assertNotIn(b"ro.hardware.vulkan=ranchu", props)
+        self.assertFalse((self.root / "lib64/hw/vulkan.ranchu.so").exists())
         self.assertIn('mapper.ranchu.so', pins)
         self.assertNotIn('minigbm.so', pins.replace('libminigbm.so', ''))
-        self.assertNotIn('screenrecord', (self.root / "goldfish.rc").read_text(encoding="utf-8"))
-        raw = (HERE / "goldfish-17096306.txt").read_bytes()
-        self.assertEqual(pins, egl.companion_pins(raw, goldfish=True))
-        with self.assertRaises(ValueError):
-            egl.companion_pins(raw.replace(b"mapper.ranchu", b"mapper.other"), goldfish=True)
+        rc = (self.root / "goldfish.rc").read_text(encoding="utf-8")
+        self.assertNotIn('screenrecord', rc)
+        base_rc, vulkan_rc = rc.split("on early-init && property:ro.hardware.vulkan=ranchu\n")
+        self.assertIn("setprop debug.hwui.renderer skiagl\n", base_rc)
+        self.assertNotIn("skiavk", base_rc)
+        self.assertIn("    setprop debug.hwui.renderer skiavk\n", vulkan_rc)
         with self.assertRaises(ValueError):
             egl.stage(self.root)
 
@@ -63,6 +70,10 @@ class StageTests(unittest.TestCase):
         names = {line.split()[-1] for line in extra.decode("ascii").splitlines()}
         self.assertEqual(names, {"vulkan.ranchu.so", "libz.so", "libzstd.so"})
         self.assertTrue(names.isdisjoint(base.decode("ascii").split()))
+        default = goldfish["pinned_files"]()
+        candidate = goldfish["pinned_files"](vulkan=True)
+        self.assertEqual(set(candidate) - set(default), names)
+        self.assertTrue(default.items() <= candidate.items())
         self.assertEqual(goldfish["source"]("vulkan.ranchu.so"), "lib64/hw/vulkan.ranchu.so")
         with self.assertRaisesRegex(ValueError, "manifest"):
             read("goldfish-vulkan-17096306.txt", goldfish["PINS"])

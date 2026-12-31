@@ -129,7 +129,7 @@ fn gfx_host_requested<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: 
             let nonce = if prefix == GOLDFISH_HOST {
                 let Some((hz, id)) = nonce.split_once('.') else { return false };
                 if !matches!(hz.parse::<u32>(), Ok(10..=240)) { return false; }
-                id
+                id.strip_prefix("vk.").unwrap_or(id)
             } else {
                 nonce
             };
@@ -184,6 +184,12 @@ fn stage_gfx_probe(dir: &str) -> Result<Option<Vec<u8>>, i32> {
 fn gfx_modes_need_one_dedicated_host() {
     let probe = "--gfx-host=openavm.gfxprobe.1234567890abcdef1234567890abcdef";
     let desktop = "--gfx-host=openavm.desktop.144.1234567890abcdef1234567890abcdef";
+    let vulkan = desktop.replace("144.", "144.vk.");
+    assert!(gfx_host_requested([&vulkan], GOLDFISH_HOST));
+    assert!(!gfx_host_requested([&vulkan], PROBE_HOST));
+    assert!(!gfx_host_requested([vulkan.replace(".vk.", ".vk.vk.")], GOLDFISH_HOST));
+    assert!(!gfx_host_requested([vulkan.replace(".vk.", ".other.")], GOLDFISH_HOST));
+    assert!(!gfx_host_requested([desktop, &vulkan], GOLDFISH_HOST));
     assert!(!gfx_host_requested([desktop.replace("144.", "0.")], GOLDFISH_HOST));
     assert!(!gfx_host_requested([desktop.replace("144.", "241.")], GOLDFISH_HOST));
     let input = "--gfx-host=openavm.input.1234567890abcdef1234567890abcdef";
@@ -337,8 +343,28 @@ pub(super) struct Services {
 // The Ranchu services and mapper must use the same gralloc handles as the
 // emulation drivers. Do not mix in the Cuttlefish V2, minigbm or DRM HALs.
 fn stage_goldfish(dir: &str) -> Result<Services, i32> {
-    let files = read_bundle("cache/openavm-goldfish-17096306", GOLDFISH_PINS)?
-        .ok_or(libc::ENOENT)?;
+    // The renderer reports the capability after gfxstream initialization. Never
+    // mix two caches or publish a Vulkan property before verifying the whole set.
+    let candidate = if crate::bootconfig::goldfish_vulkan() {
+        match read_bundle("cache/openavm-goldfish-17096306-vulkan", GOLDFISH_VULKAN_PINS) {
+            Ok(Some(files)) => Some(files),
+            Ok(None) => {
+                eprintln!("appos-kernel: Goldfish Vulkan cache absent, using GLES");
+                None
+            }
+            Err(errno) => {
+                eprintln!("appos-kernel: Goldfish Vulkan verification failed ({errno}), using GLES");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let vulkan = candidate.is_some();
+    let files = match candidate {
+        Some(files) => files,
+        None => read_bundle("cache/openavm-goldfish-17096306", GOLDFISH_PINS)?.ok_or(libc::ENOENT)?,
+    };
     stage_dir(dir, "lib64/egl", "vendor_hal_file")?;
     let mut services = Services::default();
     for (name, data) in files {
@@ -347,6 +373,7 @@ fn stage_goldfish(dir: &str) -> Result<Services, i32> {
             GOLDFISH_COMPOSER => services.composer = Some(data),
             "NOTICE.xml.gz" => (),
             "mapper.ranchu.so" => put(dir, "lib64/hw/mapper.ranchu.so", &data)?,
+            "vulkan.ranchu.so" => put(dir, "lib64/hw/vulkan.ranchu.so", &data)?,
             "allocator.xml" | "mapper.ranchu.xml" | "hwc3.xml" => {
                 put(dir, &format!("etc/vintf/manifest/{name}"), &data)?;
             }
@@ -356,6 +383,14 @@ fn stage_goldfish(dir: &str) -> Result<Services, i32> {
     if services.goldfish_allocator.is_none() || services.composer.is_none() {
         return Err(libc::EINVAL);
     }
+    let mut props = include_bytes!("goldfish.prop").to_vec();
+    if vulkan {
+        props.extend_from_slice(b"ro.hardware.vulkan=ranchu\n");
+        // Match Goldfish vendor_common.mk. A preloaded driver can leave a
+        // process-bound Goldfish connection in Zygote before app forks.
+        props.extend_from_slice(b"ro.zygote.disable_gl_preload=1\n");
+    }
+    put(dir, "build.prop", &props)?;
     // Goldfish HWC3 uses port 0. Without DisplayDeviceConfig, DP11's default
     // render vote is at most 60 Hz, which can divide a fixed 144 Hz mode by 3.
     let hz = crate::bootconfig::goldfish_hz().ok_or(libc::EINVAL)?;
@@ -363,7 +398,7 @@ fn stage_goldfish(dir: &str) -> Result<Services, i32> {
     stage_dir(dir, "etc/displayconfig", "vendor_configs_file")?;
     put(dir, "etc/displayconfig/display_port_0.xml", config.as_bytes())?;
     put(dir, "etc/init/openavm-goldfish.rc", include_bytes!("goldfish.rc"))?;
-    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified");
+    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan}");
     Ok(services)
 }
 

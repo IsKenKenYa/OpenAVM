@@ -6,7 +6,7 @@
          for &(name, bytes) in FILES {
 -            put(dir, name, bytes)?;
 +            if goldfish && name == "build.prop" {
-+                put(dir, name, include_bytes!("openavm_vendor/goldfish.prop"))?;
++                continue; // stage_goldfish publishes the verified profile.
 +            } else if goldfish && name == "etc/selinux/vendor_service_contexts" {
 +                // Match Goldfish's native mapper declaration with its existing AOSP service type.
 +                // Without it servicemanager denies isDeclared("mapper/ranchu") before dlopen.
@@ -39,7 +39,7 @@
 +                if let Some(spec) = name.strip_prefix("openavm.desktop.") {
 +                    let Some(hz) = spec.split('.').next().and_then(|v| v.parse::<u32>().ok())
 +                        .filter(|v| (10..=240).contains(v)) else { return ExitCode::FAILURE };
-+                    bootconfig::set_goldfish(&display, hz);
++                    bootconfig::set_goldfish(&display, hz, host.flags());
 +                }
                  bootconfig::set_display(true);
 @@ -299,2 +304,6 @@
@@ -51,24 +51,28 @@
              }
 --- a/ukernel/service/src/bootconfig.rs
 +++ b/ukernel/service/src/bootconfig.rs
-@@ -21,2 +21,13 @@
+@@ -21,2 +21,17 @@
  static DISPLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 +
 +// The renderer handshake completes after the VFS is created and before Guest init.
-+static GOLDFISH: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
++static GOLDFISH: std::sync::OnceLock<(u32, u32, u32, u32, u64)> = std::sync::OnceLock::new();
 +
-+pub fn set_goldfish(display: &crate::gfxhost::Display, hz: u32) {
-+    GOLDFISH.get_or_init(|| (display.width, display.height, display.density, hz));
++pub fn set_goldfish(display: &crate::gfxhost::Display, hz: u32, flags: u64) {
++    GOLDFISH.get_or_init(|| (display.width, display.height, display.density, hz, flags));
++}
++
++pub fn goldfish_vulkan() -> bool {
++    GOLDFISH.get().is_some_and(|&(_, _, _, _, flags)| flags & crate::gfxwire::HELLO_VULKAN != 0)
 +}
 +
 +pub fn goldfish_hz() -> Option<u32> {
-+    GOLDFISH.get().map(|&(_, _, _, hz)| hz)
++    GOLDFISH.get().map(|&(_, _, _, hz, _)| hz)
 +}
 
-@@ -70,3 +81,14 @@
+@@ -70,3 +85,14 @@
                  if DISPLAY.load(std::sync::atomic::Ordering::Relaxed) {
 -                    with_disp.clone()
-+                    if let Some((w, h, dpi, hz)) = GOLDFISH.get() {
++                    if let Some((w, h, dpi, hz, _)) = GOLDFISH.get() {
 +                        // HWC3 DisplayFinder consumes id:width:height:xdpi:ydpi.
 +                        let mut text = with_disp.replace("androidboot.qemu.vsync = \"60\"",
 +                            &format!("androidboot.qemu.vsync = \"{hz}\""));
@@ -81,3 +85,13 @@
 +                        with_disp.clone()
 +                    }
                  } else {
+--- a/ukernel/service/src/gfxwire.rs
++++ b/ukernel/service/src/gfxwire.rs
+@@ -42,2 +42,3 @@
+ pub const HELLO_GLES: u64 = 1;
++pub const HELLO_VULKAN: u64 = 4;
+ pub const HELLO_NATIVE_SYNC: u64 = 2;
+@@ -555,2 +556,3 @@
+             ("APPOS_GFX_HELLO_GLES", HELLO_GLES),
++            ("APPOS_GFX_HELLO_VULKAN", HELLO_VULKAN),
+             ("APPOS_GFX_HELLO_NATIVE_SYNC", HELLO_NATIVE_SYNC),

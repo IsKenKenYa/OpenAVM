@@ -48,6 +48,7 @@ for change in "${backports[@]}"; do
     patch -d "$src" -p1 --batch --fuzz=0 < "$change"
 done
 patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-android-target.patch"
+patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-vulkan.patch"
 
 # The Android Java shell requires SDK 36.1. Reuse only the upstream tool
 # helpers here, using OpenAVM's NDK and an existing CMake/Ninja installation.
@@ -180,6 +181,9 @@ with (assets / 'appos-graphics.txt').open('w', encoding='utf-8', newline='\n') a
     print('Changes cover composition, frame timing, address-space DMA and display diagnostics.', file=out)
     print('OpenAVM also modified host/CMakeLists.txt, host/gl/color_buffer_gl.{h,cpp},', file=out)
     print('host/gl/compositor_gl.cpp and AppOS tools/check_artifact.py for Android EGL buffers.', file=out)
+    print('OpenAVM modified AppOS entry/appos_gfx_wire.h and gfxstream host/color_buffer.cpp,', file=out)
+    print('host/vulkan/vk_common_operations.{h,cpp} and host/vulkan/vk_android_native_buffer_operations.cpp', file=out)
+    print('for optional Vulkan and Android hardware buffer sharing.', file=out)
     print('The included notices cover upstream distributions and toolchains more broadly than this build.', file=out)
     print('For actual renderer inputs see appos-graphics-bom.tsv. The JNI bridge is AppOS loader/app/jni/gfx_jni.c.', file=out)
     for name in ('LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.txt'):

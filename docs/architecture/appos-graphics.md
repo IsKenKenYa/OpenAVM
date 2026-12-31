@@ -89,13 +89,17 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 2. 使用含[桌面补丁](../../scripts/appos/goldfish-display.patch)的 AppOS 运行时和下文的 `-PopenavmGfxProbe=true` Debug 变体。保留 DP11 及其非图形配套组件。虚拟机停止时，将 `target/goldfish-37.2/openavm-goldfish-17096306.tar` 作为 `BUNDLE`，仅执行下文的 `adb ... exec-in` 解包命令。原始 NOTICE 随缓存保留。46 个 Vendor 路径对应 16 个通知内容 ID，汇总 XML 有格式错误，路径匹配不能替代逐项授权核对。请勿发布此归档或将其加入 APK。
 3. 在「设置」的「显示与性能」分组中单次启用 GPU 桌面。启动时[核验缓存](../../scripts/appos/openavm_egl.rs)，选用该版本配套的 Ranchu 分配器、Mapper、[HWC3](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/hwc3/) 与模拟 GLES 库，跳过普通预览服务。显示配置和请求频率通过 bootconfig 提供。普通启动继续使用原有图形栈。
 
-**独立 Vulkan 候选缓存**　在第 1 步的命令末尾加 `--vulkan`，用同一份 Vendor 验证 [Ranchu Vulkan 驱动及压缩库](../../scripts/appos/goldfish-vulkan-17096306.txt)。本机核对了 46 个 ARM64 ELF 的静态依赖、16 KiB 对齐及通知路径。生成的 `openavm-goldfish-17096306-vulkan.tar` 使用单独目录，保留原先的 47 个文件并新增 3 个。此归档仅供本机开发，不能替换第 2 步的默认缓存。当前 Guest 未选择这个 HAL，宿主 gfxstream 的 Vulkan 特性也未开启。下一步要成对接通驱动与解码器，再用相同 APK 核对设备类型、队列读写、硬件缓冲导入和跨进程栅栏。
+**可选 Ranchu Vulkan**　在第 1 步的命令末尾加 `--vulkan`，从相同 Vendor 验证 [Vulkan 驱动、zlib 和 Zstandard](../../scripts/appos/goldfish-vulkan-17096306.txt)。使用第 2 步的方式额外导入 `openavm-goldfish-17096306-vulkan.tar`。它有独立目录，共 50 个文件，含 46 个 ARM64 ELF。保留原来的 47 文件 GLES 缓存。两个归档都只用于本机调试。
+
+开启 GPU 桌面后可勾选「界面与应用使用 Vulkan」，仅对本次会话生效。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。SurfaceFlinger 的 RenderEngine 仍用 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+
+图形进程注册与渲染指令走不同连接。[控制通道](../../scripts/appos/goldfish-vk-map.patch)等 gfxstream 建立进程序列号后再向 Guest 返回进程 ID。共享映射只接受本连接拥有的分配和唯一匹配长度的数据 FD。AHardwareBuffer 在 GPU 间共享时无需经 CPU 搬运像素。线性图片的显式主机访问、无法共享的格式和任务缩略图仍可能发生复制。用 `vk_submits`、`vk_cb_releases` 和 `vk_cb_wait_us` 核对实际工作与等待开销，另查 `gl_read_bytes`、`vk_staged_bytes`、`vk_linear_in/out`、`vk_to_gl_bytes` 和 `gl_to_vk_bytes`。仅声明扩展不能证明外部栅栏已正确传递。
 
 「手机屏幕」使用当前 Display.Mode 的物理宽高，按屏幕旋转调整轴向。「虚拟系统渲染」显示本次实际选择的 Guest 模式，适配窗口时会预留上下操作栏。启用「使用手机分辨率」后按启动时的宽高和系统配置密度建立图形会话，旋转不重建 Guest 显示模式。触控使用透明 Drawable 提供 FIT_CENTER 变换，GPU 路径无需全尺寸占位 Bitmap。窗口和 SurfaceView 均请求选定的刷新率，实际值由系统决定。参见[实测结果及复测范围](reuse-and-refresh.md#ppg-an00-gpu-桌面)。
 
 该模式在 Guest 的 `vendor_service_contexts` 中按 Goldfish 原配置加入 `mapper/ranchu` 对应的 `hal_graphics_mapper_service` 类型。仅放入 VINTF 和动态库仍会导致 Composer 在获取 Mapper 时退出。无需修改宿主 SELinux。
 
-验收时需核对 Guest 图形服务、宿主 GPU 渲染器、桌面内容、输入命中和窗口重绑。检查捕获进程和实际像素传输，分别测量新帧呈现率与同机同负载吞吐。仅有组件校验成功、窗口创建、合成计数或下方探针结果，均不足以证明桌面无整帧回读或达到性能目标。此实验仅使用 GLES。
+验收时需核对 Guest 图形服务、宿主 GPU 渲染器、桌面内容、输入命中和窗口重绑。检查捕获进程和实际像素传输，分别测量新帧呈现率与同机同负载吞吐。仅有组件校验成功、窗口创建、合成计数或下方探针结果，均不足以证明桌面无整帧回读或达到性能目标。
 
 ## PPG-AN00 独立 GLES 验证
 

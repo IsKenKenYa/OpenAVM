@@ -1,0 +1,1349 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenAVM adaptations to AppOS 534fd482 and gfxstream b09afb62 after gfx-android-target.patch.
+# Optional Vulkan negotiation, Android-native AHB sharing and measured copy fallback.
+--- a/entry/appos_gfx_wire.h
++++ b/entry/appos_gfx_wire.h
+@@ -35,6 +35,7 @@
+ #define APPOS_GFX_KIND_PIPE 2
+ #define APPOS_GFX_KIND_QUERY 3
+ #define APPOS_GFX_KIND_GESTURE 4
++#define APPOS_GFX_KIND_VK_MAP 5              /* session token, u64 offset, u64 length */
+ #define APPOS_GFX_GESTURE_STEPS 64
+
+ #define APPOS_GFX_GESTURE_DOWN 0
+@@ -55,6 +56,8 @@
+                                               * event of /dev/input/eventN; SYN_REPORT ends a batch (M4-01) */
+
+ #define APPOS_GFX_HELLO_GLES 1               /* the renderer is up with GLES emulation */
++#define APPOS_GFX_REC_PROCESS_READY 20     /* a puid; replies to PROCESS_CREATE with b=1 */
++#define APPOS_GFX_HELLO_VULKAN 4            /* gfxstream initialized both Vulkan and GLES */
+ #define APPOS_GFX_HELLO_NATIVE_SYNC 2        /* ANDROID_EMU_native_sync_v2 is offered */
+
+ #endif
+--- a/entry/appos_gfx.cpp
++++ b/entry/appos_gfx.cpp
+@@ -19,8 +19,8 @@
+ //            the same path a finger does: the App's handlers turn them into INPUT records
+ //            on the CONTROL connection (appos_gfx_input), the guest's /dev/input events.
+ // Right after HELLO the CONTROL connection says the guest's display: DISPLAY.
+-// The renderer comes up on the first CONTROL connection, with G1's settings: GLES only
+-// (no Vulkan feature), SELECTED_RENDERER_SWIFTSHADER_INDIRECT, udmabuf always off.
++// Keep GLES and the original address-space transport in every session. A desktop
++// can additionally request Vulkan. HELLO reports only initialized backends.
+ #include <android/log.h>
+ #include <android/native_window.h>
+ #include <dirent.h>
+@@ -31,6 +31,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <android/hardware_buffer.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/un.h>
+@@ -102,6 +103,11 @@
+     std::atomic<uint64_t> processes{0}, cleanups{0}, orphanCleanups{0}, cbCloses{0}, refused{0}, queries{0};
+     std::atomic<uint64_t> composes{0}, composePosts{0}, composePostFails{0}, scanBroken{0};
+     std::atomic<uint64_t> ahbImports{0}, ahbFallbacks{0};
++    std::atomic<uint64_t> vkShared{0}, vkUnshared{0}, vkToGl{0}, glToVk{0};
++    std::atomic<uint64_t> vkSubmits{0}, vkCbImports{0}, vkCbReleases{0}, vkCbWaitUs{0};
++    std::atomic<uint64_t> vkQueueIdle{0}, vkQueueIdleUs{0};
++    std::atomic<uint64_t> vkNative{0}, vkStaged{0}, vkStagedBytes{0};
++    std::atomic<uint64_t> vkBlocks{0}, vkMaps{0}, vkErrors{0}, vkLinearIn{0}, vkLinearOut{0};
+     std::atomic<uint64_t> glReadBytes{0}, glRead565{0}, glReadRepacks{0}, glReadUs{0};
+     std::atomic<uint64_t> bufferReads{0}, displayReads{0}, readPixels{0};
+     std::atomic<uint64_t> swaps{0}, swapFails{0}, surfaceFences{0};
+@@ -123,6 +129,8 @@
+     uint8_t* area = nullptr;
+     size_t areaSize = 0;
+     std::mutex writeLock;
++    // The Vulkan allocation owns the buffer. Never retain it past vkFreeMemory.
++    std::map<uint64_t, std::weak_ptr<AHardwareBuffer>> blobs;
+     std::set<uint64_t> puids;    // GLProcessPipe processes not yet cleaned up
+     bool send(uint32_t type, uint64_t a, uint64_t b, uint64_t c) {
+         uint8_t rec[APPOS_GFX_RECORD_SIZE] = {};
+@@ -233,7 +241,7 @@
+     return ok;
+ }
+
+-gfxstream::host::FeatureSet makeFeatures() {
++gfxstream::host::FeatureSet makeFeatures(bool vulkan) {
+     gfxstream::host::FeatureSet f;
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, EglOnEgl, true);
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlesDynamicVersion, true);
+@@ -251,9 +259,17 @@
+     // ANDROID_EMU_native_sync_v2: eglSwapBuffers and EGL_ANDROID_native_fence_sync take
+     // goldfish_sync fences, which the kernel service hands back here as trigger waits.
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlAsyncSwap, true);
+-    // G1: GLES only. The udmabuf allocation is hard off: Pixel 7 has /dev/udmabuf, and
+-    // a 6.6 kernel would otherwise reach upstream's FATAL on its open.
+-    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, Vulkan, false);
++    // Neither host-visible udmabuf nor virtio blobs are available on this transport.
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, Vulkan, vulkan);
++    // Same wire feature as gfxstream's virtio renderer. Without this, a null
++    // layer name becomes "", which Android treats as a non-existent layer.
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanNullOptionalStrings, vulkan);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanUseDedicatedAhbMemoryType, vulkan);
++    // Enable the same encoder/decoder pairs as gfxstream's renderer. Sequence
++    // numbers are scoped to the existing ProcessPipe resources.
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanIgnoredHandles, vulkan);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanQueueSubmitWithCommands, vulkan);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanBatchedDescriptorSetUpdate, vulkan);
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanAllocateHostVisibleAsUdmabuf, false);
+     GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, ExternalBlob, false);
+     return f;
+@@ -270,7 +286,9 @@
+     s.kernel66 = gfxstream::base::IsAndroidKernel6_6();
+     s.udmabufDevice = gfxstream::base::HasUdmabufDevice();
+     gfxstream::host::SetGfxstreamLogCallback(toLogcat);
+-    auto features = makeFeatures();
++    const bool requestVk = s.name.rfind("openavm.desktop.", 0) == 0 &&
++                           s.name.find(".vk.") != std::string::npos;
++    auto features = makeFeatures(requestVk && s.dlVulkan);
+     s.vulkanFeature = features.Vulkan.enabled();
+     s.udmabufFeature = features.VulkanAllocateHostVisibleAsUdmabuf.enabled();
+     s.lib = gfxstream::initLibrary();
+@@ -357,6 +375,8 @@
+             status = -ENODEV;
+         } else {
+             if (sState->hasGl) flags |= APPOS_GFX_HELLO_GLES;
++            if (sState->hasGl && sState->hasVk && sState->vulkanFeature)
++                flags |= APPOS_GFX_HELLO_VULKAN;
+             flags |= APPOS_GFX_HELLO_NATIVE_SYNC;
+             sState->current = session;
+         }
+@@ -403,6 +423,11 @@
+                 sStats.processes++;
+                 session->puids.insert(a);
+                 sState->renderer->onGuestGraphicsProcessCreate(a);
++                // GLProcessPipe and render channels have separate sockets.
++                // Publish the id only after the per-process sequence counter exists.
++                if (b == 1 && !session->send(APPOS_GFX_REC_PROCESS_READY, a, 0, 0)) {
++                    shutdown(fd, SHUT_RDWR);
++                }
+                 break;
+             case APPOS_GFX_REC_PROCESS_CLEANUP:
+                 if (!session->puids.erase(a)) break;
+@@ -547,6 +572,24 @@
+         json += buf;
+         json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
+         json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
++        json += "\"vk_submits\":" + std::to_string(sStats.vkSubmits.load()) + ",";
++        json += "\"vk_cb_imports\":" + std::to_string(sStats.vkCbImports.load()) + ",";
++        json += "\"vk_cb_releases\":" + std::to_string(sStats.vkCbReleases.load()) + ",";
++        json += "\"vk_cb_wait_us\":" + std::to_string(sStats.vkCbWaitUs.load()) + ",";
++        json += "\"vk_queue_idle\":" + std::to_string(sStats.vkQueueIdle.load()) + ",";
++        json += "\"vk_queue_idle_us\":" + std::to_string(sStats.vkQueueIdleUs.load()) + ",";
++        json += "\"vk_native_releases\":" + std::to_string(sStats.vkNative.load()) + ",";
++        json += "\"vk_staged_releases\":" + std::to_string(sStats.vkStaged.load()) + ",";
++        json += "\"vk_staged_bytes\":" + std::to_string(sStats.vkStagedBytes.load()) + ",";
++        json += "\"vk_blocks\":" + std::to_string(sStats.vkBlocks.load()) + ",";
++        json += "\"vk_maps\":" + std::to_string(sStats.vkMaps.load()) + ",";
++        json += "\"vk_map_errors\":" + std::to_string(sStats.vkErrors.load()) + ",";
++        json += "\"vk_linear_in\":" + std::to_string(sStats.vkLinearIn.load()) + ",";
++        json += "\"vk_linear_out\":" + std::to_string(sStats.vkLinearOut.load()) + ",";
++        json += "\"vk_shared\":" + std::to_string(sStats.vkShared.load()) + ",";
++        json += "\"vk_unshared\":" + std::to_string(sStats.vkUnshared.load()) + ",";
++        json += "\"vk_to_gl_bytes\":" + std::to_string(sStats.vkToGl.load()) + ",";
++        json += "\"gl_to_vk_bytes\":" + std::to_string(sStats.glToVk.load()) + ",";
+         json += "\"ahb_import\":" + std::to_string(sStats.ahbImports.load()) + ",";
+         json += "\"ahb_fallback\":" + std::to_string(sStats.ahbFallbacks.load()) + ",";
+         json += "\"buffer_reads\":" + std::to_string(sStats.bufferReads.load()) + ",";
+@@ -672,6 +715,35 @@
+     return true;
+ }
+
++// Called on a same-uid, one-request connection, never on a render pipe.
++// The address-space driver asks after vkMapMemoryIntoAddressSpaceGOOGLE
++// returns, so no second signalling channel or renderer-thread wait is needed.
++void serveVkMap(int fd, uint64_t token) {
++    uint64_t req[2] = {};
++    if (!readFully(fd, req, sizeof(req))) return;
++    std::shared_ptr<AHardwareBuffer> blob;
++    {
++        std::lock_guard<std::mutex> hold(sState->lock);
++        auto s = sState->current;
++        if (!s || s->token != token || !sState->hasVk || !req[1] ||
++            req[1] > s->areaSize || req[0] > s->areaSize - req[1]) return;
++        auto it = s->blobs.find(req[0]);
++        if (it != s->blobs.end()) blob = it->second.lock();
++    }
++    if (!blob) {
++        uint8_t ordinary = 0;
++        writeFully(fd, &ordinary, sizeof(ordinary));
++        return;
++    }
++    AHardwareBuffer_Desc desc = {};
++    AHardwareBuffer_describe(blob.get(), &desc);
++    if (desc.width != req[1] || AHardwareBuffer_sendHandleToUnixSocket(blob.get(), fd)) {
++        sStats.vkErrors++;
++        return;
++    }
++    sStats.vkMaps++;
++}
++
+ void serveConnection(int fd) {
+     uint32_t kind = 0;
+     uint64_t arg = 0;
+@@ -691,6 +763,11 @@
+             if (memfd >= 0) close(memfd);
+             serveQuery(fd, arg);
+             return;
++        case APPOS_GFX_KIND_VK_MAP:
++            if (memfd >= 0) close(memfd);
++            else serveVkMap(fd, arg);
++            close(fd);
++            return;
+         case APPOS_GFX_KIND_GESTURE:
+             if (memfd >= 0) close(memfd);
+             serveGesture(fd, arg);
+@@ -724,6 +801,92 @@
+ }
+
+ }  // namespace
++
++// Android HWUI imports AHBs and submits queues directly. A WSI release
++// alone cannot tell us whether the UI performed any Vulkan work.
++__attribute__((visibility("hidden"))) void openavmVkSubmit() {
++    sStats.vkSubmits.fetch_add(1, std::memory_order_relaxed);
++}
++
++__attribute__((visibility("hidden"))) void openavmVkImport() {
++    sStats.vkCbImports.fetch_add(1, std::memory_order_relaxed);
++}
++
++__attribute__((visibility("hidden"))) void openavmVkWait(size_t releases, uint64_t us) {
++    if (releases) {
++        sStats.vkCbReleases.fetch_add(releases, std::memory_order_relaxed);
++        sStats.vkCbWaitUs.fetch_add(us, std::memory_order_relaxed);
++    } else {
++        sStats.vkQueueIdle.fetch_add(1, std::memory_order_relaxed);
++        sStats.vkQueueIdleUs.fetch_add(us, std::memory_order_relaxed);
++    }
++}
++
++extern "C" __attribute__((visibility("hidden"))) void openavmVkRelease(bool native, size_t bytes) {
++    (native ? sStats.vkNative : sStats.vkStaged).fetch_add(1, std::memory_order_relaxed);
++    if (bytes) sStats.vkStagedBytes.fetch_add(bytes, std::memory_order_relaxed);
++}
++
++// Gfxstream's default map_user_memory() is a no-op outside a VMM.
++// Associate only a validated BLOB with its own Goldfish block; no host pointer
++// or gralloc metadata is passed to a guest process.
++__attribute__((visibility("hidden"))) bool openavmBindBlob(
++    uint64_t gpa, uint64_t size, const std::shared_ptr<AHardwareBuffer>& blob) {
++    std::lock_guard<std::mutex> hold(sState->lock);
++    auto s = sState->current;
++    if (!s || !s->area || gpa < kAreaPhys || !size || size > s->areaSize ||
++        gpa - kAreaPhys > s->areaSize - size) {
++        sStats.vkErrors++;
++        return false;
++    }
++    // Linear images use the existing address-space backing and export no FD.
++    if (!blob) return true;
++    AHardwareBuffer_Desc desc = {};
++    AHardwareBuffer_describe(blob.get(), &desc);
++    if (desc.format != AHARDWAREBUFFER_FORMAT_BLOB ||
++        desc.height != 1 || desc.layers != 1 || desc.width != size ||
++        !(desc.usage & AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER)) {
++        sStats.vkErrors++;
++        return false;
++    }
++    auto& slot = s->blobs[gpa - kAreaPhys];
++    if (!slot.expired()) {
++        sStats.vkErrors++;
++        return false;
++    }
++    slot = blob;
++    sStats.vkBlocks++;
++    return true;
++}
++
++__attribute__((visibility("hidden"))) void openavmDropBlob(uint64_t gpa, AHardwareBuffer* blob) {
++    std::lock_guard<std::mutex> hold(sState->lock);
++    auto s = sState->current;
++    if (!s || gpa < kAreaPhys) return;
++    auto it = s->blobs.find(gpa - kAreaPhys);
++    if (it != s->blobs.end() && it->second.lock().get() == blob) s->blobs.erase(it);
++}
++
++// Only explicit CPU transfers of linear images use the address-space area.
++// Scanout targets, native buffers and optimal images never enter this path.
++__attribute__((visibility("hidden"))) bool openavmLinearTransfer(
++    uint64_t gpa, void* data, size_t size, bool upload) {
++    std::shared_ptr<Session> s;
++    {
++        std::lock_guard<std::mutex> hold(sState->lock);
++        s = sState->current;
++    }
++    if (!s || !s->area || gpa < kAreaPhys || !size || size > s->areaSize ||
++        gpa - kAreaPhys > s->areaSize - size || !data) {
++        sStats.vkErrors++;
++        return false;
++    }
++    auto guest = s->area + (gpa - kAreaPhys);
++    if (upload) memcpy(data, guest, size);
++    else memcpy(guest, data, size);
++    (upload ? sStats.vkLinearIn : sStats.vkLinearOut).fetch_add(size, std::memory_order_relaxed);
++    return true;
++}
+
+ // The address-space memfd is the only DMA target for this Guest.
+ extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void* ptr, uint32_t size) {
+@@ -757,6 +920,14 @@
+ extern "C" __attribute__((visibility("hidden"))) bool openavmDesktopTarget(int w, int h) {
+     return sState && sState->name.rfind("openavm.desktop.", 0) == 0 &&
+            w == sState->host.width && h == sState->host.height;
++}
++
++extern "C" __attribute__((visibility("hidden"))) void openavmVkShared(bool shared) {
++    (shared ? sStats.vkShared : sStats.vkUnshared).fetch_add(1, std::memory_order_relaxed);
++}
++
++extern "C" __attribute__((visibility("hidden"))) void openavmInteropBytes(bool fromVk, size_t bytes) {
++    (fromVk ? sStats.vkToGl : sStats.glToVk).fetch_add(bytes, std::memory_order_relaxed);
+ }
+
+ extern "C" __attribute__((visibility("hidden"))) void openavmTargetResult(bool imported) {
+--- a/.deps/gfxstream/host/frame_buffer.cpp
++++ b/.deps/gfxstream/host/frame_buffer.cpp
+@@ -1326,7 +1326,7 @@
+                 "Failed to initialize global Vulkan emulation requested. Try updating your GPU "
+                 "drivers, using software rendering or disabling Vulkan feature support.");
+
+-#ifdef CONFIG_AEMU
++#if defined(CONFIG_AEMU) || defined(__ANDROID__)
+             // This happens frequently enough to try to recover by disabling Vulkan support
+             if (impl->m_features.VulkanNativeSwapchain.enabled() ||
+                 impl->m_features.GuestVulkanOnly.enabled()) {
+@@ -3841,6 +3841,13 @@
+ bool FrameBuffer::Impl::registerProcessCleanupCallback(void* key, uint64_t contextId,
+                                                        std::function<void()> cb) {
+     RenderThreadInfo* tInfo = RenderThreadInfo::get();
++    // The Vulkan wire has a 32-bit context ID. A Goldfish ProcessPipe
++    // ID also contains the session token. Resolve only this render thread's
++    // own matching low word before registering the upstream cleanup callback.
++    if (tInfo && m_features.GlDirectMem.enabled() && !m_features.VirtioGpuNext.enabled() &&
++        tInfo->m_puid && static_cast<uint32_t>(tInfo->m_puid) == contextId) {
++        contextId = tInfo->m_puid;
++    }
+     if (tInfo && tInfo->m_puid == contextId && tInfo->m_processResources) {
+         if (!tInfo->m_processResources->addCleanupCallback(key, std::move(cb))) {
+             GFXSTREAM_ERROR("%s: tried to override existing key %p ", __func__, key);
+--- a/.deps/gfxstream/host/gl/color_buffer_gl.h
++++ b/.deps/gfxstream/host/gl/color_buffer_gl.h
+@@ -16,6 +16,7 @@
+
+ #pragma once
+
++#include <android/hardware_buffer.h>
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+ #include <GLES/gl.h>
+@@ -212,6 +213,7 @@
+                       bool dedicated, bool linearTiling);
+     // Change to EGL native pixmap
+     bool importEglNativePixmap(void* pixmap, bool preserveContent);
++    __attribute__((visibility("hidden"))) bool importAndroidBuffer(AHardwareBuffer* buffer);
+     __attribute__((visibility("hidden"))) bool prepareAndroidTarget();
+     __attribute__((visibility("hidden"))) void discardAndroidTarget();
+
+--- a/.deps/gfxstream/host/gl/color_buffer_gl.cpp
++++ b/.deps/gfxstream/host/gl/color_buffer_gl.cpp
+@@ -1394,6 +1394,32 @@
+ extern "C" bool openavmDesktopTarget(int width, int height);
+ extern "C" void openavmTargetResult(bool imported);
+
++// Import the Vulkan allocation once, before the guest writes any pixels.
++// An EGLImage holds its own reference. The Vulkan ColorBuffer owns the AHB.
++bool ColorBufferGl::importAndroidBuffer(AHardwareBuffer* buffer) {
++    if (!buffer || m_importedMemory || m_isBuffer) return false;
++    uint32_t format;
++    switch (m_format) {
++        case GfxstreamFormat::R8G8B8A8_UNORM:
++            format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++            break;
++        case GfxstreamFormat::R5G6B5_UNORM:
++            format = AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM;
++            break;
++        default:
++            return false;
++    }
++    AHardwareBuffer_Desc desc = {};
++    AHardwareBuffer_describe(buffer, &desc);
++    constexpr uint64_t required =
++        AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
++    if (desc.width != m_width || desc.height != m_height || desc.layers != 1 ||
++        desc.format != format || (desc.usage & required) != required) return false;
++    auto client = ::eglGetNativeClientBufferANDROID(buffer);
++    m_importedMemory = client && importNativeImage(client, false, EGL_NATIVE_BUFFER_ANDROID);
++    return m_importedMemory;
++}
++
+ bool ColorBufferGl::prepareAndroidTarget() {
+     if (m_triedAndroidTarget || m_displayId || m_importedMemory || m_isBuffer ||
+         m_format != GfxstreamFormat::R8G8B8A8_UNORM || !openavmDesktopTarget(m_width, m_height)) {
+--- a/.deps/gfxstream/host/vulkan/vk_common_operations.h
++++ b/.deps/gfxstream/host/vulkan/vk_common_operations.h
+@@ -251,6 +251,7 @@
+
+     // ColorBuffer operations
+
++    void markAndroidBufferSharedWithGl(uint32_t colorBufferHandle);
+     bool getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glExported,
+                                  bool* externalMemoryCompatible);
+
+--- a/.deps/gfxstream/host/vulkan/vk_common_operations.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_common_operations.cpp
+@@ -1012,10 +1012,18 @@
+     GFXSTREAM_DEBUG("Found %d Vulkan physical device(s).", physicalDeviceCount);
+
+     if (physicalDeviceCount == 0) {
++#ifdef __ANDROID__
++        GFXSTREAM_WARNING("No physical devices available. Using GLES.");
++        return nullptr;
++#else
+         GFXSTREAM_FATAL("No physical devices available.");
++#endif
+     }
+
+     std::vector<DeviceSupportInfo> deviceInfos(physicalDeviceCount);
++#ifdef __ANDROID__
++    std::vector<uint32_t> firstGraphicsQueueCounts(physicalDeviceCount);
++#endif
+
+     for (uint32_t i = 0; i < physicalDeviceCount; ++i) {
+         ivk->vkGetPhysicalDeviceProperties(physicalDevices[i], &deviceInfos[i].physdevProps);
+@@ -1134,7 +1142,10 @@
+         // TODO(b/400999642): dma_buf support should be checked with image format support
+         dmaBufBlockList |= (deviceInfos[i].driverVendor == "radv (Vendor 0x1002)");
+ #endif
++        // The direct Goldfish transport exports Android hardware buffers.
++        // Mali may also offer dma-buf, but AHB and dma-buf are not a compatible pair.
+         deviceInfos[i].supportsDmaBuf =
++            deviceInfos[i].externalMemoryMode != ExternalMemory::Mode::AndroidAHB &&
+             vk_util::extensionSupported(deviceExts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
+             !dmaBufBlockList;
+ #endif
+@@ -1253,6 +1264,11 @@
+                 deviceInfos[i].hasComputeQueueFamily || hasComputeQueueFamily;
+
+             if (hasGraphicsQueueFamily) {
++#ifdef __ANDROID__
++                if (deviceInfos[i].graphicsQueueFamilyIndices.empty()) {
++                    firstGraphicsQueueCounts[i] = count;
++                }
++#endif
+                 deviceInfos[i].graphicsQueueFamilyIndices.push_back(j);
+                 GFXSTREAM_DEBUG("Graphics queue family index: %d", j);
+             }
+@@ -1285,6 +1301,21 @@
+     }
+
+     auto deviceVersion = emulation->mDeviceInfo.physdevProps.apiVersion;
++#ifdef __ANDROID__
++    // HWUI VulkanManager needs two queues in the first graphics family.
++    // Refuse the direct profile before publishing it to Zygote if the host
++    // cannot provide those queues or import the shared buffers and sync FDs.
++    const auto& info = emulation->mDeviceInfo;
++    if (emulation->mFeatures.GlDirectMem.enabled() &&
++        (deviceVersion < VK_API_VERSION_1_1 || firstGraphicsQueueCounts[selectedGpuIndex] < 2 ||
++         info.externalMemoryMode != ExternalMemory::Mode::AndroidAHB ||
++         !info.supportsExternalMemoryImport ||
++         !vk_util::extensionSupported(info.extensions, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) ||
++         !vk_util::extensionSupported(info.extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))) {
++        GFXSTREAM_WARNING("Direct Ranchu HWUI requirements not met. Using GLES.");
++        return nullptr;
++    }
++#endif
+     char deviceInitInfo[1024];
+     snprintf(deviceInitInfo, sizeof(deviceInitInfo),
+         "Selecting Vulkan device: %s, Version: %d.%d.%d",
+@@ -2041,6 +2072,11 @@
+     // Map VkFormat to the corresponding AHB format — must match to avoid tiling mismatch.
+     uint32_t ahbFormat;
+     switch (imageCreateInfo->format) {
++        case VK_FORMAT_R5G6B5_UNORM_PACK16:
++            // Task snapshots use RGB565. Using a 32-bit AHB here leaves
++            // Vulkan sampling a different image from the GLES render target.
++            ahbFormat = AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM;
++            break;
+         case VK_FORMAT_B8G8R8A8_UNORM:
+         case VK_FORMAT_B8G8R8A8_SRGB:
+             ahbFormat = 5;  // AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM
+@@ -2327,8 +2363,8 @@
+             // Prefer allocating the AHardwareBuffer via Gralloc and import to work around
+             // Vulkan drivers which are unable to export until after `vkBindImageMemory()`
+             // (e.g. b/516865218). AHB allocate+import is the standard path on Android and
+-            // works on both mobile GPUs and the affected drivers. If any step below fails,
+-            // we break and fall back to the default (non-AHB) allocation path.
++            // works on both mobile GPUs and the affected drivers. An unbound AHB image
++            // has no allocation size. Leave the GLES ColorBuffer available if import fails.
+             if (colorBufferInfo) {
+                 auto cbInfoPtr = *colorBufferInfo;
+
+@@ -2347,9 +2383,9 @@
+                 }
+                 if (!ahb) {
+                     GFXSTREAM_WARNING(
+-                        "Falling back to non-exportable allocation for ColorBuffer %u (%ux%u).",
++                        "AHB allocation failed for ColorBuffer %u (%ux%u).",
+                         cbInfoPtr->handle, cbInfoPtr->width, cbInfoPtr->height);
+-                    break;
++                    return false;
+                 }
+
+                 // Query Vulkan properties of the AHB
+@@ -2358,25 +2394,31 @@
+                 };
+                 VkResult propsRes = vk->vkGetAndroidHardwareBufferPropertiesANDROID(
+                     mDevice, ahb, &ahbProps);
+-                if (propsRes != VK_SUCCESS) {
++                if (propsRes != VK_SUCCESS || !ahbProps.allocationSize) {
+                     GFXSTREAM_WARNING(
+                         "vkGetAndroidHardwareBufferPropertiesANDROID failed: %s. "
+-                        "Falling back to non-exportable allocation.",
++                        "Cannot import ColorBuffer.",
+                         string_VkResult(propsRes));
+                     AHardwareBuffer_release(ahb);
+-                    break;
++                    return false;
+                 }
+
+                 // Find a memory type that satisfies both the image and AHB requirements
+                 uint32_t combinedBits = ahbProps.memoryTypeBits &
+                                         cbInfoPtr->imageMemReqs.memoryTypeBits;
++                // getValidMemoryTypeIndex aborts if no type has a usable property.
++                for (uint32_t i = 0; i < mDeviceInfo.memProps.memoryTypeCount; ++i) {
++                    const auto flags = mDeviceInfo.memProps.memoryTypes[i].propertyFlags;
++                    if ((flags & cbInfoPtr->memoryProperty) != cbInfoPtr->memoryProperty)
++                        combinedBits &= ~(1u << i);
++                }
+                 if (!combinedBits) {
+                     GFXSTREAM_WARNING(
+                         "No common memory type for AHB (0x%x) and image (0x%x). "
+-                        "Falling back to non-exportable allocation.",
++                        "Cannot import ColorBuffer.",
+                         ahbProps.memoryTypeBits, cbInfoPtr->imageMemReqs.memoryTypeBits);
+                     AHardwareBuffer_release(ahb);
+-                    break;
++                    return false;
+                 }
+
+                 // Pick a device-local memory type from the combined bits
+@@ -2416,8 +2458,7 @@
+
+     // HostAllocation mode uses host side allocation and should not add VkExportMemoryAllocateInfo.
+     // AndroidAHB mode uses AHardwareBuffer_allocate + import for ColorBuffers instead of export.
+-    // Non-ColorBuffer allocations (e.g. VkBuffer in setupVkBuffer) or when AHB import was not used
+-    // (e.g. allocAhb failure) still rely on export, so they must add VkExportMemoryAllocateInfo.
++    // Non-ColorBuffer allocations (e.g. VkBuffer in setupVkBuffer) still rely on export.
+     bool isAndroidAhbImport = false;
+ #ifdef __ANDROID__
+     isAndroidAhbImport = (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
+@@ -2716,8 +2757,31 @@
+ #endif
+
+     const void* importInfoPtr = nullptr;
++    VkImportAndroidHardwareBufferInfoANDROID importAhb = {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++        .pNext = dedicatedAllocInfoPtr,
++        .buffer = nullptr,
++    };
+     switch (mDeviceInfo.externalMemoryMode) {
+         case ExternalMemory::Mode::AndroidAHB:
++            // A platform AHB is a pointer, never an opaque file descriptor. This
++            // second VkDevice must import the dedicated image with the same size
++            // and a compatible memory type. Vulkan retains a reference on success.
++            if (!handleInfo || handleInfo->streamHandleType != STREAM_HANDLE_TYPE_PLATFORM_AHB ||
++                !handleInfo->handle || !dedicatedAllocInfoPtr || !dedicatedAllocInfoPtr->image ||
++                !vk->vkGetAndroidHardwareBufferPropertiesANDROID) return false;
++            importAhb.buffer = reinterpret_cast<AHardwareBuffer*>(handleInfo->handle);
++            {
++                VkAndroidHardwareBufferPropertiesANDROID props = {
++                    .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++                };
++                if (vk->vkGetAndroidHardwareBufferPropertiesANDROID(
++                        targetDevice, importAhb.buffer, &props) != VK_SUCCESS ||
++                    props.allocationSize != info->size || info->typeIndex >= 32 ||
++                    !(props.memoryTypeBits & (1u << info->typeIndex))) return false;
++            }
++            importInfoPtr = &importAhb;
++            break;
+         case ExternalMemory::Mode::OpaqueFd: {
+             auto dupHandle = dupExternalMemory(handleInfo);
+             if (!dupHandle) {
+@@ -2824,6 +2888,15 @@
+     }
+
+     return true;
++}
++
++void VkEmulation::markAndroidBufferSharedWithGl(uint32_t colorBufferHandle) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    if (info && info->externalMemoryCompatible && info->memory.handleInfo &&
++        info->memory.handleInfo->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB) {
++        info->glExported = true;
++    }
+ }
+
+ bool VkEmulation::getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glExported,
+@@ -3114,12 +3187,18 @@
+         return false;
+     }
+
+-    bool useDedicated = mUseDedicatedAllocations;
++    const bool androidImage = extImageCi.handleTypes ==
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++    bool useDedicated = mUseDedicatedAllocations || androidImage;
+
+     infoPtr->imageCreateInfoShallow = vk_make_orphan_copy(*imageCi);
+     infoPtr->currentQueueFamilyIndex = mQueueFamilyIndex;
+
+-    if (!useDedicated && vk->vkGetImageMemoryRequirements2KHR) {
++    if (androidImage) {
++        // Unbound AHB images have no queryable VkMemoryRequirements. The
++        // existing allocExternalMemory path obtains size/type bits from the AHB.
++        infoPtr->imageMemReqs = {0, 1, ~0u};
++    } else if (!useDedicated && vk->vkGetImageMemoryRequirements2KHR) {
+         VkMemoryDedicatedRequirements dedicated_reqs{
+             VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, nullptr};
+         VkMemoryRequirements2 reqs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_reqs};
+@@ -3147,7 +3226,7 @@
+     infoPtr->memory.size = infoPtr->imageMemReqs.size;
+
+     // Determine memory type.
+-    infoPtr->memory.typeIndex =
++    infoPtr->memory.typeIndex = androidImage ? 0 :
+         getValidMemoryTypeIndex(infoPtr->imageMemReqs.memoryTypeBits, infoPtr->memoryProperty);
+
+     const VkFormat imageVkFormat = infoPtr->imageCreateInfoShallow.format;
+@@ -3188,6 +3267,10 @@
+         GFXSTREAM_ERROR("Failed to bind image memory. Error: %s",
+                         string_VkResult(bindImageMemoryRes));
+         return false;
++    }
++
++    if (androidImage) {
++        vk->vkGetImageMemoryRequirements(mDevice, infoPtr->image, &infoPtr->imageMemReqs);
+     }
+
+     VkSamplerYcbcrConversionInfo ycbcrInfo = {
+--- a/.deps/gfxstream/host/vulkan/vk_android_native_buffer_operations.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_android_native_buffer_operations.cpp
+@@ -20,6 +20,8 @@
+ #include "cereal/common/goldfish_vk_extension_structs.h"
+ #include "gfxstream/host/global_state.h"
+ #include "gfxstream/host/tracing.h"
++
++extern "C" void openavmVkRelease(bool native, size_t bytes);
+ #include "goldfish_vk_private_defs.h"
+ #include "gralloc_defs.h"
+ #include "vk_common_operations.h"
+@@ -222,7 +224,12 @@
+             return nullptr;
+         }
+
+-        vk->vkGetImageMemoryRequirements(out->mDevice, out->mImage, &out->mImageMemoryRequirements);
++        if (extImageCi.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
++            // Use the matching bound ColorBuffer, never query an unbound AHB image.
++            out->mImageMemoryRequirements = importedColorBufferInfo.imageMemReqs;
++        } else {
++            vk->vkGetImageMemoryRequirements(out->mDevice, out->mImage, &out->mImageMemoryRequirements);
++        }
+
+         if (out->mImageMemoryRequirements.size > importedColorBufferMemoryInfo.size) {
+             VK_ANB_ERR(
+@@ -318,10 +325,9 @@
+         return nullptr;
+     }
+
+-    // Allocate a staging memory and set up the staging buffer.
+-    // TODO: Make this shared as well if we can get that to
+-    // work on Windows with NVIDIA.
+-    {
++    // A shared image is consumed in place. Only the compatibility path
++    // records a copy to a staging buffer or maps it into the CPU.
++    if (!out->mUseVulkanNativeImage) {
+         VkBufferCreateInfo stagingBufferCreateInfo = {
+             VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+             0,
+@@ -394,12 +400,11 @@
+             VK_ANB_ERR("VK_ANDROID_native_buffer: could not map staging buffer.");
+             return nullptr;
+         }
+-    }
+-
+-    debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
+-                                   out->mColorBufferHandle);
+-    debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
+-                                   out->mColorBufferHandle);
++        debugUtilsHelper.addDebugLabel(out->mStagingBuffer, "ANB_StagingBuffer:%d",
++                                       out->mColorBufferHandle);
++        debugUtilsHelper.addDebugLabel(out->mStagingBufferMemory, "ANB_StagingMemory:%d",
++                                       out->mColorBufferHandle);
++    }
+
+     out->mQsriWaitFencePool = std::make_unique<AndroidNativeBufferInfo::QsriWaitFencePool>(
+         out->mDeviceDispatch, out->mDevice);
+@@ -862,6 +867,7 @@
+             "wait for the guest Qsri VkFence signaled");
+
+         queueState.latestUse = std::move(waitable);
++        openavmVkRelease(true, 0);
+     } else {
+         VK_ANB_DEBUG_OBJ(this, "not using native image, so wait right away");
+         waitForQsriFenceTask();
+@@ -874,6 +880,7 @@
+         // Copy to from staging buffer to color buffer
+         const void* bytes = mMappedStagingPtr;
+         const uint32_t bytesPerPixel = getBytesPerPixel(mVkFormat);
++        openavmVkRelease(false, static_cast<size_t>(bytesPerPixel) * mExtent.width * mExtent.height);
+         if (bytesPerPixel == 0) {
+             GFXSTREAM_ERROR("%s: Cannot flush color buffer, unknown format: %s [%d]",
+                             string_VkFormat(mVkFormat), mVkFormat);
+--- a/.deps/gfxstream/host/color_buffer.cpp
++++ b/.deps/gfxstream/host/color_buffer.cpp
+@@ -24,6 +24,9 @@
+ #include "vulkan/vk_common_operations.h"
+ #include <cinttypes>
+
++extern "C" void openavmVkShared(bool shared);
++extern "C" void openavmInteropBytes(bool fromVk, size_t bytes);
++
+ namespace gfxstream {
+ namespace host {
+ namespace {
+@@ -191,8 +194,21 @@
+     if ((!stream || vkSnapshotEnabled) && colorBuffer->mColorBufferGl &&
+         colorBuffer->mColorBufferVk && shouldAttemptExternalMemorySharing(format)) {
+         colorBuffer->touch();
+-        auto memoryExport = emulationVk->exportColorBufferMemory(handle);
+-        if (memoryExport) {
++        if (emulationVk->getExternalMemoryMode() == vk::ExternalMemory::Mode::AndroidAHB) {
++            // Android shares the same allocation through EGL_NATIVE_BUFFER_ANDROID.
++            // No implicit conversion of AHardwareBuffer* to a GL_EXT_memory_object_fd.
++            bool exported = false, compatible = false;
++            if (emulationVk->getColorBufferShareInfo(handle, &exported, &compatible) && compatible) {
++                auto buffer = emulationVk->dupColorBufferExtMemoryHandle(handle);
++                if (buffer && buffer->streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB &&
++                    colorBuffer->mColorBufferGl->importAndroidBuffer(
++                        reinterpret_cast<AHardwareBuffer*>(buffer->handle))) {
++                    emulationVk->markAndroidBufferSharedWithGl(handle);
++                    colorBuffer->mGlAndVkAreSharingExternalMemory = true;
++                }
++            }
++            openavmVkShared(colorBuffer->mGlAndVkAreSharingExternalMemory);
++        } else if (auto memoryExport = emulationVk->exportColorBufferMemory(handle)) {
+             if (colorBuffer->mColorBufferGl->importMemory(
+                     memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
+                     memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
+@@ -433,6 +449,7 @@
+     }
+
+ #if GFXSTREAM_ENABLE_HOST_GLES
++    openavmInteropBytes(true, contents.size());
+     if (!mColorBufferGl->replaceContents(contents.data(), contents.size())) {
+         GFXSTREAM_ERROR("Failed to set GL contents for ColorBuffer:%d", mHandle);
+         return false;
+@@ -453,6 +470,7 @@
+
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     if (mColorBufferGl) {
++        openavmInteropBytes(true, bytesSize);
+         if (!mColorBufferGl->replaceContents(bytes, bytesSize)) {
+             GFXSTREAM_ERROR("Failed to update ColorBuffer:%d GL backing from VK bytes.", mHandle);
+             return false;
+@@ -497,6 +515,7 @@
+         return false;
+     }
+
++    openavmInteropBytes(false, contents.size());
+     if (!mColorBufferVk->updateFromBytes(contents)) {
+         GFXSTREAM_ERROR("Failed to set VK contents for ColorBuffer:%d", mHandle);
+         return false;
+--- a/.deps/gfxstream/host/vulkan/vk_emulated_physical_device_memory.h
++++ b/.deps/gfxstream/host/vulkan/vk_emulated_physical_device_memory.h
+@@ -53,7 +53,11 @@
+
+     uint32_t getGuestColorBufferMemoryTypeIndex() const { return mGuestColorBufferMemoryTypeIndex; }
+
+-    void transformToGuestMemoryRequirements(VkMemoryRequirements* hostMemoryRequirements) const;
++    void transformToGuestMemoryRequirements(VkMemoryRequirements* hostMemoryRequirements,
++                                            bool image = false) const;
++    bool isImageMemory(uint32_t index) const {
++        return index < mGuestMemoryTypes.size() && mGuestMemoryTypes[index].imageOnly;
++    }
+
+     // As above, but a tiled image is left only the types reserved for it.
+     void transformToGuestImageMemoryRequirements(
+@@ -73,10 +77,12 @@
+         uint32_t hostMemoryTypeIndex;
+         // Reserved for AHBs with the VulkanUseDedicatedAhbMemoryType feature.
+         bool isReservedForAhbAllocations = false;
++        bool imageOnly = false;
+         // The memory properties reported to the guest.
+         VkMemoryType memoryType;
+     };
+     std::vector<EmulatedGuestMemoryType> mGuestMemoryTypes;
++    bool mSeparateImages = false;
+
+     // The memory type index reported to the guest for VkDeviceMemory requirements which would
+     // try to import host ColorBuffer allocations
+--- a/.deps/gfxstream/host/vulkan/vk_emulated_physical_device_memory.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_emulated_physical_device_memory.cpp
+@@ -24,13 +24,17 @@
+ namespace vk {
+ namespace {
+
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ANDROID__)
+ // The first device local type, if every type is host visible.
+ std::optional<uint32_t> FindDeviceLocalMemoryTypeIfAllAreHostVisible(
+     const VkPhysicalDeviceMemoryProperties& memoryProperties) {
+     std::optional<uint32_t> deviceLocalIndex;
+     for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; i++) {
+         const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[i].propertyFlags;
++#if defined(__ANDROID__)
++        if (flags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))
++            continue;
++#endif
+         if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+             return std::nullopt;
+         }
+@@ -146,9 +150,9 @@
+         });
+     }
+
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ANDROID__)
+     const std::optional<uint32_t> hostDeviceLocalIndex =
+-        features.SystemBlob.enabled()
++        (features.SystemBlob.enabled() || features.GlDirectMem.enabled())
+             ? FindDeviceLocalMemoryTypeIfAllAreHostVisible(hostMemoryProperties)
+             : std::nullopt;
+     if (hostDeviceLocalIndex && mGuestMemoryTypes.size() < VK_MAX_MEMORY_TYPES) {
+@@ -199,6 +203,25 @@
+         }
+     }
+
++    // A mappable Android BLOB can be bound to buffers, not to images.
++    // Keep their suballocation pools separate in Ranchu's ResourceTracker.
++    // Duplicate coherent types for linear images only, preserving flag ordering.
++    if (features.Vulkan.enabled() && features.GlDirectMem.enabled()) {
++        mSeparateImages = true;
++        for (uint32_t i = 0; i < mGuestMemoryTypes.size() &&
++                             mGuestMemoryTypes.size() < VK_MAX_MEMORY_TYPES; ++i) {
++            auto copy = mGuestMemoryTypes[i];
++            constexpr VkMemoryPropertyFlags needed =
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++            if ((copy.memoryType.propertyFlags & needed) != needed) continue;
++            copy.imageOnly = true;
++            mGuestMemoryTypes.insert(mGuestMemoryTypes.begin() + i + 1, copy);
++            if (mGuestColorBufferMemoryTypeIndex > i) ++mGuestColorBufferMemoryTypeIndex;
++            if (mGuestAppleSystemBlobMemoryTypeIndex && *mGuestAppleSystemBlobMemoryTypeIndex > i)
++                ++*mGuestAppleSystemBlobMemoryTypeIndex;
++            ++i;
++        }
++    }
+     mGuestMemoryProperties.memoryTypeCount = static_cast<uint32_t>(mGuestMemoryTypes.size());
+     for (uint32_t i = 0; i < mGuestMemoryProperties.memoryTypeCount; i++) {
+         mGuestMemoryProperties.memoryTypes[i] = mGuestMemoryTypes[i].memoryType;
+@@ -252,7 +275,7 @@
+ }
+
+ void EmulatedPhysicalDeviceMemoryProperties::transformToGuestMemoryRequirements(
+-    VkMemoryRequirements* memoryRequirements) const {
++    VkMemoryRequirements* memoryRequirements, bool image) const {
+     uint32_t guestMemoryTypeBits = 0;
+
+     const uint32_t hostMemoryTypeBits = memoryRequirements->memoryTypeBits;
+@@ -263,7 +286,10 @@
+             continue;
+         }
+
+-        if (mGuestMemoryTypes[guestMemoryTypeIndex].isReservedForAhbAllocations) {
++        const auto& guestType = mGuestMemoryTypes[guestMemoryTypeIndex];
++        if (mSeparateImages && (guestType.memoryType.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++            && guestType.imageOnly != image) continue;
++        if (guestType.isReservedForAhbAllocations) {
+             continue;
+         }
+
+@@ -275,7 +301,23 @@
+
+ void EmulatedPhysicalDeviceMemoryProperties::transformToGuestImageMemoryRequirements(
+     VkImageTiling tiling, VkMemoryRequirements* memoryRequirements) const {
+-    transformToGuestMemoryRequirements(memoryRequirements);
++    transformToGuestMemoryRequirements(memoryRequirements, true);
++    if (mSeparateImages && tiling != VK_IMAGE_TILING_LINEAR) {
++        uint32_t local = memoryRequirements->memoryTypeBits;
++        for (uint32_t i = 0; i < mGuestMemoryTypes.size(); ++i) {
++            if (isImageMemory(i)) local &= ~(1u << i);
++        }
++        // Never leave protected or lazily allocated memory as the only option
++        // for an ordinary image.
++        for (uint32_t i = 0; i < mGuestMemoryTypes.size(); ++i) {
++            if ((local & (1u << i)) &&
++                !(mGuestMemoryTypes[i].memoryType.propertyFlags &
++                  (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))) {
++                memoryRequirements->memoryTypeBits = local;
++                break;
++            }
++        }
++    }
+     if (tiling == VK_IMAGE_TILING_LINEAR || !mGuestAppleSystemBlobMemoryTypeIndex) {
+         return;
+     }
+--- a/.deps/gfxstream/host/vulkan/vk_decoder_internal_structs.h
++++ b/.deps/gfxstream/host/vulkan/vk_decoder_internal_structs.h
+@@ -168,6 +168,8 @@
+     // was not allocated with the HOST_VISIBLE property.
+     void* ptr = nullptr;
+     VkDeviceSize size;
++    bool imageMemory = false;
++    std::shared_ptr<AHardwareBuffer> mappedBlob;
+     // GLDirectMem info
+     bool directMapped = false;
+     bool virtioGpuMapped = false;
+@@ -377,6 +379,8 @@
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     VkDeviceSize memoryOffset = 0;
+     VkDeviceSize memorySize = 0;
++    std::optional<DeviceOpWaitable> linearRead;
++    VkQueue linearQueue = VK_NULL_HANDLE;
+     // From VkExternalMemoryImageCreateInfo; imageCreateInfoShallow drops pNext.
+     VkExternalMemoryHandleTypeFlags externalHandleTypes = 0;
+ #ifdef __ANDROID__
+@@ -643,6 +647,8 @@
+     std::unordered_set<HandleType> releasedColorBuffers;
+     std::unordered_map<HandleType, VkImageLayout> cbLayouts;
+     std::unordered_map<VkImage, VkImageLayout> imageLayouts;
++    std::unordered_set<VkImage> hostReads;
++    std::unordered_set<VkImage> hostWrites;
+
+     std::unordered_set<VkEvent> eventsSet;
+     std::unordered_set<VkEvent> eventsReset;
+@@ -659,6 +665,8 @@
+         releasedColorBuffers.clear();
+         cbLayouts.clear();
+         imageLayouts.clear();
++        hostReads.clear();
++        hostWrites.clear();
+     }
+ };
+
+--- a/.deps/gfxstream/host/vulkan/vk_decoder_global_state.h
++++ b/.deps/gfxstream/host/vulkan/vk_decoder_global_state.h
+@@ -631,6 +631,7 @@
+                                VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
+                                VkFence fence);
+
++    void completeLinearReads(VkDevice device, VkQueue queue, bool idle);
+     VkResult on_vkQueueWaitIdle(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+                                 VkQueue queue);
+
+--- a/.deps/gfxstream/host/vulkan/vk_decoder.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_decoder.cpp
+@@ -148,6 +148,16 @@
+         std::atomic<uint32_t>* seqnoPtr =
+             processResources ? processResources->getSequenceNumberPtr() : nullptr;
+
++        // A late render pipe can outlive GLProcessPipe. Generated command
++        // handlers increment seqnoPtr unconditionally in this mode. Let the
++        // other decoders handle non-Vulkan traffic, never use a fake counter.
++        if (m_queueSubmitWithCommandsEnabled && !seqnoPtr) {
++            if ((opcode >= OP_vkFirst && opcode < OP_vkLast) ||
++                (opcode >= OP_vkFirst_old && opcode < OP_vkLast_old)) {
++                GFXSTREAM_WARNING("Skipping Vulkan packet without live process resources");
++            }
++            return ptr - (unsigned char*)buf;
++        }
+         if (m_queueSubmitWithCommandsEnabled &&
+             ((opcode >= OP_vkFirst && opcode < OP_vkLast) ||
+              (opcode >= OP_vkFirst_old && opcode < OP_vkLast_old))) {
+@@ -1555,6 +1565,9 @@
+                 VkResult vkDeviceWaitIdle_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 if (CC_LIKELY(vk)) {
+                     vkDeviceWaitIdle_VkResult_return = vk->vkDeviceWaitIdle(unboxed_device);
++                    if (vkDeviceWaitIdle_VkResult_return == VK_SUCCESS) {
++                        m_state->completeLinearReads(unboxed_device, VK_NULL_HANDLE, true);
++                    }
+                 }
+                 if ((vkDeviceWaitIdle_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+--- a/.deps/gfxstream/host/vulkan/vk_decoder_global_state.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_decoder_global_state.cpp
+@@ -72,6 +72,13 @@
+ #include "vulkan_boxed_handles.h"
+ #include "vulkan_dispatch.h"
+ #include "vulkan_stream.h"
++
++void openavmVkSubmit();
++void openavmVkImport();
++void openavmVkWait(size_t releases, uint64_t us);
++bool openavmBindBlob(uint64_t gpa, uint64_t size, const std::shared_ptr<AHardwareBuffer>& blob);
++void openavmDropBlob(uint64_t gpa, AHardwareBuffer* blob);
++bool openavmLinearTransfer(uint64_t gpa, void* data, size_t size, bool upload);
+
+ // Verbose logging only when ANDROID_EMU_VK_LOG_CALLS is set
+ #define LOG_CALLS_VERBOSE(fmt, ...)          \
+@@ -3266,10 +3273,15 @@
+
+         VkExternalMemoryBufferCreateInfo externalCI = {
+             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
++        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled() ||
++            (m_vkEmulation->getFeatures().GlDirectMem.enabled() &&
++             m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
++             !vk_find_struct<VkExternalMemoryBufferCreateInfo>(pInfo->pCreateInfo))) {
+             localInfo = *pInfo;
+             localCreateInfo = *pInfo->pCreateInfo;
+-            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++            externalCI.handleTypes = m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()
++                ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
++                : VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+             externalCI.pNext = localCreateInfo.pNext;
+             localCreateInfo.pNext = &externalCI;
+             localInfo.pCreateInfo = &localCreateInfo;
+@@ -3474,11 +3486,16 @@
+
+         VkExternalMemoryBufferCreateInfo externalCI = {
+             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
++        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled() ||
++            (m_vkEmulation->getFeatures().GlDirectMem.enabled() &&
++             m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
++             !vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCreateInfo))) {
+             localCreateInfo = *pCreateInfo;
+             // Hint that we 'may' use host allocation for this buffer. This will only be used for
+             // host visible memory.
+-            externalCI.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++            externalCI.handleTypes = m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()
++                ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
++                : VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+
+             // Insert the new struct to the chain
+             externalCI.pNext = localCreateInfo.pNext;
+@@ -3772,7 +3789,8 @@
+                         // knows its own stride (in pixels), so derive the byte pitch from it.
+                         AHardwareBuffer_Desc ahbDesc = {};
+                         AHardwareBuffer_describe(rawAhb, &ahbDesc);
+-                        uint32_t bytesPerPixel = 4;  // allocAhb only ever picks 32-bit RGBA/BGRA
++                        const uint32_t bytesPerPixel =
++                            ahbDesc.format == AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM ? 2 : 4;
+                         imageInfo.deferredLayout.rowPitch =
+                             static_cast<VkDeviceSize>(ahbDesc.stride) * bytesPerPixel;
+                         // Also offer this AHB to a same-shaped ColorBuffer's own allocation,
+@@ -3837,6 +3855,13 @@
+         REQUIRES(mMutex) {
+         imageInfo->memory = memory;
+         imageInfo->memoryOffset = memoryOffset;
++        if (memoryInfo && memoryInfo->imageMemory && !imageInfo->anbInfo &&
++            imageInfo->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR &&
++            !imageInfo->externalHandleTypes && vk && vk->vkGetImageMemoryRequirements) {
++            VkMemoryRequirements req = {};
++            vk->vkGetImageMemoryRequirements(device, image, &req);
++            imageInfo->memorySize = req.size;
++        }
+         if (imageInfo->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_OPTIMAL &&
+             !imageInfo->anbInfo) {
+             VkMemoryRequirements memReqs = {};
+@@ -4500,7 +4525,9 @@
+             }
+         }
+
+-        return vk->vkGetFenceStatus(device, fence);
++        auto result = vk->vkGetFenceStatus(device, fence);
++        if (result == VK_SUCCESS) completeLinearReads(device, VK_NULL_HANDLE, false);
++        return result;
+     }
+
+     VkResult on_vkWaitForFences(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
+@@ -4510,7 +4537,9 @@
+         auto vk = dispatch_VkDevice(boxed_device);
+
+         // TODO(b/397501277): wait state checks cause test failures on old API levels
+-        return waitForFences(device, vk, fenceCount, pFences, waitAll, timeout, false);
++        auto result = waitForFences(device, vk, fenceCount, pFences, waitAll, timeout, false);
++        if (result == VK_SUCCESS) completeLinearReads(device, VK_NULL_HANDLE, false);
++        return result;
+     }
+
+     VkResult on_vkResetFences(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -6626,6 +6655,17 @@
+             if (!imageInfo) {
+                 continue;
+             }
++            // Explicit host access, not every layout transition or every present.
++            if (imageInfo->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR &&
++                !imageInfo->anbInfo && !imageInfo->externalHandleTypes) {
++                const auto& barrier = pImageMemoryBarriers[i];
++                if (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) {
++                    cmdBufferInfo->hostReads.insert(barrier.image);
++                }
++                if (barrier.srcAccessMask & VK_ACCESS_HOST_WRITE_BIT) {
++                    cmdBufferInfo->hostWrites.insert(barrier.image);
++                }
++            }
+             // Update image layout in ImageInfo
+             cmdBufferInfo->imageLayouts[getIMBImage(pImageMemoryBarriers[i])] =
+                 getIMBNewLayout(pImageMemoryBarriers[i]);
+@@ -7003,7 +7043,8 @@
+         auto* info = gfxstream::base::find(mMemoryInfo, memory);
+         if (!info) return false;
+
+-        info->guestPhysAddr = physAddr;
++        if (info->directMapped && m_vkEmulation->getFeatures().GlDirectMem.enabled())
++            return false;
+
+         const size_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
+         const size_t pageOffsetMask = pageSize - 1;
+@@ -7016,10 +7057,36 @@
+
+         if (mLogging) {
+             GFXSTREAM_VERBOSE("%s: map: %p, %p -> [0x%llx 0x%llx]", __func__, info->ptr,
+-                           info->pageAlignedHva, (unsigned long long)info->guestPhysAddr,
+-                           (unsigned long long)info->guestPhysAddr + info->sizeToPage);
+-        }
+-
++                           info->pageAlignedHva, (unsigned long long)physAddr,
++                           (unsigned long long)physAddr + info->sizeToPage);
++        }
++
++        if (m_vkEmulation->getFeatures().GlDirectMem.enabled()) {
++            // Goldfish uses an address-space block for each coherent allocation.
++            // Keep the existing area for linear images. Only ordinary VkBuffer
++            // allocations are exportable as non-dedicated Android BLOBs.
++            if (info->device != device || !info->ptr || pageOffset ||
++                info->boundColorBuffer || info->boundBuffer || !info->size ||
++                info->size != info->sizeToPage || physAddr % pageSize) return false;
++            std::shared_ptr<AHardwareBuffer> blob;
++            if (!info->imageMemory) {
++                if (m_vkEmulation->getExternalMemoryMode() != ExternalMemory::Mode::AndroidAHB ||
++                    !vk->vkGetMemoryAndroidHardwareBufferANDROID) return false;
++                const VkMemoryGetAndroidHardwareBufferInfoANDROID getInfo = {
++                    VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr, memory};
++                AHardwareBuffer* ahb = nullptr;
++                if (vk->vkGetMemoryAndroidHardwareBufferANDROID(device, &getInfo, &ahb) != VK_SUCCESS ||
++                    !ahb) return false;
++                blob.reset(ahb, AHardwareBuffer_release);
++            }
++            if (!openavmBindBlob(physAddr, info->size, blob)) return false;
++            info->mappedBlob = std::move(blob);
++            info->guestPhysAddr = physAddr;
++            info->directMapped = true;
++            return true;
++        }
++
++        info->guestPhysAddr = physAddr;
+         info->directMapped = true;
+         uint64_t gpa = info->guestPhysAddr;
+         void* hva = info->pageAlignedHva;
+@@ -7378,6 +7445,7 @@
+         // Only read where dma-buf exists.
+         [[maybe_unused]] bool deviceHasDmabufExt = false;
+
++        bool imageMemory = false;
+         // Map guest memory index to host memory index and lookup memory properties:
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+@@ -7398,9 +7466,13 @@
+             deviceHasDmabufExt =
+                 hasDeviceExtension(device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+
+-            const auto hostMemoryInfoOpt =
+-                physicalDeviceInfo->memoryPropertiesHelper
+-                    ->getHostMemoryInfoFromGuestMemoryTypeIndex(localAllocInfo.memoryTypeIndex);
++            auto& types = physicalDeviceInfo->memoryPropertiesHelper;
++            // Import helpers above already returned a host memory type.
++            const bool fromHost = importCbInfoPtr || importBufferInfoPtr;
++            imageMemory = !fromHost && types->isImageMemory(localAllocInfo.memoryTypeIndex);
++            const auto hostMemoryInfoOpt = fromHost
++                ? types->getHostMemoryInfoFromHostMemoryTypeIndex(localAllocInfo.memoryTypeIndex)
++                : types->getHostMemoryInfoFromGuestMemoryTypeIndex(localAllocInfo.memoryTypeIndex);
+             if (!hostMemoryInfoOpt) {
+                 GFXSTREAM_ERROR("Failed to get host memory info.");
+                 return VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -7570,7 +7642,9 @@
+                 }
+
+                 sharedMemory = std::make_optional<SharedMemory>(std::move(memory));
+-            } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled()) {
++            } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled() ||
++                       (!imageMemory && m_vkEmulation->getFeatures().GlDirectMem.enabled() &&
++                        m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB)) {
+                 VkExternalMemoryHandleTypeFlags handleTypes =
+                     m_vkEmulation->getDefaultExternalMemoryHandleType();
+ #ifdef __linux__
+@@ -7669,9 +7743,11 @@
+         memoryInfo.size = localAllocInfo.allocationSize;
+         memoryInfo.device = device;
+         memoryInfo.memoryIndex = localAllocInfo.memoryTypeIndex;
++        memoryInfo.imageMemory = imageMemory;
+
+         if (importCbInfoPtr) {
+             memoryInfo.boundColorBuffer = importCbInfoPtr->colorBuffer;
++            openavmVkImport();
+         }
+
+         if (!hostVisible) {
+@@ -7732,7 +7808,11 @@
+
+     void destroyMemoryWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
+                                         VkDeviceMemory memory, MemoryInfo& memoryInfo) {
+-        if (memoryInfo.directMapped) {
++        if (memoryInfo.mappedBlob) {
++            openavmDropBlob(memoryInfo.guestPhysAddr, memoryInfo.mappedBlob.get());
++            memoryInfo.mappedBlob.reset();
++        }
++        if (memoryInfo.directMapped && !m_vkEmulation->getFeatures().GlDirectMem.enabled()) {
+             // if direct mapped, we leave it up to the guest address space driver
+             // to control the unmapping of kvm slot on the host side
+             // in order to avoid situations where
+@@ -8116,7 +8196,8 @@
+         auto* info = gfxstream::base::find(mMemoryInfo, memory);
+         if (!info) return VK_ERROR_INITIALIZATION_FAILED;
+
+-        *pAddress = (uint64_t)(uintptr_t)info->ptr;
++        *pAddress = reinterpret_cast<uintptr_t>(info->ptr) %
++                    gfxstream::host::get_gfxstream_guest_page_size();
+
+         return VK_SUCCESS;
+     }
+@@ -8606,6 +8687,41 @@
+         return pSubmit.pSignalSemaphoreInfos[i].value;
+     }
+
++    // Only linear images explicitly targeted by a host-access barrier need
++    // this compatibility path. BLOBs and native swapchain images never use it.
++    bool transferLinearLocked(ImageInfo& image, bool upload) REQUIRES(mMutex) {
++        auto* mem = gfxstream::base::find(mMemoryInfo, image.memory);
++        if (!mem || !mem->imageMemory || !mem->directMapped) return true;
++        if (!mem->ptr || image.memoryOffset > mem->size ||
++            image.memorySize > mem->size - image.memoryOffset ||
++            mem->guestPhysAddr > UINT64_MAX - image.memoryOffset) return false;
++        return openavmLinearTransfer(mem->guestPhysAddr + image.memoryOffset,
++                                    static_cast<uint8_t*>(mem->ptr) + image.memoryOffset,
++                                    image.memorySize, upload);
++    }
++
++    std::atomic<bool> pendingLinear{false};
++
++    void completeLinearReads(VkDevice device, VkQueue queue, bool idle) {
++        if (!pendingLinear.load(std::memory_order_acquire)) return;
++        std::lock_guard<std::mutex> lock(mMutex);
++        bool more = false;
++        for (auto& it : mImageInfo) {
++            auto& image = it.second;
++            if (!image.linearRead) continue;
++            if (image.device == device && (!queue || queue == image.linearQueue) &&
++                (idle || IsDone(*image.linearRead))) {
++                if (!transferLinearLocked(image, false)) {
++                    GFXSTREAM_ERROR("Goldfish linear image host read failed");
++                }
++                image.linearRead.reset();
++            } else {
++                more = true;
++            }
++        }
++        pendingLinear.store(more, std::memory_order_release);
++    }
++
+     template <typename VkSubmitInfoType>
+     VkResult on_vkQueueSubmit(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                               VkQueue boxed_queue, uint32_t submitCount,
+@@ -8632,6 +8748,12 @@
+                             gfxstream::base::find(mCommandBufferInfo, cmdBuffer);
+                         if (!cmdBufferInfo) {
+                             continue;
++                        }
++                        for (VkImage id : cmdBufferInfo->hostWrites) {
++                            auto* image = gfxstream::base::find(mImageInfo, id);
++                            if (image && !transferLinearLocked(*image, true)) {
++                                return VK_ERROR_MEMORY_MAP_FAILED;
++                            }
+                         }
+                         for (auto descriptorSet : cmdBufferInfo->allDescriptorSets) {
+                             auto descriptorSetInfo =
+@@ -8796,6 +8918,7 @@
+             }
+         }
+
++        openavmVkSubmit();
+         DeviceOpWaitable queueCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
+
+         {
+@@ -8809,6 +8932,14 @@
+                     if (!cmdBufferInfo) {
+                         continue;
+                     }
++                    for (VkImage id : cmdBufferInfo->hostReads) {
++                        auto* image = gfxstream::base::find(mImageInfo, id);
++                        if (image) {
++                            image->linearRead = queueCompletedWaitable;
++                            image->linearQueue = queue;
++                            pendingLinear.store(true, std::memory_order_release);
++                        }
++                    }
+                     for (const auto& ite : cmdBufferInfo->imageLayouts) {
+                         auto imageIte = mImageInfo.find(ite.first);
+                         if (imageIte == mImageInfo.end()) {
+@@ -8860,8 +8991,12 @@
+             // warning when the virtual queue is active, special handling will be required to
+             // finish the after-dispatch operations. vkWaitForFences is skipped, as it can deadlock.
+             if (canDispatch) {
++                const auto start = std::chrono::steady_clock::now();
+                 VkResult result =
+                     vk->vkWaitForFences(device, 1, &usedFence, VK_TRUE, /* 5 sec */ 5000000000L);
++                openavmVkWait(releasedColorBuffers.size(),
++                              std::chrono::duration_cast<std::chrono::microseconds>(
++                                  std::chrono::steady_clock::now() - start).count());
+                 if (result != VK_SUCCESS) {
+                     // This may cause presentation issues, but no need to return a failure
+                     GFXSTREAM_ERROR("Cannot sync colorbuffers, vkWaitForFences failed: %s [%d]",
+@@ -8937,11 +9072,13 @@
+
+         if (!queue) return VK_SUCCESS;
+
++        VkDevice device = VK_NULL_HANDLE;
+         std::shared_ptr<std::mutex> queueMutex;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* queueInfo = gfxstream::base::find(mQueueInfo, queue);
+             if (!queueInfo) return VK_SUCCESS;
++            device = queueInfo->device;
+             queueMutex = queueInfo->queueMutex;
+         }
+
+@@ -8950,8 +9087,16 @@
+         // other fences/work. It should not hold the queue lock/ql while waiting to allow
+         // submissions and other operations on the virtualized queue
+
+-        std::lock_guard<std::mutex> queueLock(*queueMutex);
+-        return vk->vkQueueWaitIdle(queue);
++        VkResult result;
++        {
++            std::lock_guard<std::mutex> queueLock(*queueMutex);
++            const auto start = std::chrono::steady_clock::now();
++            result = vk->vkQueueWaitIdle(queue);
++            openavmVkWait(0, std::chrono::duration_cast<std::chrono::microseconds>(
++                                 std::chrono::steady_clock::now() - start).count());
++        }
++        if (result == VK_SUCCESS) completeLinearReads(device, queue, true);
++        return result;
+     }
+
+     VkResult on_vkResetCommandBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -13235,6 +13380,10 @@
+     return mImpl->on_vkQueueSubmit(pool, apiCallHandle, queue, submitCount, pSubmits, fence);
+ }
+
++void VkDecoderGlobalState::completeLinearReads(VkDevice device, VkQueue queue, bool idle) {
++    mImpl->completeLinearReads(device, queue, idle);
++}
++
+ VkResult VkDecoderGlobalState::on_vkQueueWaitIdle(gfxstream::base::BumpPool* pool,
+                                                   VkSnapshotApiCallHandle apiCallHandle,
+                                                   VkQueue queue) {
