@@ -3,6 +3,59 @@
 //! Offline check: rustc --edition=2021 --test scripts/appos/openavm_outbound.rs
 
 use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+/// Only fixed, process-wide receipts. Never format a peer, caller or error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Failure {
+    NonPublicIpv4,
+    NonWebTcp,
+    NonDnsUdp,
+    NativeIpv6,
+    Permission,
+    DialRefused,
+    DialTimeout,
+    DialUnreachable,
+    DialOther,
+}
+
+impl Failure {
+    /// Called only for external TCP/UDP destinations already rejected by the
+    /// open relay's policy. IPv4-mapped peers have already been normalized.
+    pub(crate) fn rejected(v4: Option<SocketAddrV4>, udp: bool) -> Self {
+        match v4 {
+            None => Self::NativeIpv6,
+            Some(_) if udp => Self::NonDnsUdp,
+            Some(dest) if !public(dest) => Self::NonPublicIpv4,
+            Some(_) => Self::NonWebTcp,
+        }
+    }
+
+    pub(crate) fn report(self) {
+        static SEEN: AtomicU16 = AtomicU16::new(0);
+        if let Some(label) = self.first(&SEEN) {
+            eprintln!("appos-kernel: openavm-outbound: {label}");
+        }
+    }
+
+    fn first(self, seen: &AtomicU16) -> Option<&'static str> {
+        let bit = 1u16 << (self as u8);
+        if seen.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return None;
+        }
+        Some(match self {
+            Self::NonPublicIpv4 => "ipv4-nonpublic",
+            Self::NonWebTcp => "tcp-nonweb",
+            Self::NonDnsUdp => "udp-nondns",
+            Self::NativeIpv6 => "ipv6-native",
+            Self::Permission => "permission",
+            Self::DialRefused => "dial-refused",
+            Self::DialTimeout => "dial-timeout",
+            Self::DialUnreachable => "dial-unreachable",
+            Self::DialOther => "dial-other",
+        })
+    }
+}
 
 /// Android 17 GSI platform.xml grants the supplementary group inet for INTERNET.
 /// Use the guest thread's credentials, never the host app's Linux UID or groups.
@@ -53,6 +106,36 @@ mod tests {
 
     fn addr(ip: [u8; 4], port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(ip.into(), port)
+    }
+
+    #[test]
+    fn rejected_peers_use_fixed_once_only_receipts() {
+        let seen = AtomicU16::new(0);
+        for (reason, label) in [
+            (
+                Failure::rejected(Some(addr([198, 18, 0, 1], 443)), false),
+                "ipv4-nonpublic",
+            ),
+            (
+                Failure::rejected(Some(addr([1, 1, 1, 1], 8443)), false),
+                "tcp-nonweb",
+            ),
+            (
+                Failure::rejected(Some(addr([1, 1, 1, 1], 443)), true),
+                "udp-nondns",
+            ),
+            (Failure::rejected(None, false), "ipv6-native"),
+            (Failure::Permission, "permission"),
+            (Failure::DialRefused, "dial-refused"),
+            (Failure::DialTimeout, "dial-timeout"),
+            (Failure::DialUnreachable, "dial-unreachable"),
+            (Failure::DialOther, "dial-other"),
+        ] {
+            assert_eq!(reason.first(&seen), Some(label));
+            assert_eq!(reason.first(&seen), None);
+            reason.report();
+        }
+        assert_eq!(Failure::rejected(None, true), Failure::NativeIpv6);
     }
 
     #[test]

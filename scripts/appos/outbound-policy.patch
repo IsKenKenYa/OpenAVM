@@ -34,39 +34,56 @@
 -                let joined = relay::dial(dest, &|| false)
 +                let joined = ns.relay.dial_web(dest, &|| false)
                      .and_then(|host| ns.relay.attach_stream(&dir, &standin, host, key, &ns.synced_opts(key)));
-@@ -851,5 +852,5 @@
+@@ -851,5 +852,9 @@
          match sockrec::classify(&dest) {
 -            Class::External if gate => {}
++            Class::External if gate => {
++                report_rejection(&rec, &dest);
++                return Err(libc::ENETUNREACH);
++            }
              // M7-05: the guest's DNS server, over UDP, while it answers.
              Class::Dns if rec.protocol == sockrec::IPPROTO_UDP && crate::dns::available(gate) => {
 +                check_internet(call)?;
                  if dest.port() != appos_proto::dns::PORT {
-@@ -866,3 +867,3 @@
+@@ -866,3 +871,3 @@
          let dir = ports.dir().to_path_buf();
 -        self.relay.route(&dir, key, kind, local, path, dest, None)?;
 +        self.relay.route_dns(&dir, key, kind, local, path, dest, None)?;
          *recs.get_mut(key).ok_or(libc::ENOTSOCK)? = rec;
-@@ -1405,1 +1406,12 @@
+@@ -1405,1 +1410,21 @@
 -/// An external destination as the relay dials it: IPv4, or ::ffff:a.b.c.d.
-+// Called only for the virtual DNS service or an external connection, never for
++// Called only for enabled virtual DNS or an enabled external connection, never for
 +// the guest's own port table. Authorize on the caller before any async dial.
 +fn check_internet(call: &Call) -> Result<(), i32> {
 +    let cred = identity::caller(call);
 +    if crate::openavm_outbound::internet(cred.euid, &cred.groups) {
 +        Ok(())
 +    } else {
++        crate::openavm_outbound::Failure::Permission.report();
 +        Err(libc::EACCES)
 +    }
 +}
 +
++// Skip ICMP and port-zero UDP source-selection probes.
++fn report_rejection(rec: &SockRec, dest: &InetAddr) {
++    let udp = rec.protocol == sockrec::IPPROTO_UDP;
++    if rec.is_stream() || (udp && dest.port() != 0) {
++        crate::openavm_outbound::Failure::rejected(v4_of(dest), udp).report();
++    }
++}
++
 +/// An external destination as the relay dials it: IPv4, or ::ffff:a.b.c.d.
-@@ -1587,3 +1599,4 @@
+@@ -1587,3 +1612,8 @@
          Class::Gateway => Err(libc::ECONNREFUSED),
 -        Class::External if outbound && matches!(addr.normalized(), InetAddr::V4 { .. }) => Ok(Some(addr)),
 +        Class::External if outbound && rec.is_stream()
 +            && v4_of(&addr).is_some_and(crate::openavm_outbound::web) => Ok(Some(addr)),
++        Class::External if outbound => {
++            report_rejection(rec, &addr);
++            Err(libc::ENETUNREACH)
++        }
          // TCP and UDP only: an ICMP echo socket's 10.0.2.3 would be a real host's.
-@@ -1668,2 +1681,16 @@
+@@ -1668,2 +1698,16 @@
      #[test]
 +    fn openavm_external_routes_only_tcp_web_while_enabled() {
 +        let public = mapped([1, 1, 1, 1]);
@@ -90,7 +107,7 @@
 -pub fn dial(dest: SocketAddrV4, interrupted: &dyn Fn() -> bool) -> Result<OwnedFd, i32> {
 +fn dial(dest: SocketAddrV4, interrupted: &dyn Fn() -> bool) -> Result<OwnedFd, i32> {
      let fd = new_socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0)?;
-@@ -524,1 +524,20 @@
+@@ -524,1 +524,30 @@
 -    /// The route of a datagram stand-in (`owner`, named `local` at `standin`) to `dest`:
 +    // Keep the generic transports private. Both synchronous and asynchronous
 +    // dials recheck the numeric peer immediately before opening the host socket.
@@ -98,7 +115,17 @@
 +        if !self.open() || !crate::openavm_outbound::web(dest) {
 +            return Err(libc::ENETUNREACH);
 +        }
-+        dial(dest, interrupted)
++        dial(dest, interrupted).inspect_err(|&err| {
++            use crate::openavm_outbound::Failure;
++            let reason = match err {
++                libc::EINTR | libc::EINPROGRESS => return,
++                libc::ECONNREFUSED => Failure::DialRefused,
++                libc::ETIMEDOUT => Failure::DialTimeout,
++                libc::ENETUNREACH | libc::EHOSTUNREACH => Failure::DialUnreachable,
++                _ => Failure::DialOther,
++            };
++            reason.report();
++        })
 +    }
 +
 +    // Only the in-process DNS server may acquire a datagram peer. This guard
@@ -112,12 +139,12 @@
 +    }
 +
 +    /// The route of a datagram stand-in (`owner`, named `local` at `standin`) to `dest`:
-@@ -527,3 +546,3 @@
+@@ -527,3 +556,3 @@
      /// stand-in lives. EACCES when the host has no ICMP echo socket for this App.
 -    pub fn route(&self, dir: &Path, owner: Key, kind: Dgram, local: u16, standin: PathBuf, dest: SocketAddrV4,
 +    fn route(&self, dir: &Path, owner: Key, kind: Dgram, local: u16, standin: PathBuf, dest: SocketAddrV4,
                   connect: Option<&OwnedFd>) -> Result<(), i32> {
-@@ -1195,2 +1214,18 @@
+@@ -1195,2 +1224,18 @@
      #[test]
 +    fn openavm_refuses_non_dns_datagrams_before_creating_a_flow() {
 +        let relay = Relay::new();

@@ -147,6 +147,7 @@ DP11.261030.003 的 `com.android.tethering@374399999` 提供了原版 `libservic
 - 仅联网启动在合成 Vendor 声明以太网，使用 GSI 自带的 EthernetTracker、IpClient 和 netd。按这份 DP11 的 IpConfigStore v3 在实例私有数据区写入 [eth0 初始配置](../../scripts/appos/openavm_ethernet.rs)，地址为 `10.0.2.15/24`，网关 `10.0.2.2`，虚拟 DNS 为 `10.0.2.3`。不改原镜像。遇到不同配置保留原文件并中止联网启动。离线重启即使保留配置，也不会打开转发。
 - 复用 AppOS 的虚拟接口、地址表和路由。只允许具备 Guest 网络管理权限的调用方清除虚拟 eth0 地址或修改启用状态。地址变更经本实例的 NETLINK_ROUTE 订阅送达，不写宿主网卡。沿用 AppOS DNS 报文校验、限流、超时与 TCP 转发，通过 Android NDK 调用手机当前的解析器。
 - [出口策略](../../scripts/appos/openavm_outbound.rs)对普通应用核对 Guest 的 `inet` 补充组，按最终 IPv4 目的地址限制 TCP 80 和 443，不放行内网、其他特殊网段、直接 UDP 或 ICMP 出网。端口不能证明应用层协议，系统服务仍有网络权限。宿主网络、流量计费和公网出口与虚拟机共用。仅运行可信应用。
+- 联网调试仅记固定的失败类别，每类在服务进程内最多一次。`openavm-outbound` 可区分权限不足、非公网、端口受限、其他 UDP、原生 IPv6 和 TCP 建连失败。记录不含域名、地址、端口号或应用标识。它反映整个会话，无法归因到某个应用。
 - 使用 [独立测试 APK](../../scripts/guest-network/README.md) 在应用抽屉打开 AVM Network 并点 Run checks。区分默认网络、DNS 和带证书及页面标题检查的 HTTPS。一次站点成功无法覆盖应用兼容性、代理、多网络切换或长期稳定性。
 
 #### 旧版 Android 17 联网实测

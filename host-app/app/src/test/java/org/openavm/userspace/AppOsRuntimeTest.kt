@@ -124,6 +124,22 @@ class AppOsRuntimeTest {
             listOf("openavm-dns: ndk-answer", "openavm-dns: ndk-failure"))
     }
 
+    @Test fun outboundFailureReasonsAreBoundedAndNeverIncludeAddressesOrCallerDetails() {
+        val reasons = listOf(
+            "ipv4-nonpublic", "tcp-nonweb", "udp-nondns", "ipv6-native", "permission", "dial-refused",
+            "dial-timeout", "dial-unreachable", "dial-other",
+        ).map { "appos-kernel: openavm-outbound: $it" }
+        val invalid = listOf(
+            "${reasons[0]} 10.0.0.1", "${reasons[1]}:8443", "${reasons[2]} example.com", "${reasons[4]} uid=10001",
+            "guest: ${reasons[5]}", "appos-kernel: openavm-outbound: dial-unknown",
+        )
+        val raw = (invalid + reasons + reasons).joinToString("\n")
+        assertEquals(reasons + reasons, AppOsRuntime.bootRecord.findAll(raw).map { it.value }.toList())
+        val noisy = (1..8).joinToString("\n") { "appos-kernel: openavm-ethernet: config-error=$it" }
+        val events = AppOsRuntime.displayEvents("$noisy\n$raw", "a".repeat(32))
+        assertEquals(reasons.map { it.removePrefix("appos-kernel: ") }, events.drop(7))
+    }
+
     @Test fun renderReleaseReceiptMustBeAnExactKernelRecord() {
         val event = "Guest DRM render handle released"
         val line = "appos-kernel: $event"

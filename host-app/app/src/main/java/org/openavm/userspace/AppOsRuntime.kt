@@ -211,6 +211,12 @@ internal object AppOsRuntime {
         """appos-kernel: openavm-(?:dns: ndk-(?:answer|failure)|ethernet: (?:configured|config-error=[1-9][0-9]{0,2}|address-added|address-removed|source-selected|regional-overlay))""",
     )
 
+    // Preserve one fixed reason per category even if DNS has used its own quota.
+    private val outboundRecord = Regex(
+        """appos-kernel: openavm-outbound: (?:ipv4-nonpublic|tcp-nonweb|udp-nondns|ipv6-native|""" +
+            """permission|dial-refused|dial-timeout|dial-unreachable|dial-other)""",
+    )
+
     internal fun displayEvents(log: String, id: String): List<String> {
         val nonce = id.replace("-", "")
         val events = log.lineSequence().mapNotNull { line ->
@@ -228,7 +234,8 @@ internal object AppOsRuntime {
         // A long foreground session can exhaust the navigation receipts before a draw fails.
         val failures = log.lineSequence().filter(drmFailure::matches).take(12)
         val network = log.lineSequence().filter(networkRecord::matches).distinct().take(7)
-        return events + (failures + network).map { it.removePrefix("appos-kernel: ") }
+        val outbound = log.lineSequence().filter(outboundRecord::matches).distinct()
+        return events + (failures + network + outbound).map { it.removePrefix("appos-kernel: ") }
     }
 
     // Preserve only fixed milestones from discarded portions of a long Guest boot log.
@@ -237,7 +244,7 @@ internal object AppOsRuntime {
             mainline, bpfStart, bpfExit, jitFailure, handoff, netdStart, netdAbort,
             daemonStart, daemonFailed, zygoteStart, zygoteExit, allocatorStart, allocatorExit, serverWaiting,
             surfaceStart, surfaceExit, animationStart, serverQuery, displayRecord, serviceRecord, completedAction,
-            drmFailure, networkRecord)
+            drmFailure, networkRecord, outboundRecord)
             .joinToString("|", "^(?:$RECEIPT|", ")$") { it.pattern },
         RegexOption.MULTILINE,
     )
