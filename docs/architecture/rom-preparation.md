@@ -42,12 +42,19 @@ V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组
 
 临时检查需至少有目标分区大小加 2.5 GiB 的可用空间，其中 2 GiB 留给系统，扫描工作区至少 512 MiB、最多 16 GiB。流式解码另有 32 GiB 上限。实际扫描可能用完工作区，此时停止并清理。原生扫描阶段限时 15 分钟，不含提取和哈希校验。主机检查已提取的镜像可运行 `bash scripts/check-appos-partitions.sh <镜像目录> <新输出目录> --audit`。
 
-| 2026-12-28 样本 | 检查环境 | 文件系统条目 | 已展开 APEX | 待选文件 |
+| 样本 | 检查环境 | 文件系统条目 | 已展开 APEX | 待选文件 |
 | --- | --- | ---: | ---: | ---: |
 | 同一 DP11 的单分区 OTA，system 为 ext4 | V2417A 首页进入，API 37 | 7,164 | 44 | 0 |
 | Cuttlefish 17174557 的 system、system_ext、product、vendor、odm，均为 EROFS | 主机离线检查，API 37 | 6,826 | 85 | 10 |
+| Android 17 全量包，所选 6 个分区均为 EROFS | V2417A 与主机，API 37 | 20,219 | 43 | 0 |
+| Android 15 部分更新，可独立还原 5 个 EROFS 分区 | V2417A 与主机，API 35 | 16,567 | 33 | 0 |
+| Android 17 全量包，4 个 ext4 分区 | 主机离线检查，API 37 | 13,023 | 40 | 0 |
 
-两次均找到平台 SELinux 策略及框架 VINTF 清单。真机检查结束后临时目录已移除。主机样本的 10 份同名候选均来自 vendor，涉及 Gatekeeper、Composer、KeyMint 和 Camera。保留这些文件，并逐个核对存储对象哈希，尚未根据硬件选择和激活。检查结果不能证明厂商签名可信、VINTF 兼容、策略可加载或 HAL 可以启动。真实厂商 ROM 还需要验证这些条件和设备代号，并分配独立可写层。
+上述样本均找到平台 SELinux 策略及框架 VINTF 清单。真机检查结束后临时目录已移除。Cuttlefish 样本的 10 份同名候选均来自 vendor，涉及 Gatekeeper、Composer、KeyMint 和 Camera。保留这些文件，并逐个核对存储对象哈希，尚未根据硬件选择和激活。检查结果不能证明厂商签名可信、VINTF 兼容、策略可加载或 HAL 可以启动。真实厂商 ROM 还需要验证这些条件和设备代号，并分配独立可写层。
+
+两次厂商包临时检查均从 SAF 选择，手机和主机的 payload 摘要、各目标分区 SHA-256 及文件检查结果一致。两次检查前后，原 DP11 的已保存回执摘要相同。部分更新的其他分区未展开，该结果不覆盖整个设备系统。
+
+两个 Android 17 全量样本还做了离线策略编译。按 [DP11 的编译参数](../../host-app/app/src/main/java/org/openavm/userspace/NativePolicy.kt)分别使用各自的 system、system_ext 和 product 策略、202604 映射与固定虚拟 Vendor。保留 neverallow，两份结果都通过 Starnix 的加载及服务注册允许、拒绝用例。它们与 DP11 的策略摘要不同，运行时仍只接受原 DP11。软件 KeyMint 需要[按目标库单独检查链接](native-arm64.md#软件-keymint-与全部-apex)。完整 VINTF 兼容检查与实际启动尚未完成。
 
 ## 可复验的样本
 
