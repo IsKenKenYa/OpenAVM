@@ -27,25 +27,35 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.LongSummaryStatistics;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Small, permission-free Guest fixture. A visible increment acknowledges a completed disk write. */
 public final class MainActivity extends Activity {
     private static final Executor STORAGE = Executors.newSingleThreadExecutor();
     private static final String KEY = "taps";
+    private static final String SCENES = "fill,texture,draws,passes,compute,bandwidth";
     private TextView counter;
     private Button button;
     private Button run;
-    private Button scrollRun, vk, replay;
+    private Button scrollRun, vk, replay, bench;
+    private File benchTool;
     private UiBenchList list;
     private int scrollOffset;
-    private volatile boolean cancelReplay;
+    private volatile boolean cancelReplay, cancelBench;
     private CheckBox peak;
     private float previousRate;
     private String policy, firstRates;
@@ -93,8 +103,16 @@ public final class MainActivity extends Activity {
         run.setOnClickListener(view -> startRun(false));
         page.addView(run);
         scrollRun = action(page, "Scroll list · 30 s", view -> startRun(true));
-        vk = action(page, "Check Vulkan", view -> diagnostic(false));
-        replay = action(page, "Replay list offscreen · 6 s", view -> diagnostic(true));
+        vk = action(page, "Check Vulkan", this::diagnostic);
+        replay = action(page, "Replay list offscreen · 6 s", this::diagnostic);
+        bench = action(page, "Vulkan scenes · 30 s", this::diagnostic);
+        bench.setVisibility(View.GONE);
+        benchTool = new File(getApplicationInfo().nativeLibraryDir, "libdlbench.so");
+        STORAGE.execute(() -> {
+            if (benchTool.isAbsolute() && benchTool.isFile()) ui.post(() -> {
+                if (!isFinishing() && !isDestroyed()) bench.setVisibility(View.VISIBLE);
+            });
+        });
         result = new TextView(this);
         result.setGravity(Gravity.CENTER);
         result.setTextColor(0xff172849);
@@ -119,22 +137,25 @@ public final class MainActivity extends Activity {
     }
 
     private void busy(boolean value) {
-        for (View v : new View[] {run, scrollRun, vk, replay, peak}) v.setEnabled(!value);
+        for (View v : new View[] {run, scrollRun, vk, replay, bench, peak}) v.setEnabled(!value);
         counter.setKeepScreenOn(value);
     }
 
     private static native String vulkanInfo();
 
-    private void diagnostic(boolean offscreen) {
+    private void diagnostic(View source) {
+        boolean offscreen = source == replay, benchmark = source == bench;
         busy(true);
-        cancelReplay = false;
-        result.setText(offscreen ? "Rendering without a display surface…" : "Checking Vulkan…");
+        cancelReplay = cancelBench = false;
+        result.setText(benchmark ? "Running six Vulkan scenes at 1080p…" :
+                offscreen ? "Rendering without a display surface…" : "Checking Vulkan…");
         // Only touch Views on the UI thread. Replay an immutable recording on the worker.
         RenderNode scene = offscreen ? list.recordScene() : null;
         STORAGE.execute(() -> {
             String message;
             try {
-                if (scene != null) message = replayScene(scene);
+                if (benchmark) message = runBench();
+                else if (scene != null) message = replayScene(scene);
                 else {
                     System.loadLibrary("smokevk");
                     message = vulkanInfo();
@@ -146,9 +167,69 @@ public final class MainActivity extends Activity {
             ui.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 busy(false);
-                result.setText(cancelReplay ? "Interrupted" : report);
+                result.setText((benchmark ? cancelBench : cancelReplay) ? "Interrupted" : report);
             });
         });
+    }
+
+    // Only the APK's optional executable, using its default system Vulkan driver.
+    private String runBench() throws IOException, InterruptedException {
+        if (cancelBench) return "Interrupted";
+        File log = new File(getFilesDir(), "dlbench-latest.txt");
+        Process process = new ProcessBuilder(benchTool.getAbsolutePath(), "--scenes", SCENES,
+                "--width", "1920", "--height", "1080", "--warmup", "1", "--seconds", "4")
+                .redirectErrorStream(true).redirectOutput(log).start();
+        boolean finished = false;
+        try {
+            process.getOutputStream().close();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+            while (!cancelBench && System.nanoTime() < deadline) {
+                if (process.waitFor(200, TimeUnit.MILLISECONDS)) {
+                    finished = true;
+                    break;
+                }
+            }
+        } finally {
+            if (!finished) {
+                process.destroyForcibly();
+                if (!process.waitFor(3, TimeUnit.SECONDS)) throw new IOException("Cannot stop dlbench");
+            }
+        }
+        if (cancelBench) return "Interrupted";
+        return benchReport(log, process.exitValue(), !finished);
+    }
+
+    private static String benchReport(File log, int exit, boolean timeout) throws IOException {
+        Map<String, String> rows = new HashMap<>();
+        Matcher sample = Pattern.compile("DLBENCH result scene=(\\w+) frames=[1-9]\\d* .* "
+                + "avg_ms=(\\d+\\.\\d+) .* gpu_ms=(-|\\d+\\.\\d+) .* check=(\\w+)").matcher("");
+        Matcher error = Pattern.compile("DLBENCH error scene=(\\S+) msg=(.*)").matcher("");
+        boolean done = false;
+        String current = "startup", problem = "";
+        try (BufferedReader reader = Files.newBufferedReader(log.toPath())) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("DLBENCH start scene=")) {
+                    current = line.substring("DLBENCH start scene=".length());
+                } else if (sample.reset(line).matches()) {
+                    boolean valid = "ok".equals(sample.group(4)) && Double.parseDouble(sample.group(2)) > 0;
+                    rows.put(sample.group(1), sample.group(2) + " / " + sample.group(3)
+                            + (valid ? " OK" : " INVALID"));
+                } else if (error.reset(line).matches()) {
+                    if ("-".equals(error.group(1))) problem = error.group(2);
+                    else rows.put(error.group(1), "ERROR " + error.group(2));
+                } else if (line.equals("DLBENCH done")) done = true;
+            }
+        }
+        StringBuilder out = new StringBuilder("Vulkan 1080p · avg / GPU (ms)");
+        if (timeout) out.append("\nTimeout at ").append(current);
+        else if (exit != 0 || !done) out.append("\nIncomplete · exit ").append(exit)
+                .append(done ? "" : " at " + current);
+        if (!problem.isEmpty()) out.append('\n').append(problem);
+        for (String scene : SCENES.split(",")) {
+            out.append('\n').append(scene).append("  ").append(rows.getOrDefault(scene, "missing"));
+        }
+        return out.toString();
     }
 
     // Measure completed HWUI work, not on-screen FPS. One request in flight, no readback.
@@ -366,6 +447,11 @@ public final class MainActivity extends Activity {
         cancelReplay = true;
         stopRun(false);
         super.onPause();
+    }
+
+    @Override protected void onStop() {
+        cancelBench = true;
+        super.onStop();
     }
 
     private void update(boolean increment) {

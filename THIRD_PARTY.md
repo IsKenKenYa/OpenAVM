@@ -193,6 +193,12 @@ Debug 和 Release 的解释器静态链接只读策略库，Debug 另带命令�
 
 **未集成的候选**　[Wayondroid](https://github.com/yoro1836/wayondroid) 使用 GPL-3.0，目标为定制 Android 13 镜像。[TAWC](https://github.com/wmww/tawc#license) 的 `deps/` 之外代码按 MIT 提供，整包为 GPLv3，原始运行时面向 Linux 程序。[redroid](https://github.com/remote-android/redroid-doc) 的上游部署依赖特权容器。[rsbinder](https://github.com/hiking90/rsbinder) 可用于 RPC，但用户态 broker 仍为实验功能，尚需验证未修改 GSI 的 Binder 兼容性。
 
+### 可选 DriverLab 离屏测试
+
+独立测试 APK 可额外构建 [DriverLab df958fb5 的 dlbench](https://github.com/The412Banner/DriverLab/tree/df958fb5b722d0e40e7e6d6cb9d4317295f894b6/native/dlbench)。上游仓库采用 [GPL-3.0](https://github.com/The412Banner/DriverLab/blob/df958fb5b722d0e40e7e6d6cb9d4317295f894b6/LICENSE)，`dlbench.c` 标明 MIT。使用原始 C 文件和 13 个着色器，沿用上游构建参数，在 Windows 上改用 NDK 自带的 glslc。仅通过固定参数运行 APK 自带的独立程序，选用系统 Vulkan 驱动。未集成第三方驱动、检查器或驱动加载器。
+
+[构建脚本](scripts/guest-smoke/build.ps1)校验[输入摘要](scripts/guest-smoke/driverlab.sha256)。可选测试包内的 `assets/licenses/DriverLab/` 提供上游源码、着色器、构建脚本和[许可说明](scripts/guest-smoke/DriverLab.txt)。常规测试包和宿主应用不含该程序。
+
 ### Android UiBench 列表测试
 
 独立的 [Guest 测试 APK](scripts/guest-smoke/build.ps1) 在 [UiBenchList.java](scripts/guest-smoke/UiBenchList.java) 中复用 [AOSP UiBench](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/tests/UiBench/src/com/android/test/uibench/) 的固定种子文本生成、列表适配器和渐隐边缘设置。改为平台 ListView，延长列表并增加离屏录制入口。上游采用 Apache-2.0，保留版权与修改说明。[来源清单](scripts/guest-smoke/UiBench.txt) 记录三个源文件及 Git blob ID。测试包在 `assets/licenses/` 中包含该清单、Apache-2.0 与 OpenAVM 的 AGPL-3.0 文本。宿主应用不打包这份测试负载。

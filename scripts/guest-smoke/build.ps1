@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Build the same UI fixture for native and Guest runs. No device access or signing material shared with the host.
-param([string]$Sdk = $env:ANDROID_HOME)
+param([string]$Sdk = $env:ANDROID_HOME, [string]$DriverLab)
 $ErrorActionPreference = 'Stop'
 if (!$Sdk) { $Sdk = $env:ANDROID_SDK_ROOT }
 if (!$Sdk) { $Sdk = Join-Path $env:USERPROFILE 'AppData\Local\Android\Sdk' }
 $tools = Join-Path $Sdk 'build-tools\37.0.0'
-$clang = Join-Path $Sdk 'ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe'
+$ndk = Join-Path $Sdk 'ndk\30.0.16248370'
+$clang = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe'
 $platform = Join-Path $Sdk 'platforms\android-37.2\android.jar'
 if (!(Test-Path $platform)) { $platform = Join-Path $Sdk 'platforms\android-37\android.jar' }
 $out = [IO.Path]::GetFullPath("$PSScriptRoot\..\..\target\v2417a-native\guest-smoke")
@@ -20,6 +21,33 @@ function Invoke-SmokeTool {
 }
 
 New-Item -ItemType Directory -Path "$out\classes" -Force | Out-Null
+# Optional upstream headless executable, never included in OpenAVM itself.
+# Match native/build-native.sh, using the NDK's glslc for SPIR-V on Windows.
+$benchmark = [ordered]@{}
+if ($DriverLab) {
+    $glslc = Join-Path $ndk 'shader-tools\windows-x86_64\glslc.exe'
+    $src = Join-Path $DriverLab 'native\dlbench'
+    $header = Join-Path $out 'shaders.h'
+    $shaders = foreach ($line in Get-Content -LiteralPath "$PSScriptRoot\driverlab.sha256") {
+        $digest, $path = $line -split '  ', 2
+        $source = Join-Path $DriverLab $path
+        if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $digest) {
+            throw "DriverLab df958fb5 source mismatch: $path (use LF)"
+        }
+        $benchmark["assets/licenses/DriverLab/$path"] = $source
+        if ($path -like 'native/dlbench/shaders/*') {
+            $symbol = 'spv_' + ([IO.Path]::GetFileName($path) -replace '\.','_')
+            $spirv = Invoke-SmokeTool $glslc @('--target-env=vulkan1.0','-mfmt=c',$source,'-o','-')
+            "static const uint32_t $symbol[] = " + ($spirv -join "`n") + ';'
+        }
+    }
+    Set-Content -LiteralPath $header -Value $shaders -Encoding ascii
+    Invoke-SmokeTool $clang @('--target=aarch64-linux-android34','-O2','-fPIE','-pie',
+        '-Wall','-Wextra','-Wno-unused-parameter','-Werror','-Wl,-z,max-page-size=16384,-z,relro,-z,now,--strip-all',
+        "-I$out", "$src\dlbench.c",'-ldl','-lm','-o',"$out\libdlbench.so")
+    $benchmark['lib/arm64-v8a/libdlbench.so'] = "$out\libdlbench.so"
+    $benchmark['assets/licenses/DriverLab/NOTICE.txt'] = "$PSScriptRoot\DriverLab.txt"
+}
 Invoke-SmokeTool javac @('--release','8','-encoding','UTF-8','-classpath',$platform,
     '-d',"$out\classes","$PSScriptRoot\MainActivity.java","$PSScriptRoot\UiBenchList.java")
 Invoke-SmokeTool java @('-cp',"$tools\lib\d8.jar",'com.android.tools.r8.D8',
@@ -44,6 +72,7 @@ try {
         'assets/licenses/UiBench.txt' = "$PSScriptRoot\UiBench.txt"
         'assets/licenses/AGPL-3.0.txt' = "$PSScriptRoot\..\..\LICENSE"
     }
+    $entries += $benchmark
     foreach ($name in $entries.Keys) {
         $entry = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::NoCompression)
         $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)

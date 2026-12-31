@@ -184,6 +184,18 @@ Guest SurfaceFlinger 仍映射 `vulkan.pastel.so` 和 SwiftShader JIT。已移�
 
 若设备支持导出同步文件，测试会提交二值信号量、取得文件描述符并用 NDK 的 `sync_file_info` 核对完成状态。记录 `signaled`、超时和不支持三种情况。`AHB: yes` 仅说明驱动声明了扩展，共享是否生效要另查桌面计数。以上操作在正式帧率采样前完成。
 
+#### 单独测 Vulkan 的六种负载
+
+可选的 [DriverLab 离屏程序](../../THIRD_PARTY.md#可选-driverlab-离屏测试)使用系统 Vulkan 驱动，不加载外部驱动。准备[固定版本](https://github.com/The412Banner/DriverLab/tree/df958fb5b722d0e40e7e6d6cb9d4317295f894b6)的 `LICENSE`、`native/build-native.sh` 和 `native/dlbench/`，保留 LF 换行。已有 Windows NDK r30、SDK 37 和 JDK 时，在仓库根目录运行以下命令。构建只使用本地文件，省略 `-DriverLab` 则不包含该程序。
+
+```powershell
+./scripts/guest-smoke/build.ps1 -DriverLab C:\src\DriverLab
+```
+
+在宿主与 Guest 安装同一份已签名的 `guest-smoke.apk`。点 `Vulkan scenes · 30 s`，在前台保持到六行结果全部出现。每场 1920 × 1080、预热 1 秒、计时 4 秒，不开预览。分别对照颜色填充、纹理采样、每帧重录 20,000 次绘制、8 次渲染通道、计算和设备内存带宽。界面列出每次迭代的平均耗时和 GPU 时间戳耗时（毫秒）。无时间戳的设备显示 `-`。保留的最近一次原始输出位于测试应用私有目录 `files/dlbench-latest.txt`。
+
+核对设备、驱动、场景和 `check=ok`。场景失败、超时、零帧或中断要单列，不能计为通过。相同负载下用 `1 - 原生平均耗时 / Guest 平均耗时` 估算吞吐损失。各项分别报告，不能将离屏迭代率当作上屏率。
+
 ### 复测步骤
 
 1. 选定同一设备、GSI、亮度、温控状态、网络、屏幕尺寸和密度。先在 640 × 1136 复现旧负载，再分别测手机原分辨率下的宿主和 Guest。每档至少三轮，交替先后顺序。固定 120 Hz 与 144 Hz 分开测，记录宿主实际模式。不要修改手机全局设置。
