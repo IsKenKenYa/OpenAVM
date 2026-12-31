@@ -57,8 +57,10 @@ class StageTests(unittest.TestCase):
         self.assertNotIn('screenrecord', rc)
         base_rc, vulkan_rc = rc.split("on early-init && property:ro.hardware.vulkan=ranchu\n")
         self.assertIn("setprop debug.hwui.renderer skiagl\n", base_rc)
+        self.assertIn("setprop debug.renderengine.backend skiaglthreaded\n", base_rc)
         self.assertNotIn("skiavk", base_rc)
         self.assertIn("    setprop debug.hwui.renderer skiavk\n", vulkan_rc)
+        self.assertIn("    setprop debug.renderengine.backend skiavkthreaded\n", vulkan_rc)
         with self.assertRaises(ValueError):
             egl.stage(self.root)
 

@@ -171,6 +171,7 @@ internal object AppOsRuntime {
     private val displayRecord = Regex(
         """appos-kernel: (?:touch channel attached|touch report queued|Guest DRM render handle released|""" +
             """Guest Goldfish 17096306 graphics verified(?: vulkan=(?:true|false))?|desktop graphics attach failed|""" +
+            """goldfish_sync Vulkan SIGNAL received|""" +
             """Goldfish Vulkan (?:cache absent|verification failed \([0-9]{1,4}\)), using GLES|""" +
             """Guest (?:power|wake|navigation) key queued|""" +
             """display import failed status=-?[0-9]{1,5}|""" +

@@ -91,9 +91,13 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 **可选 Ranchu Vulkan**　在第 1 步的命令末尾加 `--vulkan`，从相同 Vendor 验证 [Vulkan 驱动、zlib 和 Zstandard](../../scripts/appos/goldfish-vulkan-17096306.txt)。使用第 2 步的方式额外导入 `openavm-goldfish-17096306-vulkan.tar`。它有独立目录，共 50 个文件，含 46 个 ARM64 ELF。保留原来的 47 文件 GLES 缓存。两个归档都只用于本机调试。
 
-开启 GPU 桌面后可勾选「界面与应用使用 Vulkan」，仅对本次会话生效。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。SurfaceFlinger 的 RenderEngine 仍用 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+开启 GPU 桌面后可勾选「界面与应用使用 Vulkan」，仅对本次会话生效。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
 
 图形进程注册与渲染指令走不同连接。[控制通道](../../scripts/appos/goldfish-vk-map.patch)等 gfxstream 建立进程序列号后再向 Guest 返回进程 ID。共享映射只接受本连接拥有的分配和唯一匹配长度的数据 FD。AHardwareBuffer 在 GPU 间共享时无需经 CPU 搬运像素。线性图片的显式主机访问、无法共享的格式和任务缩略图仍可能发生复制。用 `vk_submits`、`vk_cb_releases` 和 `vk_cb_wait_us` 核对实际工作与等待开销，另查 `gl_read_bytes`、`vk_staged_bytes`、`vk_linear_in/out`、`vk_to_gl_bytes` 和 `gl_to_vk_bytes`。仅声明扩展不能证明外部栅栏已正确传递。
+
+同步文件按 [Mesa 的导出流程](https://android.googlesource.com/platform/external/mesa3d/+/875160ed32cc5bc32777fa04870a0a57ed38c987/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp#6474)区分处理。控制连接在显示参数之后协商 gfxstream 的信号量句柄类型。二值信号量等待 Guest 显式通知，VkFence 和队列提交释放图像各用独立时间线。超时、注册失败、控制连接断开时以错误状态唤醒相应的宿主等待。未验证真实 GPU 丢失后的整机恢复。
+
+半尺寸 RGB565 任务快照在 Vulkan 完成后可用 `AHardwareBuffer_lockPlanes` 读取，按实际行跨度填充 Guest Mapper 提供的目标。后续纯读取可复用同一缓冲，重新获取写权限时失效。暴露给 GL、映射失败或不满足布局要求时继续使用 gfxstream 读取。统计 `ahb_read_bytes/us/fails`、`gl_read_bytes` 与 `display_reads` 时需分开说明。共享映射仍会为 CPU 调用方复制所需字节。
 
 「手机屏幕」使用当前 Display.Mode 的物理宽高，按屏幕旋转调整轴向。「虚拟系统渲染」显示本次实际选择的 Guest 模式，适配窗口时会预留上下操作栏。启用「使用手机分辨率」后按启动时的宽高和系统配置密度建立图形会话，旋转不重建 Guest 显示模式。触控使用透明 Drawable 提供 FIT_CENTER 变换，GPU 路径无需全尺寸占位 Bitmap。窗口和 SurfaceView 均请求选定的刷新率，实际值由系统决定。参见[实测结果及复测范围](reuse-and-refresh.md#ppg-an00-gpu-桌面)。
 

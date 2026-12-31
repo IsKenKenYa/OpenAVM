@@ -11,11 +11,13 @@
  #define APPOS_GFX_GESTURE_STEPS 64
 
  #define APPOS_GFX_GESTURE_DOWN 0
-@@ -55,6 +56,8 @@
+@@ -55,6 +56,10 @@
                                                * event of /dev/input/eventN; SYN_REPORT ends a batch (M4-01) */
 
  #define APPOS_GFX_HELLO_GLES 1               /* the renderer is up with GLES emulation */
 +#define APPOS_GFX_REC_PROCESS_READY 20     /* a puid; replies to PROCESS_CREATE with b=1 */
++#define APPOS_GFX_REC_VK_SYNC 21            /* a handle mask; b VkSemaphore bits; c reserved */
++#define APPOS_GFX_HELLO_VK_SYNC 8           /* REC_VK_SYNC follows DISPLAY */
 +#define APPOS_GFX_HELLO_VULKAN 4            /* gfxstream initialized both Vulkan and GLES */
  #define APPOS_GFX_HELLO_NATIVE_SYNC 2        /* ANDROID_EMU_native_sync_v2 is offered */
 
@@ -41,19 +43,29 @@
  #include <sys/socket.h>
  #include <sys/stat.h>
  #include <sys/un.h>
-@@ -102,6 +103,11 @@
+@@ -83,6 +84,8 @@
+ };
+ }
+
++extern "C" uint64_t openavmVkSemaphoreBits(bool mask);
++
+ namespace {
+
+ const char* kTag = "AppOSGfx";
+@@ -102,6 +105,12 @@
      std::atomic<uint64_t> processes{0}, cleanups{0}, orphanCleanups{0}, cbCloses{0}, refused{0}, queries{0};
      std::atomic<uint64_t> composes{0}, composePosts{0}, composePostFails{0}, scanBroken{0};
      std::atomic<uint64_t> ahbImports{0}, ahbFallbacks{0};
 +    std::atomic<uint64_t> vkShared{0}, vkUnshared{0}, vkToGl{0}, glToVk{0};
 +    std::atomic<uint64_t> vkSubmits{0}, vkCbImports{0}, vkCbReleases{0}, vkCbWaitUs{0};
 +    std::atomic<uint64_t> vkQueueIdle{0}, vkQueueIdleUs{0};
++    std::atomic<uint64_t> ahbReadBytes{0}, ahbReadUs{0}, ahbReadFails{0};
 +    std::atomic<uint64_t> vkNative{0}, vkStaged{0}, vkStagedBytes{0};
 +    std::atomic<uint64_t> vkBlocks{0}, vkMaps{0}, vkErrors{0}, vkLinearIn{0}, vkLinearOut{0};
      std::atomic<uint64_t> glReadBytes{0}, glRead565{0}, glReadRepacks{0}, glReadUs{0};
      std::atomic<uint64_t> bufferReads{0}, displayReads{0}, readPixels{0};
      std::atomic<uint64_t> swaps{0}, swapFails{0}, surfaceFences{0};
-@@ -123,6 +129,8 @@
+@@ -123,6 +132,8 @@
      uint8_t* area = nullptr;
      size_t areaSize = 0;
      std::mutex writeLock;
@@ -62,7 +74,19 @@
      std::set<uint64_t> puids;    // GLProcessPipe processes not yet cleaned up
      bool send(uint32_t type, uint64_t a, uint64_t b, uint64_t c) {
          uint8_t rec[APPOS_GFX_RECORD_SIZE] = {};
-@@ -233,7 +241,7 @@
+@@ -190,7 +201,10 @@
+         wait = it->second;
+         sState->waits.erase(it);
+     }
+-    sStats.incs++;
++    if (howmuch) sStats.incs++;
++    else sStats.unanswered++;
++    // Each wait represents exactly one point. Zero reports an error
++    // to goldfish_sync, which wakes its sync_file with -EIO.
+     wait.session->send(APPOS_GFX_REC_TIMELINE_INC, wait.id, howmuch, 0);
+ }
+ void syncDestroyTimeline(uint64_t) {}
+@@ -233,7 +247,7 @@
      return ok;
  }
 
@@ -71,7 +95,7 @@
      gfxstream::host::FeatureSet f;
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, EglOnEgl, true);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlesDynamicVersion, true);
-@@ -251,9 +259,17 @@
+@@ -251,9 +265,17 @@
      // ANDROID_EMU_native_sync_v2: eglSwapBuffers and EGL_ANDROID_native_fence_sync take
      // goldfish_sync fences, which the kernel service hands back here as trigger waits.
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlAsyncSwap, true);
@@ -92,7 +116,7 @@
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanAllocateHostVisibleAsUdmabuf, false);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, ExternalBlob, false);
      return f;
-@@ -270,7 +286,9 @@
+@@ -270,7 +292,9 @@
      s.kernel66 = gfxstream::base::IsAndroidKernel6_6();
      s.udmabufDevice = gfxstream::base::HasUdmabufDevice();
      gfxstream::host::SetGfxstreamLogCallback(toLogcat);
@@ -103,16 +127,55 @@
      s.vulkanFeature = features.Vulkan.enabled();
      s.udmabufFeature = features.VulkanAllocateHostVisibleAsUdmabuf.enabled();
      s.lib = gfxstream::initLibrary();
-@@ -357,6 +375,8 @@
+@@ -357,16 +381,28 @@
              status = -ENODEV;
          } else {
              if (sState->hasGl) flags |= APPOS_GFX_HELLO_GLES;
 +            if (sState->hasGl && sState->hasVk && sState->vulkanFeature)
-+                flags |= APPOS_GFX_HELLO_VULKAN;
++                flags |= APPOS_GFX_HELLO_VULKAN | APPOS_GFX_HELLO_VK_SYNC;
              flags |= APPOS_GFX_HELLO_NATIVE_SYNC;
-             sState->current = session;
+-            sState->current = session;
          }
-@@ -403,6 +423,11 @@
+     }
+     sStats.sessions++;
+-    session->send(APPOS_GFX_REC_HELLO, static_cast<uint64_t>(status), flags, session->areaSize);
++    if (!session->send(APPOS_GFX_REC_HELLO, static_cast<uint64_t>(status), flags, session->areaSize)) return;
+     if (status) return;   // the session's destructor closes fd
+-    session->send(APPOS_GFX_REC_DISPLAY, static_cast<uint64_t>(sState->host.width),
+-                  static_cast<uint64_t>(sState->host.height),
+-                  static_cast<uint64_t>(sState->host.density));
++    if (!session->send(APPOS_GFX_REC_DISPLAY, static_cast<uint64_t>(sState->host.width),
++                       static_cast<uint64_t>(sState->host.height),
++                       static_cast<uint64_t>(sState->host.density))) return;
++    // Only a typed semaphore gets Mesa's explicit SIGNAL. Other sync handles
++    // (including real VkFence and queue-signal-release images) go to gfxstream.
++    if ((flags & APPOS_GFX_HELLO_VK_SYNC) &&
++        !session->send(APPOS_GFX_REC_VK_SYNC, openavmVkSemaphoreBits(true),
++                       openavmVkSemaphoreBits(false), 0)) return;
++    // Input and sync callbacks must not interleave with attach's fixed prefix.
++    // Failed handshakes release the local Session (including its mapping and fd).
++    {
++        std::lock_guard<std::mutex> hold(sState->lock);
++        sState->current = session;
++    }
+     logf(ANDROID_LOG_INFO, "instance %llu attached, area %zu bytes", (unsigned long long)token,
+          session->areaSize);
+     for (;;) {
+@@ -385,9 +421,11 @@
+                 sStats.triggers++;
+                 auto trigger = sTriggerWait.load();
+                 if (!trigger) {
+-                    // No sync thread to wait on: answer at once rather than hold the guest.
+                     sStats.unanswered++;
+-                    session->send(APPOS_GFX_REC_TIMELINE_INC, c, 1, 0);
++                    // render_control.cpp reserves threads 1 and 2 for
++                    // VkFence and QSRI. Keep the legacy EGL behaviour.
++                    const bool vulkan = b == 1 || b == 2;
++                    session->send(APPOS_GFX_REC_TIMELINE_INC, c, vulkan ? 0 : 1, 0);
+                     break;
+                 }
+                 uint64_t handle;
+@@ -403,6 +441,11 @@
                  sStats.processes++;
                  session->puids.insert(a);
                  sState->renderer->onGuestGraphicsProcessCreate(a);
@@ -124,7 +187,7 @@
                  break;
              case APPOS_GFX_REC_PROCESS_CLEANUP:
                  if (!session->puids.erase(a)) break;
-@@ -547,6 +572,24 @@
+@@ -547,6 +590,27 @@
          json += buf;
          json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
          json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
@@ -134,6 +197,9 @@
 +        json += "\"vk_cb_wait_us\":" + std::to_string(sStats.vkCbWaitUs.load()) + ",";
 +        json += "\"vk_queue_idle\":" + std::to_string(sStats.vkQueueIdle.load()) + ",";
 +        json += "\"vk_queue_idle_us\":" + std::to_string(sStats.vkQueueIdleUs.load()) + ",";
++        json += "\"ahb_read_bytes\":" + std::to_string(sStats.ahbReadBytes.load()) + ",";
++        json += "\"ahb_read_us\":" + std::to_string(sStats.ahbReadUs.load()) + ",";
++        json += "\"ahb_read_fails\":" + std::to_string(sStats.ahbReadFails.load()) + ",";
 +        json += "\"vk_native_releases\":" + std::to_string(sStats.vkNative.load()) + ",";
 +        json += "\"vk_staged_releases\":" + std::to_string(sStats.vkStaged.load()) + ",";
 +        json += "\"vk_staged_bytes\":" + std::to_string(sStats.vkStagedBytes.load()) + ",";
@@ -149,7 +215,7 @@
          json += "\"ahb_import\":" + std::to_string(sStats.ahbImports.load()) + ",";
          json += "\"ahb_fallback\":" + std::to_string(sStats.ahbFallbacks.load()) + ",";
          json += "\"buffer_reads\":" + std::to_string(sStats.bufferReads.load()) + ",";
-@@ -672,6 +715,35 @@
+@@ -672,6 +736,35 @@
      return true;
  }
 
@@ -185,7 +251,7 @@
  void serveConnection(int fd) {
      uint32_t kind = 0;
      uint64_t arg = 0;
-@@ -691,6 +763,11 @@
+@@ -691,6 +784,11 @@
              if (memfd >= 0) close(memfd);
              serveQuery(fd, arg);
              return;
@@ -197,7 +263,7 @@
          case APPOS_GFX_KIND_GESTURE:
              if (memfd >= 0) close(memfd);
              serveGesture(fd, arg);
-@@ -724,6 +801,92 @@
+@@ -724,6 +822,92 @@
  }
 
  }  // namespace
@@ -290,12 +356,17 @@
 
  // The address-space memfd is the only DMA target for this Guest.
  extern "C" __attribute__((visibility("hidden"))) bool openavmDmaArea(const void* ptr, uint32_t size) {
-@@ -757,6 +920,14 @@
+@@ -757,6 +941,19 @@
  extern "C" __attribute__((visibility("hidden"))) bool openavmDesktopTarget(int w, int h) {
      return sState && sState->name.rfind("openavm.desktop.", 0) == 0 &&
             w == sState->host.width && h == sState->host.height;
 +}
 +
++extern "C" __attribute__((visibility("hidden"))) void openavmAhbRead(uint64_t bytes, uint64_t us) {
++    if (!bytes) sStats.ahbReadFails.fetch_add(1, std::memory_order_relaxed);
++    sStats.ahbReadBytes.fetch_add(bytes, std::memory_order_relaxed);
++    sStats.ahbReadUs.fetch_add(us, std::memory_order_relaxed);
++}
 +extern "C" __attribute__((visibility("hidden"))) void openavmVkShared(bool shared) {
 +    (shared ? sStats.vkShared : sStats.vkUnshared).fetch_add(1, std::memory_order_relaxed);
 +}
@@ -305,6 +376,32 @@
  }
 
  extern "C" __attribute__((visibility("hidden"))) void openavmTargetResult(bool imported) {
+--- a/.deps/gfxstream/host/sync_thread.cpp
++++ b/.deps/gfxstream/host/sync_thread.cpp
+@@ -291,10 +291,10 @@
+        << " timeline=0x" << std::hex << timeline;
+     sendAsync(
+         [vkFence, timeline](WorkerId) {
+-            doSyncWaitVk(vkFence, [timeline] {
+-                DPRINT("vk wait done, use goldfish sync timeline inc");
+-                gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
+-            });
++            // Keep gfxstream's worker, timeout and fence tracking. Its
++            // completion callback also runs on timeout, so use the result.
++            const int result = doSyncWaitVk(vkFence, nullptr);
++            gfxstream_sync_timeline_inc(timeline, result == VK_SUCCESS ? kTimelineInterval : 0);
+         },
+         ss.str());
+ }
+@@ -337,7 +337,7 @@
+             // If registerQsriCallback does not schedule the callback, we still need to complete
+             // the task, otherwise we may hit deadlocks on tasks on the same ring.
+             if (!res.CallbackScheduledOrFired()) {
+-                gfxstream_sync_timeline_inc(timeline, kTimelineInterval);
++                gfxstream_sync_timeline_inc(timeline, 0);
+             }
+         },
+         ss.str());
 --- a/.deps/gfxstream/host/frame_buffer.cpp
 +++ b/.deps/gfxstream/host/frame_buffer.cpp
 @@ -1326,7 +1326,7 @@
@@ -471,7 +568,19 @@
          case VK_FORMAT_B8G8R8A8_UNORM:
          case VK_FORMAT_B8G8R8A8_SRGB:
              ahbFormat = 5;  // AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM
-@@ -2327,8 +2363,8 @@
+@@ -2070,6 +2106,11 @@
+     // combination if the image declared no GPU-relevant usage.
+     if (ahbUsage == 0) {
+         ahbUsage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
++    }
++
++    // Android's snapshot persister reads these images on the CPU.
++    if (ahbFormat == AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM) {
++        ahbUsage |= AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+     }
+
+     return AhbShapeKey{
+@@ -2327,8 +2368,8 @@
              // Prefer allocating the AHardwareBuffer via Gralloc and import to work around
              // Vulkan drivers which are unable to export until after `vkBindImageMemory()`
              // (e.g. b/516865218). AHB allocate+import is the standard path on Android and
@@ -482,7 +591,7 @@
              if (colorBufferInfo) {
                  auto cbInfoPtr = *colorBufferInfo;
 
-@@ -2347,9 +2383,9 @@
+@@ -2347,9 +2388,9 @@
                  }
                  if (!ahb) {
                      GFXSTREAM_WARNING(
@@ -494,7 +603,7 @@
                  }
 
                  // Query Vulkan properties of the AHB
-@@ -2358,25 +2394,31 @@
+@@ -2358,25 +2399,31 @@
                  };
                  VkResult propsRes = vk->vkGetAndroidHardwareBufferPropertiesANDROID(
                      mDevice, ahb, &ahbProps);
@@ -531,7 +640,7 @@
                  }
 
                  // Pick a device-local memory type from the combined bits
-@@ -2416,8 +2458,7 @@
+@@ -2416,8 +2463,7 @@
 
      // HostAllocation mode uses host side allocation and should not add VkExportMemoryAllocateInfo.
      // AndroidAHB mode uses AHardwareBuffer_allocate + import for ColorBuffers instead of export.
@@ -541,7 +650,7 @@
      bool isAndroidAhbImport = false;
  #ifdef __ANDROID__
      isAndroidAhbImport = (getExternalMemoryMode() == ExternalMemory::Mode::AndroidAHB &&
-@@ -2716,8 +2757,31 @@
+@@ -2716,8 +2762,31 @@
  #endif
 
      const void* importInfoPtr = nullptr;
@@ -573,7 +682,7 @@
          case ExternalMemory::Mode::OpaqueFd: {
              auto dupHandle = dupExternalMemory(handleInfo);
              if (!dupHandle) {
-@@ -2824,6 +2888,15 @@
+@@ -2824,6 +2893,15 @@
      }
 
      return true;
@@ -589,7 +698,7 @@
  }
 
  bool VkEmulation::getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glExported,
-@@ -3114,12 +3187,18 @@
+@@ -3114,12 +3192,18 @@
          return false;
      }
 
@@ -610,7 +719,7 @@
          VkMemoryDedicatedRequirements dedicated_reqs{
              VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, nullptr};
          VkMemoryRequirements2 reqs{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_reqs};
-@@ -3147,7 +3226,7 @@
+@@ -3147,7 +3231,7 @@
      infoPtr->memory.size = infoPtr->imageMemReqs.size;
 
      // Determine memory type.
@@ -619,7 +728,7 @@
          getValidMemoryTypeIndex(infoPtr->imageMemReqs.memoryTypeBits, infoPtr->memoryProperty);
 
      const VkFormat imageVkFormat = infoPtr->imageCreateInfoShallow.format;
-@@ -3188,6 +3267,10 @@
+@@ -3188,6 +3272,10 @@
          GFXSTREAM_ERROR("Failed to bind image memory. Error: %s",
                          string_VkResult(bindImageMemoryRes));
          return false;
@@ -705,17 +814,44 @@
                              string_VkFormat(mVkFormat), mVkFormat);
 --- a/.deps/gfxstream/host/color_buffer.cpp
 +++ b/.deps/gfxstream/host/color_buffer.cpp
-@@ -24,6 +24,9 @@
+@@ -24,6 +24,14 @@
  #include "vulkan/vk_common_operations.h"
  #include <cinttypes>
 
++#include <atomic>
++#include <chrono>
++#include <cstring>
++
++extern "C" void openavmAhbRead(uint64_t bytes, uint64_t us);
 +extern "C" void openavmVkShared(bool shared);
 +extern "C" void openavmInteropBytes(bool fromVk, size_t bytes);
 +
  namespace gfxstream {
  namespace host {
  namespace {
-@@ -191,8 +194,21 @@
+@@ -99,6 +107,7 @@
+
+     gl::ColorBufferGl* getColorBufferGl() const {
+ #if GFXSTREAM_ENABLE_HOST_GLES
++        if (mReadable) mExposedToGl = true;
+         return mColorBufferGl.get();
+ #else
+         return nullptr;
+@@ -123,6 +132,13 @@
+     // If Vk emulation is enabled.
+     std::unique_ptr<ColorBufferVk> mColorBufferVk;
+
++    // Android 17 snapshots use shared RGB565 targets. Only lock the
++    // allocation after the renderer has completed a Vulkan release.
++    std::shared_ptr<AHardwareBuffer> mReadable;
++    std::atomic_bool mVkReady{false};
++    // Raw GL access can rebind the texture independently of Vulkan.
++    // Stay on gfxstream's original path for such buffers.
++    mutable std::atomic_bool mExposedToGl{false};
+     bool mGlAndVkAreSharingExternalMemory = false;
+     bool mGlTexDirty = false;
+
+@@ -191,8 +207,26 @@
      if ((!stream || vkSnapshotEnabled) && colorBuffer->mColorBufferGl &&
          colorBuffer->mColorBufferVk && shouldAttemptExternalMemorySharing(format)) {
          colorBuffer->touch();
@@ -731,6 +867,11 @@
 +                    colorBuffer->mColorBufferGl->importAndroidBuffer(
 +                        reinterpret_cast<AHardwareBuffer*>(buffer->handle))) {
 +                    emulationVk->markAndroidBufferSharedWithGl(handle);
++                    if (format == GfxstreamFormat::R5G6B5_UNORM) {
++                        auto* ahb = reinterpret_cast<AHardwareBuffer*>(buffer->handle);
++                        AHardwareBuffer_acquire(ahb);
++                        colorBuffer->mReadable.reset(ahb, AHardwareBuffer_release);
++                    }
 +                    colorBuffer->mGlAndVkAreSharingExternalMemory = true;
 +                }
 +            }
@@ -739,7 +880,85 @@
              if (colorBuffer->mColorBufferGl->importMemory(
                      memoryExport->handleInfo.toManagedDescriptor(), memoryExport->size,
                      memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
-@@ -433,6 +449,7 @@
+@@ -293,6 +327,37 @@
+
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     if (mColorBufferGl) {
++        // rcReadColorBuffer still needs tightly packed CPU bytes. Reuse the
++        // gralloc mapping, skipping the GL readback and format conversion.
++        if (mReadable && x == 0 && y == 0 && width > 0 && height > 0 &&
++            uint32_t(width) == mWidth && uint32_t(height) == mHeight &&
++            pixelsFormat == mFormat && outPixels && outPixelsSize >= uint64_t(width) * height * 2 &&
++            mVkReady.load() && !mExposedToGl.load()) {
++            const auto start = std::chrono::steady_clock::now();
++            AHardwareBuffer_Planes planes{};
++            bool ok = false;
++            if (AHardwareBuffer_lockPlanes(mReadable.get(), AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
++                                           -1, nullptr, &planes) == 0) {
++                const auto& p = planes.planes[0];
++                const size_t row = size_t(width) * 2;
++                if (planes.planeCount == 1 && p.data && p.pixelStride == 2 && p.rowStride >= row) {
++                    for (int r = 0; r < height; ++r) {
++                        std::memcpy(static_cast<uint8_t*>(outPixels) + size_t(r) * row,
++                                    static_cast<const uint8_t*>(p.data) + size_t(r) * p.rowStride,
++                                    row);
++                    }
++                    ok = true;
++                }
++                if (AHardwareBuffer_unlock(mReadable.get(), nullptr) != 0) ok = false;
++            }
++            openavmAhbRead(ok ? uint64_t(width) * height * 2 : 0,
++                           std::chrono::duration_cast<std::chrono::microseconds>(
++                               std::chrono::steady_clock::now() - start).count());
++            // A read does not consume the Vulkan release. Mapper may
++            // request the same contents for a different DMA destination.
++            if (ok) return;
++            mVkReady = false;
++        }
+         mColorBufferGl->readPixels(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
+         return;
+     }
+@@ -354,6 +419,7 @@
+
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     if (mColorBufferGl) {
++        if (mReadable) mVkReady = false;
+         bool res = mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, metadata);
+         if (res) {
+             flushFromGl();
+@@ -375,6 +441,7 @@
+     if (mColorBufferGl) {
+         touch();
+
++        if (mReadable) mVkReady = false;
+         return mColorBufferGl->replaceContents(bytes, bytesSize);
+     }
+ #endif
+@@ -393,6 +460,7 @@
+ bool ColorBuffer::Impl::importHandle(void* handle, bool preserveContent) {
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     if (mColorBufferGl) {
++        if (mReadable) mExposedToGl = true;
+         return mColorBufferGl->importEglNativePixmap(handle, preserveContent);
+     }
+ #endif
+@@ -400,6 +468,7 @@
+ }
+
+ bool ColorBuffer::Impl::flushFromGl() {
++    if (mReadable) mVkReady = false;
+     if (!(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+@@ -415,6 +484,7 @@
+ }
+
+ bool ColorBuffer::Impl::flushFromVk() {
++    if (mReadable) mVkReady = true;
+     if (!(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+@@ -433,6 +503,7 @@
      }
 
  #if GFXSTREAM_ENABLE_HOST_GLES
@@ -747,7 +966,15 @@
      if (!mColorBufferGl->replaceContents(contents.data(), contents.size())) {
          GFXSTREAM_ERROR("Failed to set GL contents for ColorBuffer:%d", mHandle);
          return false;
-@@ -453,6 +470,7 @@
+@@ -443,6 +514,7 @@
+ }
+
+ bool ColorBuffer::Impl::flushFromVkBytes(const void* bytes, size_t bytesSize) {
++    if (mReadable) mVkReady = false;
+     if (!(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+@@ -453,6 +525,7 @@
 
  #if GFXSTREAM_ENABLE_HOST_GLES
      if (mColorBufferGl) {
@@ -755,7 +982,23 @@
          if (!mColorBufferGl->replaceContents(bytes, bytesSize)) {
              GFXSTREAM_ERROR("Failed to update ColorBuffer:%d GL backing from VK bytes.", mHandle);
              return false;
-@@ -497,6 +515,7 @@
+@@ -464,6 +537,7 @@
+ }
+
+ bool ColorBuffer::Impl::invalidateForGl() {
++    if (mReadable) mVkReady = false;
+     if (!(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+@@ -478,6 +552,7 @@
+ }
+
+ bool ColorBuffer::Impl::invalidateForVk() {
++    if (mReadable) mVkReady = false;
+     if (!(mColorBufferGl && mColorBufferVk)) {
+         return true;
+     }
+@@ -497,6 +572,7 @@
          return false;
      }
 
@@ -975,10 +1218,18 @@
                      m_state->on_DeviceLost();
 --- a/.deps/gfxstream/host/vulkan/vk_decoder_global_state.cpp
 +++ b/.deps/gfxstream/host/vulkan/vk_decoder_global_state.cpp
-@@ -72,6 +72,13 @@
+@@ -72,6 +72,21 @@
  #include "vulkan_boxed_handles.h"
  #include "vulkan_dispatch.h"
  #include "vulkan_stream.h"
++
++// Report the upstream encoding once. No unboxing or object lookup: the
++// semaphore can already have been destroyed by the time an async wait runs.
++extern "C" __attribute__((visibility("hidden"))) uint64_t openavmVkSemaphoreBits(bool mask) {
++    using namespace gfxstream::host::vk;
++    return BoxedHandleManager::Store::EM::makeHandle(
++        0, 0, mask ? SIZE_MAX : static_cast<size_t>(Tag_VkSemaphore));
++}
 +
 +void openavmVkSubmit();
 +void openavmVkImport();
@@ -989,7 +1240,7 @@
 
  // Verbose logging only when ANDROID_EMU_VK_LOG_CALLS is set
  #define LOG_CALLS_VERBOSE(fmt, ...)          \
-@@ -3266,10 +3273,15 @@
+@@ -3266,10 +3281,15 @@
 
          VkExternalMemoryBufferCreateInfo externalCI = {
              VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
@@ -1007,7 +1258,7 @@
              externalCI.pNext = localCreateInfo.pNext;
              localCreateInfo.pNext = &externalCI;
              localInfo.pCreateInfo = &localCreateInfo;
-@@ -3474,11 +3486,16 @@
+@@ -3474,11 +3494,16 @@
 
          VkExternalMemoryBufferCreateInfo externalCI = {
              VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
@@ -1026,7 +1277,7 @@
 
              // Insert the new struct to the chain
              externalCI.pNext = localCreateInfo.pNext;
-@@ -3772,7 +3789,8 @@
+@@ -3772,7 +3797,8 @@
                          // knows its own stride (in pixels), so derive the byte pitch from it.
                          AHardwareBuffer_Desc ahbDesc = {};
                          AHardwareBuffer_describe(rawAhb, &ahbDesc);
@@ -1036,7 +1287,7 @@
                          imageInfo.deferredLayout.rowPitch =
                              static_cast<VkDeviceSize>(ahbDesc.stride) * bytesPerPixel;
                          // Also offer this AHB to a same-shaped ColorBuffer's own allocation,
-@@ -3837,6 +3855,13 @@
+@@ -3837,6 +3863,13 @@
          REQUIRES(mMutex) {
          imageInfo->memory = memory;
          imageInfo->memoryOffset = memoryOffset;
@@ -1050,7 +1301,7 @@
          if (imageInfo->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_OPTIMAL &&
              !imageInfo->anbInfo) {
              VkMemoryRequirements memReqs = {};
-@@ -4500,7 +4525,9 @@
+@@ -4500,7 +4533,9 @@
              }
          }
 
@@ -1061,7 +1312,7 @@
      }
 
      VkResult on_vkWaitForFences(gfxstream::base::BumpPool*, VkSnapshotApiCallHandle,
-@@ -4510,7 +4537,9 @@
+@@ -4510,7 +4545,9 @@
          auto vk = dispatch_VkDevice(boxed_device);
 
          // TODO(b/397501277): wait state checks cause test failures on old API levels
@@ -1072,7 +1323,15 @@
      }
 
      VkResult on_vkResetFences(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
-@@ -6626,6 +6655,17 @@
+@@ -5071,6 +5108,7 @@
+                                           /*allowExternalFenceRecycling=*/true);
+         if (destroyStatus == DestroyFenceStatus::kDestroyed) {
+             mFenceInfo.erase(fenceInfoIt);
++            mFenceStateChanged.notify_all();
+         }
+     }
+
+@@ -6626,6 +6664,17 @@
              if (!imageInfo) {
                  continue;
              }
@@ -1090,7 +1349,7 @@
              // Update image layout in ImageInfo
              cmdBufferInfo->imageLayouts[getIMBImage(pImageMemoryBarriers[i])] =
                  getIMBNewLayout(pImageMemoryBarriers[i]);
-@@ -7003,7 +7043,8 @@
+@@ -7003,7 +7052,8 @@
          auto* info = gfxstream::base::find(mMemoryInfo, memory);
          if (!info) return false;
 
@@ -1100,7 +1359,7 @@
 
          const size_t pageSize = gfxstream::host::get_gfxstream_guest_page_size();
          const size_t pageOffsetMask = pageSize - 1;
-@@ -7016,10 +7057,36 @@
+@@ -7016,10 +7066,36 @@
 
          if (mLogging) {
              GFXSTREAM_VERBOSE("%s: map: %p, %p -> [0x%llx 0x%llx]", __func__, info->ptr,
@@ -1141,7 +1400,7 @@
          info->directMapped = true;
          uint64_t gpa = info->guestPhysAddr;
          void* hva = info->pageAlignedHva;
-@@ -7378,6 +7445,7 @@
+@@ -7378,6 +7454,7 @@
          // Only read where dma-buf exists.
          [[maybe_unused]] bool deviceHasDmabufExt = false;
 
@@ -1149,7 +1408,7 @@
          // Map guest memory index to host memory index and lookup memory properties:
          {
              std::lock_guard<std::mutex> lock(mMutex);
-@@ -7398,9 +7466,13 @@
+@@ -7398,9 +7475,13 @@
              deviceHasDmabufExt =
                  hasDeviceExtension(device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 
@@ -1166,7 +1425,7 @@
              if (!hostMemoryInfoOpt) {
                  GFXSTREAM_ERROR("Failed to get host memory info.");
                  return VK_ERROR_INCOMPATIBLE_DRIVER;
-@@ -7570,7 +7642,9 @@
+@@ -7570,7 +7651,9 @@
                  }
 
                  sharedMemory = std::make_optional<SharedMemory>(std::move(memory));
@@ -1177,7 +1436,7 @@
                  VkExternalMemoryHandleTypeFlags handleTypes =
                      m_vkEmulation->getDefaultExternalMemoryHandleType();
  #ifdef __linux__
-@@ -7669,9 +7743,11 @@
+@@ -7669,9 +7752,11 @@
          memoryInfo.size = localAllocInfo.allocationSize;
          memoryInfo.device = device;
          memoryInfo.memoryIndex = localAllocInfo.memoryTypeIndex;
@@ -1189,7 +1448,7 @@
          }
 
          if (!hostVisible) {
-@@ -7732,7 +7808,11 @@
+@@ -7732,7 +7817,11 @@
 
      void destroyMemoryWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                          VkDeviceMemory memory, MemoryInfo& memoryInfo) {
@@ -1202,7 +1461,7 @@
              // if direct mapped, we leave it up to the guest address space driver
              // to control the unmapping of kvm slot on the host side
              // in order to avoid situations where
-@@ -8116,7 +8196,8 @@
+@@ -8116,7 +8205,8 @@
          auto* info = gfxstream::base::find(mMemoryInfo, memory);
          if (!info) return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1212,7 +1471,7 @@
 
          return VK_SUCCESS;
      }
-@@ -8606,6 +8687,41 @@
+@@ -8606,6 +8696,53 @@
          return pSubmit.pSignalSemaphoreInfos[i].value;
      }
 
@@ -1233,6 +1492,18 @@
 +
 +    void completeLinearReads(VkDevice device, VkQueue queue, bool idle) {
 +        if (!pendingLinear.load(std::memory_order_acquire)) return;
++        if (!idle) {
++            // A successful client fence wait need not have polled the
++            // DeviceOpTracker yet. Its callbacks can reenter the decoder.
++            DeviceOpTrackerPtr tracker;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* info = gfxstream::base::find(mDeviceInfo, device);
++                if (!info) return;
++                tracker = info->deviceOpTracker;
++            }
++            if (tracker) tracker->PollAndProcessGarbage();
++        }
 +        std::lock_guard<std::mutex> lock(mMutex);
 +        bool more = false;
 +        for (auto& it : mImageInfo) {
@@ -1254,7 +1525,7 @@
      template <typename VkSubmitInfoType>
      VkResult on_vkQueueSubmit(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
                                VkQueue boxed_queue, uint32_t submitCount,
-@@ -8632,6 +8748,12 @@
+@@ -8632,6 +8769,12 @@
                              gfxstream::base::find(mCommandBufferInfo, cmdBuffer);
                          if (!cmdBufferInfo) {
                              continue;
@@ -1267,15 +1538,41 @@
                          }
                          for (auto descriptorSet : cmdBufferInfo->allDescriptorSets) {
                              auto descriptorSetInfo =
-@@ -8796,6 +8918,7 @@
+@@ -8652,8 +8795,12 @@
+                             }
+                         }
+
+-                        acquiredColorBuffers.merge(cmdBufferInfo->acquiredColorBuffers);
+-                        releasedColorBuffers.merge(cmdBufferInfo->releasedColorBuffers);
++                        // A recorded command buffer can be submitted again.
++                        // merge() consumes nodes and loses the next submit's barriers.
++                        const auto& reads = cmdBufferInfo->acquiredColorBuffers;
++                        const auto& writes = cmdBufferInfo->releasedColorBuffers;
++                        acquiredColorBuffers.insert(reads.begin(), reads.end());
++                        releasedColorBuffers.insert(writes.begin(), writes.end());
+                         for (const auto& ite : cmdBufferInfo->cbLayouts) {
+                             m_vkEmulation->setColorBufferCurrentLayout(ite.first, ite.second);
+                         }
+@@ -8796,6 +8943,18 @@
              }
          }
 
 +        openavmVkSubmit();
++        // A different queue can poll and recycle a temporary fence once the
++        // tracker owns it. Finish all direct fence access before that handoff.
++        VkResult releaseResult = VK_SUCCESS;
++        if (canDispatch && !releasedColorBuffers.empty()) {
++            const auto start = std::chrono::steady_clock::now();
++            releaseResult =
++                vk->vkWaitForFences(device, 1, &usedFence, VK_TRUE, /* 5 sec */ 5000000000L);
++            openavmVkWait(releasedColorBuffers.size(),
++                          std::chrono::duration_cast<std::chrono::microseconds>(
++                              std::chrono::steady_clock::now() - start).count());
++        }
          DeviceOpWaitable queueCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
 
          {
-@@ -8809,6 +8932,14 @@
+@@ -8809,6 +8968,14 @@
                      if (!cmdBufferInfo) {
                          continue;
                      }
@@ -1290,20 +1587,31 @@
                      for (const auto& ite : cmdBufferInfo->imageLayouts) {
                          auto imageIte = mImageInfo.find(ite.first);
                          if (imageIte == mImageInfo.end()) {
-@@ -8860,8 +8991,12 @@
+@@ -8843,11 +9010,8 @@
+             // waitForFence() on this fence.
+             auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+             if (fenceInfo) {
+-                {
+-                    std::unique_lock<std::mutex> fenceLock(fenceInfo->mutex);
+-                    fenceInfo->state = FenceInfo::State::kWaitable;
+-                }
+-                fenceInfo->cv.notify_all();
++                fenceInfo->state = FenceInfo::State::kWaitable;
++                mFenceStateChanged.notify_all();
+                 // Also update the latestUse waitable for this fence, to ensure
+                 // it is not asynchronously destroyed before all the waitables
+                 // referencing it
+@@ -8860,8 +9024,7 @@
              // warning when the virtual queue is active, special handling will be required to
              // finish the after-dispatch operations. vkWaitForFences is skipped, as it can deadlock.
              if (canDispatch) {
-+                const auto start = std::chrono::steady_clock::now();
-                 VkResult result =
-                     vk->vkWaitForFences(device, 1, &usedFence, VK_TRUE, /* 5 sec */ 5000000000L);
-+                openavmVkWait(releasedColorBuffers.size(),
-+                              std::chrono::duration_cast<std::chrono::microseconds>(
-+                                  std::chrono::steady_clock::now() - start).count());
+-                VkResult result =
+-                    vk->vkWaitForFences(device, 1, &usedFence, VK_TRUE, /* 5 sec */ 5000000000L);
++                const VkResult result = releaseResult;
                  if (result != VK_SUCCESS) {
                      // This may cause presentation issues, but no need to return a failure
                      GFXSTREAM_ERROR("Cannot sync colorbuffers, vkWaitForFences failed: %s [%d]",
-@@ -8937,11 +9072,13 @@
+@@ -8937,11 +9100,13 @@
 
          if (!queue) return VK_SUCCESS;
 
@@ -1317,7 +1625,7 @@
              queueMutex = queueInfo->queueMutex;
          }
 
-@@ -8950,8 +9087,16 @@
+@@ -8950,8 +9115,16 @@
          // other fences/work. It should not hold the queue lock/ql while waiting to allow
          // submissions and other operations on the virtualized queue
 
@@ -1336,7 +1644,75 @@
      }
 
      VkResult on_vkResetCommandBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
-@@ -13235,6 +13380,10 @@
+@@ -10680,6 +10853,8 @@
+         GFXSTREAM_FATAL("Encountered device lost.");
+     }
+
++    std::condition_variable mFenceStateChanged;
++
+     VkResult waitForFences(VkDevice unboxed_device, VulkanDispatch* vk, uint32_t fenceCount,
+                            const VkFence* pFences, VkBool32 waitAll, uint64_t timeout, bool checkWaitState) {
+         if (!fenceCount) {
+@@ -10690,8 +10865,7 @@
+         for (uint32_t i = 0; i < fenceCount; i++) {
+             VkFence fence = pFences[i];
+             {
+-                std::mutex* fenceMutex = nullptr;
+-                std::condition_variable* cv = nullptr;
++                VkFence expected = VK_NULL_HANDLE;
+                 {
+                     std::lock_guard<std::mutex> lock(mMutex);
+                     auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+@@ -10706,8 +10880,7 @@
+                         return VK_ERROR_OUT_OF_HOST_MEMORY;
+                     }
+
+-                    fenceMutex = &fenceInfo->mutex;
+-                    cv = &fenceInfo->cv;
++                    expected = fenceInfo->boxed;
+                 }
+
+                 // Vulkan specs require fences of vkQueueSubmit to be *externally
+@@ -10723,23 +10896,22 @@
+
+                 // Current implementation does not respect waitAll here.
+                 if (checkWaitState) {
+-                    std::unique_lock<std::mutex> lock(*fenceMutex);
+-                    cv->wait(lock, [this, fence] {
+-                        std::lock_guard<std::mutex> lock(mMutex);
+-                        auto* fenceInfo = gfxstream::base::find(mFenceInfo, fence);
+-                        if (!fenceInfo) {
+-                            GFXSTREAM_FATAL("Fence was destroyed while waiting.");
+-                        }
+-
+-                        // Block vkWaitForFences calls until the fence is waitable
+-                        // Should also allow 'kWaiting' stage as the user can call
+-                        // vkWaitForFences multiple times on the same fence.
+-                        if (fenceInfo->state == FenceInfo::State::kNotWaitable) {
+-                            return false;
+-                        }
+-                        fenceInfo->state = FenceInfo::State::kWaiting;
+-                        return true;
++                    // The sync thread can arrive before submission. Recheck
++                    // the handle under mMutex, without retaining a reference
++                    // into a map entry across the wait or inverting locks.
++                    auto result = waitWithProcessDeathCheck(timeout, [&](uint64_t stepNs) {
++                        std::unique_lock<std::mutex> lock(mMutex);
++                        if (!mFenceStateChanged.wait_for(lock, std::chrono::nanoseconds(stepNs), [&] {
++                                auto* info = gfxstream::base::find(mFenceInfo, fence);
++                                return !info || info->boxed != expected ||
++                                       info->state != FenceInfo::State::kNotWaitable;
++                            })) return VK_TIMEOUT;
++                        auto* info = gfxstream::base::find(mFenceInfo, fence);
++                        if (!info || info->boxed != expected) return VK_ERROR_DEVICE_LOST;
++                        info->state = FenceInfo::State::kWaiting;
++                        return VK_SUCCESS;
+                     });
++                    if (result != VK_SUCCESS) return result;
+                 }
+             }
+         }
+@@ -13235,6 +13407,10 @@
      return mImpl->on_vkQueueSubmit(pool, apiCallHandle, queue, submitCount, pSubmits, fence);
  }
 

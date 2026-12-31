@@ -2,7 +2,7 @@
 # Derived from AOSP device/generic/goldfish (Android 17, ARM64 37.2):
 # init.ranchu.rc, android.hardware.graphics.allocator-service.ranchu.rc and hwc3.rc.
 # OpenAVM keeps the existing service names, starts Composer with core and
-# declares both AIDL endpoints. Keep the compositor on GLES for both profiles.
+# declares both AIDL endpoints. Keep GLES as the base and fallback profile.
 on early-init
     setprop ro.sf.lcd_density ${ro.boot.qemu.lcd_density:-240}
     setprop ro.opengles.version ${ro.boot.opengles.version:-196609}
@@ -14,6 +14,7 @@ on early-init
 # Goldfish Zygote GL preload. Leave the base image on SkiaGL.
 on early-init && property:ro.hardware.vulkan=ranchu
     setprop debug.hwui.renderer skiavk
+    setprop debug.renderengine.backend skiavkthreaded
 
 service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.allocator-service.ranchu
     class hal animation

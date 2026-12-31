@@ -100,13 +100,14 @@ class AppOsRuntimeTest {
     }
 
     @Test fun goldfishReportsOnlyTheVerifiedProfileAndBoundedReasons() {
+        val signal = "goldfish_sync Vulkan SIGNAL received"
         val selected = "Guest Goldfish 17096306 graphics verified vulkan=true"
         val fallback = "Goldfish Vulkan verification failed (13), using GLES"
         val old = "Guest Goldfish 17096306 graphics verified"
-        val log = listOf(old, selected, fallback, "$selected /private/file",
+        val log = listOf(old, selected, signal, "$signal fd=52", fallback, "$selected /private/file",
             fallback.replace("13", "12345"), selected.replace("true", "assumed"))
             .joinToString("\n") { "appos-kernel: $it" }
-        assertTrue(AppOsRuntime.displayEvents(log, "a".repeat(32)) == listOf(old, selected, fallback))
+        assertTrue(AppOsRuntime.displayEvents(log, "a".repeat(32)) == listOf(old, selected, signal, fallback))
     }
 
     @Test fun displayEvidenceMustBeBoundedAndSpecificToOneRun() {

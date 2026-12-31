@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# OpenAVM: map Vulkan BLOBs and publish GLProcessPipe ids after renderer registration.
+# OpenAVM: map Vulkan BLOBs, confirm process registration, and isolate Vulkan sync fds.
 --- a/ukernel/service/src/gfxwire.rs
 +++ b/ukernel/service/src/gfxwire.rs
 @@ -11,4 +11,22 @@
@@ -33,16 +33,28 @@
 +pub const KIND_VK_MAP: u32 = 5;
  pub const GESTURE_STEPS: usize = 64;
 
-@@ -39,4 +60,6 @@
+@@ -39,4 +60,9 @@
  /// M4-01: one evdev event, a = N<<32 | type<<16 | code, b = value.
  pub const REC_INPUT: u32 = 19;
 +/// Reply to REC_PROCESS_CREATE with b=1 after gfxstream creates the process.
 +pub const REC_PROCESS_READY: u32 = 20;
++/// After DISPLAY: mask and value of the renderer's boxed VkSemaphore type.
++pub const REC_VK_SYNC: u32 = 21;
++pub const HELLO_VK_SYNC: u64 = 8;
 
  pub const HELLO_GLES: u64 = 1;
-@@ -86,4 +109,13 @@
+@@ -86,4 +112,22 @@
 
  impl Record {
++    pub fn vk_sync(&self) -> Option<(u64, u64)> {
++        // Use the renderer's own boxed-handle layout. Reject a missing tag,
++        // a mask covering the whole handle, and non-contiguous type bits.
++        let valid = self.ty == REC_VK_SYNC && self.c == 0 && self.a != u64::MAX
++            && self.a.leading_ones() == self.a.count_ones() && self.b != 0
++            && self.b & self.a == self.b;
++        valid.then_some((self.a, self.b))
++    }
++
 +    /// Consume only the matching GLProcessPipe once, even if replies race a close.
 +    pub fn take_ready<T>(&self, pending: &mut HashMap<u64, T>) -> Option<T> {
 +        if self.ty == REC_PROCESS_READY && self.b == 0 && self.c == 0 {
@@ -54,7 +66,17 @@
 +
      pub fn new(ty: u32, a: u64, b: u64, c: u64) -> Record {
          Record { ty, a, b, c }
-@@ -268,4 +300,24 @@
+@@ -170,4 +214,9 @@
+     }
+
++    /// Mark the control link offline before waking any callers.
++    pub fn disconnect(active: &mut Option<Self>) -> impl Iterator<Item = T> {
++        active.take().into_iter().flat_map(|pending| pending.map.into_values())
++    }
++
+     pub fn take(&mut self, id: u64) -> Option<T> {
+         self.map.remove(&id)
+@@ -268,4 +317,24 @@
      use super::*;
      use std::collections::BTreeMap;
 +
@@ -79,9 +101,50 @@
 +    }
 
      #[test]
-@@ -407,4 +459,20 @@
+@@ -399,4 +468,18 @@
 
      #[test]
++    fn disconnect_fails_only_outstanding_waits_once() {
++        let mut waits = Waits::new();
++        let id = waits.insert(7);
++        waits.insert(19);
++        assert_eq!(waits.take(id), Some(7));
++        let mut active = Some(waits);
++        let mut pending = Waits::disconnect(&mut active);
++        assert!(active.is_none());
++        assert_eq!(pending.next(), Some(19));
++        assert_eq!(pending.next(), None);
++        assert_eq!(Waits::disconnect(&mut active).count(), 0);
++    }
++
++    #[test]
+     #[should_panic(expected = "gfx wait ids exhausted")]
+     fn waits_never_wrap_ids() {
+@@ -404,4 +487,39 @@
+         waits.next = u64::MAX;
+         waits.insert(());
++    }
++
++    #[test]
++    fn vk_sync_accepts_only_a_valid_renderer_tag() {
++        let mask = 0xff00_0000_0000_0000;
++        let tag = 0x3400_0000_0000_0000;
++        let offer = Record::new(REC_VK_SYNC, mask, tag, 0);
++        assert_eq!(Record::decode(&offer.encode()).and_then(|r| r.vk_sync()), Some((mask, tag)));
++        for bad in [
++            Record::new(REC_PROCESS_READY, mask, tag, 0),
++            Record::new(REC_VK_SYNC, mask, tag, 1),
++            Record::new(REC_VK_SYNC, mask, tag | 1, 0),
++            Record::new(REC_VK_SYNC, mask, 0, 0),
++            Record::new(REC_VK_SYNC, u64::MAX, tag, 0),
++            Record::new(REC_VK_SYNC, mask | 1, tag, 0),
++            Record::new(REC_VK_SYNC, 0, 0, 0),
++        ] {
++            assert_eq!(bad.vk_sync(), None);
++        }
++    }
++
++    #[test]
 +    fn ready_reply_cannot_release_another_process_or_a_closed_pipe() {
 +        let puids = Puids::new(23);
 +        let a = puids.next();
@@ -95,21 +158,20 @@
 +        assert_eq!(ready.take_ready(&mut pending), None);
 +        assert_eq!(pending.remove(&a), Some(1));
 +        assert_eq!(Record::new(REC_PROCESS_READY, a, 0, 0).take_ready(&mut pending), None);
-+    }
-+
-+    #[test]
-     fn puids_start_nonzero_and_preserve_tokens() {
-         for token in [0, 1, 0x1234_5678, u32::MAX] {
-@@ -535,4 +603,5 @@
+     }
+
+@@ -535,4 +653,5 @@
              ("APPOS_GFX_KIND_QUERY", u64::from(KIND_QUERY)),
              ("APPOS_GFX_KIND_GESTURE", u64::from(KIND_GESTURE)),
 +            ("APPOS_GFX_KIND_VK_MAP", u64::from(KIND_VK_MAP)),
              ("APPOS_GFX_GESTURE_STEPS", GESTURE_STEPS as u64),
              ("APPOS_GFX_GESTURE_DOWN", u64::from(GESTURE_DOWN)),
-@@ -554,4 +623,5 @@
+@@ -554,4 +673,7 @@
              ("APPOS_GFX_REC_DISPLAY", u64::from(REC_DISPLAY)),
              ("APPOS_GFX_REC_INPUT", u64::from(REC_INPUT)),
 +            ("APPOS_GFX_REC_PROCESS_READY", u64::from(REC_PROCESS_READY)),
++            ("APPOS_GFX_REC_VK_SYNC", u64::from(REC_VK_SYNC)),
++            ("APPOS_GFX_HELLO_VK_SYNC", HELLO_VK_SYNC),
              ("APPOS_GFX_HELLO_GLES", HELLO_GLES),
              ("APPOS_GFX_HELLO_VULKAN", HELLO_VULKAN),
 --- a/ukernel/service/src/ctl.rs
@@ -138,30 +200,56 @@
 +use std::collections::HashMap;
  use std::io::{Read, Write};
  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-@@ -122,4 +123,6 @@
-     waits: Mutex<Waits<TimelineRef>>,
+@@ -120,7 +121,10 @@
+     token: u64,
+     control: Mutex<UnixStream>,
+-    waits: Mutex<Waits<TimelineRef>>,
++    waits: Mutex<Option<Waits<TimelineRef>>>,
      puids: gfxwire::Puids,
 +    // None once the control socket is closed. GuestTx queues without blocking.
 +    creating: Mutex<Option<HashMap<u64, GuestTx>>>,
      flags: u64,
++    semaphore: Option<(u64, u64)>,
  }
-@@ -130,4 +133,6 @@
+
+@@ -130,4 +134,6 @@
          if let Err(error) = control.write_all(&record.encode()) {
              eprintln!("appos-kernel: gfx host {}: control write: {error}", self.name);
 +            // Wake the reader so pending GLProcessPipes see EOF as well.
 +            let _ = control.shutdown(std::net::Shutdown::Both);
          }
      }
-@@ -193,4 +198,5 @@
-         waits: Mutex::new(Waits::new()),
+@@ -185,4 +191,14 @@
+         return Err(format!("bad DISPLAY {display:?}"));
+     }
++    let semaphore = if hello.b & gfxwire::HELLO_VK_SYNC != 0 {
++        if hello.b & gfxwire::HELLO_VULKAN == 0 {
++            return Err("VK_SYNC without Vulkan".into());
++        }
++        let mut info = [0u8; gfxwire::RECORD_SIZE];
++        (&stream).read_exact(&mut info).map_err(|e| format!("no VK_SYNC: {e}"))?;
++        Some(Record::decode(&info).and_then(|r| r.vk_sync()).ok_or("bad VK_SYNC")?)
++    } else {
++        None
++    };
+     stream.set_read_timeout(None).map_err(|e| format!("timeout: {e}"))?;
+     let reader = stream.try_clone().map_err(|e| format!("clone: {e}"))?;
+@@ -191,7 +207,9 @@
+         token: token as u64,
+         control: Mutex::new(stream),
+-        waits: Mutex::new(Waits::new()),
++        waits: Mutex::new(Some(Waits::new())),
          puids: gfxwire::Puids::new(token),
 +        creating: Mutex::new(Some(HashMap::new())),
          flags: hello.b,
++        semaphore,
      });
-@@ -254,5 +260,12 @@
+     let weak = Arc::downgrade(&host);
+@@ -254,8 +272,22 @@
          let Some(host) = host.upgrade() else { break };
          for record in records.push(&buf[..n]) {
 -            if record.ty == gfxwire::REC_TIMELINE_INC {
+-                let wait = host.waits.lock().expect("gfx waits").take(record.a);
 +            if record.ty == gfxwire::REC_PROCESS_READY {
 +                let mut creating = host.creating.lock().unwrap_or_else(|e| e.into_inner());
 +                let tx = creating.as_mut().and_then(|map| record.take_ready(map));
@@ -170,12 +258,29 @@
 +                    tx.send(&record.a.to_le_bytes());
 +                }
 +            } else if record.ty == gfxwire::REC_TIMELINE_INC {
-                 let wait = host.waits.lock().expect("gfx waits").take(record.a);
++                let wait = host.waits.lock().unwrap_or_else(|e| e.into_inner())
++                    .as_mut().and_then(|waits| waits.take(record.a));
                  if let Some(timeline) = wait {
-@@ -273,8 +286,36 @@
+-                    timeline.inc(record.b as u32);
++                    // Each renderer wait owns one point. A failed Vulkan
++                    // wait must wake pollers with an error, never success.
++                    if record.b == 1 && record.c == 0 {
++                        timeline.inc(1);
++                    } else {
++                        timeline.fail();
++                    }
+                 }
+             } else if record.ty == gfxwire::REC_INPUT && (record.a >> 32) as u32 == MACHINE {
+@@ -273,10 +305,55 @@
          }
      }
 +    if let Some(host) = host.upgrade() {
++        // Take the registry atomically. Never invoke poll callbacks
++        // while the registry is locked.
++        let waits = Waits::disconnect(&mut host.waits.lock().unwrap_or_else(|e| e.into_inner()));
++        for timeline in waits {
++            timeline.fail();
++        }
 +        let pending = host.creating.lock().unwrap_or_else(|e| e.into_inner()).take();
 +        for tx in pending.into_iter().flat_map(HashMap::into_values) {
 +            tx.hang_up();
@@ -185,6 +290,10 @@
  }
 
  impl SyncHost for Host {
++    fn vk_semaphore_tag(&self) -> Option<(u64, u64)> {
++        self.semaphore
++    }
++
 +    fn vk_block(&self, off: u64, len: u64) -> Result<Option<OwnedFd>, i32> {
 +        if self.flags & gfxwire::HELLO_VULKAN == 0 {
 +            return Ok(None);
@@ -208,8 +317,18 @@
 +    }
 +
      fn trigger_wait(&self, glsync: u64, thread: u64, timeline: TimelineRef) {
-         let id = self.waits.lock().expect("gfx waits").insert(timeline);
-@@ -362,11 +403,29 @@
+-        let id = self.waits.lock().expect("gfx waits").insert(timeline);
++        let mut active = self.waits.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(waits) = active.as_mut() else {
++            drop(active);
++            timeline.fail();
++            return;
++        };
++        let id = waits.insert(timeline);
++        drop(active);
+         self.send(Record::new(gfxwire::REC_TRIGGER_WAIT, glsync, thread, id));
+     }
+@@ -362,11 +439,29 @@
          let puid = self.host.puids.next();
          st.1 = puid;
 +        // AppOS sends process creation and Vulkan commands on independent
@@ -241,22 +360,85 @@
 +            }
              self.host.send(Record::new(gfxwire::REC_PROCESS_CLEANUP, puid, 0, 0));
          }
+--- a/ukernel/service/src/gfxabi.rs
++++ b/ukernel/service/src/gfxabi.rs
+@@ -31,4 +31,8 @@
+ /// goldfish_sync: _IOWR('@', 0, struct goldfish_sync_ioctl_info), 24 bytes on a 64-bit kernel.
+ pub const SYNC_QUEUE_WORK: u64 = 0xc018_4000;
++/// Android Mesa goldfish_sync.h: _IOWR('@', 1, struct goldfish_sync_ioctl_info).
++pub const SYNC_SIGNAL: u64 = 0xc018_4001;
++const VULKAN_SEMAPHORE_SYNC: u64 = 1;
++const VULKAN_QSRI: u64 = 2;
+ /// What `goldfish_sync.h` computes where the struct is 20 bytes (i386 alignment), and
+ /// sends first there: a 64-bit kernel answers ENOTTY and the library retries with
+@@ -162,5 +166,23 @@
+     pub fence_fd_out: i32,
+ }
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SyncTarget {
++    Timeline,
++    VulkanHost,
++    VulkanSignal,
++}
+ impl QueueWork {
++    /// Gfxstream dispatches Vulkan waits to independent workers. Do not
++    /// advance another fence when one completes out of order.
++    pub fn target(&self, tag: Option<(u64, u64)>) -> SyncTarget {
++        match (self.syncthread, tag) {
++            (VULKAN_SEMAPHORE_SYNC, Some((mask, bits))) if self.glsync & mask == bits => {
++                SyncTarget::VulkanSignal
++            }
++            (VULKAN_SEMAPHORE_SYNC | VULKAN_QSRI, Some(_)) => SyncTarget::VulkanHost,
++            _ => SyncTarget::Timeline,
++        }
++    }
++
+     pub const SIZE: usize = 24;
+     pub fn decode(b: &[u8; Self::SIZE]) -> Self {
+@@ -621,4 +643,5 @@
+             (AS_UNCLAIM_SHARED, b'G', 14, 8),
+             (SYNC_QUEUE_WORK, b'@', 0, QueueWork::SIZE),
++            (SYNC_SIGNAL, b'@', 1, QueueWork::SIZE),
+             (SYNC_QUEUE_WORK_20, b'@', 0, 20),
+             (SYNC_IOC_MERGE, b'>', 3, MergeData::SIZE),
+@@ -677,4 +700,19 @@
+         assert_eq!(&b[8..16], &value.size.to_le_bytes());
+         assert_eq!(ClaimShared::decode(&b), value);
++    }
++
++    #[test]
++    fn only_exported_semaphores_use_guest_signals() {
++        let tag = Some((0xff00, 0x2400));
++        let mut work = QueueWork { glsync: 0x2417, syncthread: 1, fence_fd_out: -1 };
++        assert_eq!(work.target(None), SyncTarget::Timeline);
++        assert_eq!(work.target(tag), SyncTarget::VulkanSignal);
++        work.syncthread = 2;
++        assert_eq!(work.target(tag), SyncTarget::VulkanHost);
++        work.glsync = 0x2317;
++        work.syncthread = 1;
++        assert_eq!(work.target(tag), SyncTarget::VulkanHost);
++        work.syncthread = 0;
++        assert_eq!(work.target(tag), SyncTarget::Timeline);
+     }
+
 --- a/ukernel/service/src/gfxdev.rs
 +++ b/ukernel/service/src/gfxdev.rs
-@@ -694,8 +694,21 @@
+@@ -694,11 +694,26 @@
      fn mmap(&self, _of: &OpenFile, _call: &Call, req: &MmapReq) -> Result<Mapping, i64> {
          let len = req.len.checked_add(PAGE - 1).ok_or(err(libc::EINVAL))? & !(PAGE - 1);
 -        {
 -            let st = self.st.lock().expect("as file");
 -            if !st.owned.covers(req.off, len) && !st.claimed.covers(req.off, len) {
-+        let owned = {
-+            let st = self.st.lock().map_err(|_| err(libc::EIO))?;
-+            let owned = st.owned.covers(req.off, len);
-+            if !owned && !st.claimed.covers(req.off, len) {
-                 return Err(err(libc::EPERM));
-+            }
-+            owned
-+        };
+-                return Err(err(libc::EPERM));
++        // Pin this open file's block until its fd is duplicated. Otherwise
++        // a concurrent AS_DEALLOCATE_BLOCK can recycle the same offset.
++        // The bounded renderer lookup never calls back into the address
++        // space driver. No global allocator lock is held across it.
++        let st = self.st.lock().map_err(|_| err(libc::EIO))?;
++        let owned = st.owned.covers(req.off, len);
++        if !owned && !st.claimed.covers(req.off, len) {
++            return Err(err(libc::EPERM));
++        }
 +        // Only this file's allocation may be replaced. A claim must not
 +        // provide access to another client's Vulkan memory.
 +        if owned {
@@ -268,12 +450,152 @@
 +                return Ok(Mapping { fd, off: 0, prot: req.prot, flags: req.flags, notify: false, dontfork: false });
              }
          }
-@@ -722,4 +735,8 @@
+         let fd = self.gfx.area()?.try_clone().map_err(|e| err(e.raw_os_error().unwrap_or(libc::EIO)))?;
++        drop(st);
+         Ok(Mapping { fd, off: req.off, prot: req.prot, flags: req.flags, notify: false, dontfork: false })
+     }
+@@ -722,4 +737,12 @@
  /// What waits for a guest's GL fences.
  pub trait SyncHost: Send + Sync {
++    fn vk_semaphore_tag(&self) -> Option<(u64, u64)> {
++        None
++    }
++
 +    fn vk_block(&self, _off: u64, _len: u64) -> Result<Option<OwnedFd>, i32> {
 +        Ok(None)
 +    }
 +
      /// CMD_TRIGGER_HOST_WAIT: wait for host fence `glsync` on sync thread `thread`, then
      /// `timeline.inc(1)`. Must not block the caller.
+@@ -753,7 +776,11 @@
+
+     pub fn inc(&self, n: u32) -> u64 {
++        self.finish(|tl| tl.inc(n, now_ns()))
++    }
++
++    fn finish(&self, complete: impl FnOnce(&mut Timeline) -> u64) -> u64 {
+         let (value, ready) = {
+-            let mut st = self.st.lock().expect("timeline");
+-            let value = st.tl.inc(n, now_ns());
++            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
++            let value = complete(&mut st.tl);
+             let mut ready = Vec::new();
+             let waiters = std::mem::take(&mut st.waiters);
+@@ -793,4 +820,14 @@
+ #[allow(dead_code)]
+ impl TimelineRef {
++    /// Retain completed points. Only pending fences get -EIO.
++    pub fn fail(&self) {
++        if let Some(timeline) = self.0.upgrade() {
++            timeline.finish(|tl| {
++                tl.destroy(-libc::EIO, now_ns());
++                tl.value()
++            });
++        }
++    }
++
+     /// CMD_SYNC_TIMELINE_INC. None once no fence or device file holds the timeline.
+     pub fn inc(&self, n: u32) -> Option<u64> {
+@@ -819,10 +856,25 @@
+         // to signal while the guest installs the fd and receives the result.
+         let Ok(_submit) = self.submit.lock() else { return err(libc::EIO) };
+-        let seqno = match self.tl.st.lock() {
++        // Mesa creates an exportable binary semaphore's sync_file before
++        // the submit and explicitly signals that fd after vkQueueWaitIdle.
++        // It is not a VkFence. A separate timeline prevents an unrelated
++        // wait (or reverse submit order) from completing the wrong fd.
++        let host = match self.gfx.host.lock() {
++            Ok(host) => host.clone(),
++            Err(_) => return err(libc::EIO),
++        };
++        let target = info.target(host.vk_semaphore_tag());
++        let explicit = target == SyncTarget::VulkanSignal;
++        let tl = match target {
++            SyncTarget::Timeline => self.tl.clone(),
++            _ => self.gfx.new_timeline(),
++        };
++        let seqno = match tl.st.lock() {
+             Ok(st) => st.tl.last_point().saturating_add(1),
+             Err(_) => return err(libc::EIO),
+         };
+-        let file = SyncFile::new(vec![(self.tl.clone(), seqno)], [0; 32]);
+-        let fd = match self.gfx.install_sync(call, &file) {
++        let file = SyncFile::new(vec![(tl.clone(), seqno)], [0; 32]);
++        let signal = explicit.then(|| tl.clone());
++        let fd = match self.gfx.install_sync(call, &file, signal) {
+             Ok(fd) => fd,
+             Err(errno) => return errno,
+@@ -835,5 +887,5 @@
+         // A failed ioctl gets no host callback. Only commit a point on success.
+         {
+-            let Ok(mut st) = self.tl.st.lock() else {
++            let Ok(mut st) = tl.st.lock() else {
+                 let _ = call.close_guest_fd(fd);
+                 return err(libc::EIO);
+@@ -845,6 +897,7 @@
+         }
+         file.arm();
+-        let host = self.gfx.host.lock().expect("sync host").clone();
+-        host.trigger_wait(info.glsync, info.syncthread, TimelineRef(Arc::downgrade(&self.tl)));
++        if !explicit {
++            host.trigger_wait(info.glsync, info.syncthread, TimelineRef(Arc::downgrade(&tl)));
++        }
+         0
+     }
+@@ -963,5 +1016,5 @@
+             .collect();
+         let file = SyncFile::new(fences, name32(&data.name));
+-        let fd = match gfx.install_sync(call, &file) {
++        let fd = match gfx.install_sync(call, &file, None) {
+             Ok(fd) => fd,
+             Err(errno) => return errno,
+@@ -979,4 +1032,6 @@
+ /// The guest fd's file, as an open file of the sync_file node.
+ struct SyncFd {
++    // Only the original semaphore fd and its dups can signal. Merges are read-only.
++    signal: Option<Arc<TimelineObj>>,
+     gfx: Arc<Gfx>,
+     file: Arc<SyncFile>,
+@@ -990,4 +1045,11 @@
+     fn ioctl(&self, _of: &OpenFile, call: &Call, cmd: u64, arg: u64) -> i64 {
+         match cmd32(cmd) {
++            SYNC_SIGNAL if arg == 0 => {
++                let Some(tl) = &self.signal else { return err(libc::ENOTTY) };
++                tl.inc(1);
++                static FIRST: std::sync::Once = std::sync::Once::new();
++                FIRST.call_once(|| eprintln!("appos-kernel: goldfish_sync Vulkan SIGNAL received"));
++                0
++            }
+             SYNC_IOC_FILE_INFO => self.file.file_info(call, arg),
+             SYNC_IOC_MERGE => self.file.merge(&self.gfx, call, arg),
+@@ -1095,9 +1157,7 @@
+         let me = self.clone();
+         let sync = move |_flags: u32| -> Result<Arc<dyn File>, i64> {
+-            let context = me.contexts.fetch_add(1, Ordering::Relaxed);
+-            let st = TlState { tl: Timeline::new(), waiters: Vec::new(), works: 0, last_work: (0, 0) };
+             Ok(Arc::new(SyncDevFile {
+                 gfx: me.clone(),
+-                tl: Arc::new(TimelineObj { context, st: Mutex::new(st) }),
++                tl: me.new_timeline(),
+                 submit: Mutex::new(()),
+             }))
+@@ -1186,9 +1246,17 @@
+     }
+
++    fn new_timeline(&self) -> Arc<TimelineObj> {
++        let context = self.contexts.fetch_add(1, Ordering::Relaxed);
++        let st = TlState { tl: Timeline::new(), waiters: Vec::new(), works: 0, last_work: (0, 0) };
++        Arc::new(TimelineObj { context, st: Mutex::new(st) })
++    }
++
+     // Callers arm the file only after publishing the result to guest memory.
+-    fn install_sync(&self, call: &Call, file: &Arc<SyncFile>) -> Result<i32, i64> {
++    fn install_sync(
++        &self, call: &Call, file: &Arc<SyncFile>, signal: Option<Arc<TimelineObj>>,
++    ) -> Result<i32, i64> {
+         let gfx = self.me.upgrade().expect("gfx");
+         let node = *self.sync_node.get().ok_or(err(libc::ENODEV))?;
+-        let fd = SyncFd { gfx, file: file.clone() };
++        let fd = SyncFd { gfx, file: file.clone(), signal };
+         let (guest_fd, _) = self.vfs.install(call, node, libc::O_RDONLY as u32, Arc::new(fd))?;
+         Ok(guest_fd)
