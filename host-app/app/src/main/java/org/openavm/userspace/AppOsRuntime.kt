@@ -8,10 +8,13 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.system.Os
 import android.system.OsConstants
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -407,6 +410,32 @@ internal object AppOsRuntime {
         }
     }
 
+    // Renderer cleanup publishes the sanitized counters even when init is
+    // cancelled. Finish logging while exclusiveSession still owns this run.
+    internal suspend fun <T> withInitDiagnostics(
+        log: File, id: String, summary: () -> String?, init: suspend () -> T,
+    ): T = try {
+        init()
+    } catch (cancelled: CancellationException) {
+        try {
+            withContext(NonCancellable + Dispatchers.IO) {
+                // Dispatch back to the UI can be cancelled after a normal
+                // terminal record has already been committed on the IO thread.
+                val pending = log.bufferedReader().use { reader ->
+                    reader.readLine()?.startsWith("run=$id build=") == true &&
+                        reader.lineSequence().none { it.startsWith("run=$id stage=init ") }
+                }
+                if (pending) {
+                    val counters = summary()?.let { "\nrun=$id $it" }.orEmpty()
+                    log.appendText("run=$id stage=init valid=false reason=CANCELLED$counters stop=CANCELLED\n")
+                }
+            }
+        } catch (failure: Exception) {
+            if (failure !== cancelled) cancelled.addSuppressed(failure)
+        }
+        throw cancelled
+    }
+
     /** Only the pinned image and fixed diagnostic entries, never arbitrary Guest binaries. */
     suspend fun run(
         context: Context,
@@ -447,7 +476,7 @@ internal object AppOsRuntime {
         var status = ""
         fun progress(message: String) = update(UserspaceState(running = true, progress = message, nativeStatus = status))
         progress("正在核对原生运行环境…")
-        val root = withContext(Dispatchers.IO) {
+        val (root, log) = withContext(Dispatchers.IO) {
             check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) { "此版加载器仅支持 4 KiB 页" }
             val base = context.dataDir.canonicalFile
             if (desktop != null) {
@@ -471,9 +500,14 @@ internal object AppOsRuntime {
                 check(StatFs(store.path).availableBytes >= 5L * 1024 * 1024 * 1024) { "原生镜像准备需要 5 GiB 可用空间" }
             }
             val slot = if (source is AppOsSource.Ota) "ota" else "gsi"
-            context.cacheDir.resolve("appos.log").writeText("run=$id build=$BUILD slot=$slot\n")
-            base
+            val file = context.cacheDir.resolve("appos.log")
+            file.writeText("run=$id build=$BUILD slot=$slot\n")
+            base to file
         }
+        fun frameReport() = gfxSummary ?: if (desktop != null) null else
+            "preview delivered=$delivered stream=$streamed fallback=${delivered - streamed}" +
+                " bufferQueue=$queued streamBitmap=${streamed - queued}" +
+                " shared=$shared socketPixelsBytes=${(streamed - shared).toLong() * screen.width * screen.height * 4}"
         val binaries = context.applicationInfo.nativeLibraryDir
         val loader = listOf("$binaries/libapposexec.so", "$binaries/libapposloader.so")
         suspend fun call(stage: String, argv: List<String>, timeout: Long, verify: (GuestOutput) -> Boolean) =
@@ -535,20 +569,16 @@ internal object AppOsRuntime {
                     it.startsWith("appos-kernel: first stage:") || it.startsWith("appos-unpack:")
                 }
                     ?.take(180)?.replace(Regex("[^A-Za-z0-9_ .:/-]"), "_") else null
-                context.cacheDir.resolve("appos.log").appendText(
+                if (stage == "init") currentCoroutineContext().ensureActive()
+                log.appendText(
                     "run=$id stage=$stage exit=${result.exitCode} timeout=${result.timedOut} ms=$elapsed valid=$valid" +
                         " stdout=${result.output.length} stderr=${result.stderr.length} pipeIncomplete=${result.pipeIncomplete}" +
                         (reason?.let { " reason=$it" } ?: "") + "\n"
                 )
                 if (stage == "init") {
-                    context.cacheDir.resolve("appos.log").appendText(
-                        (gfxSummary?.let { "run=$id $it" } ?: ("run=$id preview delivered=$delivered stream=$streamed fallback=${delivered - streamed}" +
-                            " bufferQueue=$queued streamBitmap=${streamed - queued}" +
-                            " shared=$shared socketPixelsBytes=${(streamed - shared).toLong() * screen.width * screen.height * 4}")) +
-                            " stop=${end?.name ?: "PROCESS_EXIT"}\n"
-                    )
+                    log.appendText("run=$id${frameReport()?.let { " $it" }.orEmpty()} stop=${end?.name ?: "PROCESS_EXIT"}\n")
                     for (event in displayEvents(result.stderr, id)) {
-                        context.cacheDir.resolve("appos.log").appendText("run=$id $event\n")
+                        log.appendText("run=$id $event\n")
                     }
                 }
                 check(valid || stage == "init") { "原生引擎在 $stage 阶段停止，退出码 ${result.exitCode}" +
@@ -575,8 +605,10 @@ internal object AppOsRuntime {
             30_000L, ::checkedInitLibraries)
         status += "。已解析 init 的 26 个依赖库"
         progress("正在启动原版 init 并核对 Guest 策略…")
-        val init = call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE) {
-            it.clean() && bootStep(it.stderr) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
+        val init = withInitDiagnostics(log, id, ::frameReport) {
+            call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE) {
+                it.clean() && bootStep(it.stderr) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
+            }
         }
         val stop = buildString {
             if (init.stderr.contains("] init: critical process 'keystore2' exited 4 times before boot completed")) {

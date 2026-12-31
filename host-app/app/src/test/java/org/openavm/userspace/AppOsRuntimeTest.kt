@@ -1,11 +1,77 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.userspace
 
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class AppOsRuntimeTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    @Test fun cancelledInitRetainsOnlyTheFinalRendererCounters() = runBlocking {
+        val log = folder.newFile()
+        val prior = "run=a build=test slot=gsi\nrun=a stage=boot-link valid=true\n"
+        log.writeText(prior)
+        var summary: String? = null
+        val session = launch(start = CoroutineStart.UNDISPATCHED) {
+            AppOsRuntime.exclusiveSession {
+                AppOsRuntime.withInitDiagnostics(log, "a", { summary }) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        summary = "gpu hz=144 posted=true native_swaps=203"
+                    }
+                }
+            }
+        }
+        session.cancelAndJoin()
+        assertTrue(session.isCancelled)
+        assertTrue(AppOsRuntime.exclusiveSession { true })
+        assertEquals(prior + "run=a stage=init valid=false reason=CANCELLED\n" +
+            "run=a gpu hz=144 posted=true native_swaps=203 stop=CANCELLED\n", log.readText())
+    }
+
+    @Test fun cancellationNeverDuplicatesAnOutcomeOrChangesTheNextRun() = runBlocking {
+        val log = folder.newFile()
+        val prior = "run=a build=test slot=gsi\n"
+        val cancelled = CancellationException("private diagnostic")
+        suspend fun cancelInit() {
+            val failure = runCatching {
+                AppOsRuntime.withInitDiagnostics(log, "a", { null }) { throw cancelled }
+            }.exceptionOrNull()
+            assertSame(cancelled, failure)
+        }
+        log.writeText(prior)
+        repeat(2) { cancelInit() }
+        assertEquals(prior + "run=a stage=init valid=false reason=CANCELLED stop=CANCELLED\n", log.readText())
+        for (existing in listOf(prior + "run=a stage=init exit=0 valid=true\n", "run=ab build=test slot=ota\n")) {
+            log.writeText(existing)
+            cancelInit()
+            assertEquals(existing, log.readText())
+        }
+    }
+
+    @Test fun logFailureCannotReplaceCancellation() = runBlocking {
+        val log = folder.newFolder()
+        val cancelled = CancellationException()
+        val failure = runCatching {
+            AppOsRuntime.withInitDiagnostics(log, "a", { null }) { throw cancelled }
+        }.exceptionOrNull()
+        assertSame(cancelled, failure)
+        assertTrue(cancelled.suppressed.any { it is IOException })
+    }
+
     @Test fun everyStageUsesTheSameSlotAndOnlyStoreSeesPreparationIdentity() {
         val ota = AppOsSource.Ota("e2e27012-d6cc-4013-b6fc-47213de2167b")
         assertTrue(ota.image == "no_backup/ota-images/ready/system.img")
