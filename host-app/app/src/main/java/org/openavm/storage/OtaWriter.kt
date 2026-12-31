@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.storage
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -8,7 +9,12 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import org.tukaani.xz.BasicArrayCache
+import org.tukaani.xz.MemoryLimitException
 
 private const val BUFFER = 256 * 1024
 
@@ -16,7 +22,33 @@ internal fun checkRomCancellation() {
     if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
 }
 
-private data class Replacement(val name: String, val op: OtaOperation)
+private const val PAIR_LIMIT = 2 * 1024 * 1024
+
+private data class Replacement(val name: String, val op: OtaOperation, val bytes: Long) {
+    val canPair get() = op.type == "REPLACE_XZ" && op.dataLength <= PAIR_LIMIT && bytes <= PAIR_LIMIT
+}
+
+// One extra XZ stream at most. Only the caller ever accesses SAF or writes a file,
+// including when the coroutine is cancelled in the middle of a decode.
+private class XzScratch {
+    val packed = ByteArray(PAIR_LIMIT)
+    val output = ByteArrayOutputStream(PAIR_LIMIT)
+    private val chunk = ByteArray(BUFFER)
+    private val cache = BasicArrayCache()
+
+    fun unpack(job: Replacement): Boolean {
+        output.reset()
+        val length = job.op.dataLength
+        return try {
+            decodeOtaOperation(job.op.type, packed.inputStream(0, length.toInt()), length, job.bytes,
+                output, chunk, cache, xzLimitKiB = 8192)
+            true
+        } catch (_: MemoryLimitException) {
+            // Retry only oversized dictionaries with the original serial budget.
+            false
+        }
+    }
+}
 
 /** Iterate in encoded order, even if the write addresses go backwards. */
 private class ExtentSink(
@@ -46,14 +78,19 @@ private class ExtentSink(
 }
 
 internal sealed interface OtaProgress {
-    data class Writing(val name: String, val mebibytes: Long) : OtaProgress
-    data class Payload(val percent: Int) : OtaProgress
-    data class Verifying(val name: String) : OtaProgress
+    val percent: Int? get() = null
+    data class Writing(val name: String, override val percent: Int) : OtaProgress
+    data class Payload(override val percent: Int) : OtaProgress
+    data class Verifying(val name: String, override val percent: Int) : OtaProgress
+    data object Scanning : OtaProgress
 }
 
 /** Called with a freshly validated manifest and an empty private directory. */
 internal class OtaWriter(
     private val directory: File, private val progress: (OtaProgress) -> Unit,
+    private val pairXz: Boolean = Runtime.getRuntime().run {
+        availableProcessors() >= 2 && maxMemory() - (totalMemory() - freeMemory()) >= (128L shl 20)
+    },
 ) {
     private val chunk = ByteArray(BUFFER)
     // A single OTA can contain thousands of independent XZ streams. Reuse
@@ -72,7 +109,6 @@ internal class OtaWriter(
         val selection = manifest.extraction
         val parts = selection.partitions.map { id -> manifest.plan.first { it.name == id } }
         require(parts.firstOrNull()?.name == "system") { "缺少有效的 system 分区" }
-        val total = selection.bytes
         val required = requireNotNull(selection.requiredBytes) { "所选系统分区超过 32 GiB" }
         require(availableBytes >= required) { "空间不足，提取后需保留 1 GiB" }
         val jobs = mutableListOf<Replacement>()
@@ -82,7 +118,8 @@ internal class OtaWriter(
             for (op in part.operations) {
                 when (op.type) {
                     "ZERO" -> Unit // Fresh, zero-filled files; the final digest covers all holes.
-                    "REPLACE", "REPLACE_XZ", "REPLACE_BZ" -> jobs.add(Replacement(part.name, op))
+                    "REPLACE", "REPLACE_XZ", "REPLACE_BZ" ->
+                        jobs.add(Replacement(part.name, op, op.targets.sumOf { it.blockCount } * block))
                     else -> throw IllegalArgumentException("${part.name} 包含暂不支持的操作 ${op.type}")
                 }
             }
@@ -98,14 +135,22 @@ internal class OtaWriter(
             check(file.createNewFile())
             RandomAccessFile(file, "rw").use { it.setLength(part.size) }
         }
+        replace(jobs, body, block)
+        return parts
+    }
+
+    private fun replace(jobs: List<Replacement>, body: InputStream, block: Long) {
+        // Sparse ZERO extents need no writes. They are covered by the final verification.
+        val total = jobs.sumOf { it.bytes }
         var cursor = 0L
         var completed = 0L
         var previous = -1
-        for ((name, op) in jobs) {
+        fun read(job: Replacement, consume: (InputStream) -> Unit) {
+            val (name, op) = job
             checkRomCancellation()
             val percent = (completed * 100 / total).toInt()
             if (percent != previous) {
-                progress(OtaProgress.Writing(name, completed shr 20))
+                progress(OtaProgress.Writing(name, percent))
                 previous = percent
             }
             // Consume gaps so CRC and FILE_HASH also cover skipped partitions.
@@ -115,38 +160,78 @@ internal class OtaWriter(
                 require(n > 0) { "OTA 分区数据被截断" }
                 cursor += n
             }
-            val maxBytes = op.targets.sumOf { it.blockCount } * block
             val hashed = DigestInputStream(body, MessageDigest.getInstance("SHA-256"))
-            RandomAccessFile(directory.resolve("$name.img"), "rw").use { target ->
-                val sink = ExtentSink(target, op.targets, block)
-                val n = decodeOtaOperation(op.type, hashed, op.dataLength, maxBytes, sink, chunk, xzCache)
-                require(n > maxBytes - block) { "$name 解压后缺少完整目标块" }
-            }
+            consume(hashed)
             op.dataHash?.let {
                 require(MessageDigest.isEqual(hashed.messageDigest.digest(), it)) { "$name 操作数据摘要不符" }
             }
             cursor += op.dataLength
-            completed += maxBytes
         }
-        return parts
+
+        fun write(job: Replacement, input: InputStream, decoded: ByteArrayOutputStream? = null) {
+            checkRomCancellation()
+            val (name, op, size) = job
+            RandomAccessFile(directory.resolve("$name.img"), "rw").use { target ->
+                val sink = ExtentSink(target, op.targets, block)
+                val n = if (decoded != null) {
+                    decoded.writeTo(sink)
+                    decoded.size().toLong()
+                } else {
+                    decodeOtaOperation(op.type, input, op.dataLength, size, sink, chunk, xzCache)
+                }
+                require(n > size - block) { "$name 解压后缺少完整目标块" }
+            }
+            completed += size
+        }
+
+        val scratch by lazy(LazyThreadSafetyMode.NONE) { XzScratch() }
+        var index = 0
+        while (index < jobs.size) {
+            val job = jobs[index++]
+            if (!pairXz || !job.canPair || jobs.getOrNull(index)?.canPair != true) {
+                read(job) { write(job, it) }
+                continue
+            }
+            val next = jobs[index++]
+            val length = job.op.dataLength.toInt()
+            read(job) { require(it.readNBytes(scratch.packed, 0, length) == length) { "OTA 分区数据被截断" } }
+            // The manifest already proved disjoint targets. Consume in encoded order,
+            // commit the second block while the first decodes in memory.
+            val ready = runBlocking {
+                val first = async(Dispatchers.Default) { runInterruptible { scratch.unpack(job) } }
+                read(next) { write(next, it) }
+                first.await()
+            }
+            write(job, scratch.packed.inputStream(0, length), if (ready) scratch.output else null)
+        }
+        if (jobs.isNotEmpty()) progress(OtaProgress.Writing(jobs.last().name, 100))
     }
 
     fun verify(parts: List<OtaPartition>) {
+        val total = parts.sumOf { it.size }
+        var checked = 0L
         for (part in parts) {
             checkRomCancellation()
-            progress(OtaProgress.Verifying(part.name))
+            var previous = -1
             val file = directory.resolve("${part.name}.img")
             require(file.length() == part.size) { "${part.name} 目标分区长度不符" }
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { stream ->
                 while (true) {
                     checkRomCancellation()
+                    val percent = (checked * 100 / total).toInt()
+                    if (percent != previous && percent < 100) {
+                        progress(OtaProgress.Verifying(part.name, percent))
+                        previous = percent
+                    }
                     val n = stream.read(chunk)
                     if (n < 0) break
                     digest.update(chunk, 0, n)
+                    checked += n
                 }
             }
             require(MessageDigest.isEqual(digest.digest(), part.hash)) { "${part.name} 目标分区摘要不符" }
         }
+        if (parts.isNotEmpty()) progress(OtaProgress.Verifying(parts.last().name, 100))
     }
 }

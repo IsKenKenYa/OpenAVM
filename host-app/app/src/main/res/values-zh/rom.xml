@@ -63,11 +63,11 @@
     <string name="rom_remove_title">移除已提取的分区？</string>
     <string name="rom_remove_body">将删除 %1$s，共 %2$s。原卡刷包、现有 GSI 和虚拟机数据均保留。</string>
     <string name="rom_remove_confirm">确认移除</string>
-    <string name="rom_writing_partition">提取 %1$s · %2$d MiB</string>
-    <string name="rom_check_partition">校验 %1$s.img…</string>
+    <string name="rom_writing_partition">提取分区 · %1$s · %2$d%%</string>
+    <string name="rom_check_partition">校验分区 · %1$s · %2$d%%</string>
     <string name="rom_audit_temporary">临时检查分区</string>
     <string name="rom_audit_temporary_help">检查后释放，保留原系统</string>
-    <string name="rom_audit_reserve">最低要求，扫描另占最多 16 GiB</string>
+    <string name="rom_audit_reserve">最低要求 · 扫描最多 16 GiB</string>
     <string name="rom_temp_released">临时分区已释放</string>
     <string name="rom_audit_title">系统文件</string>
     <string name="rom_audit_platform">API %1$d · %2$d 项</string>

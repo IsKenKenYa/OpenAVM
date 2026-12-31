@@ -31,7 +31,7 @@ import androidx.compose.material3.toShape
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -70,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openavm.BuildConfig
 import org.openavm.R
+import org.openavm.storage.OtaProgress
 import org.openavm.storage.PartitionAudit
 import org.openavm.storage.PreparedRom
 import org.openavm.storage.RomPackageReport
@@ -116,6 +117,8 @@ internal class RomPanelState(
         private set
     var status by mutableStateOf("")
         private set
+    var phase by mutableStateOf<OtaProgress?>(null)
+        private set
     var cancelText by mutableStateOf<String?>(null)
         private set
     private var job: Job? = null
@@ -140,7 +143,7 @@ internal class RomPanelState(
 
     fun inspect(uri: Uri, full: Boolean) = start(RomAction.CHECK) {
         val progress: ((Int) -> Unit)? = if (full) {
-            { percent -> status = context.getString(R.string.rom_verifying, percent) }
+            { percent -> phase = OtaProgress.Payload(percent) }
         } else null
         selected = uri to inspectRomDocument(context, uri, progress)
         status = ""
@@ -151,7 +154,7 @@ internal class RomPanelState(
         if (!checked.fullSystemCandidate || checked.manifest.extraction.requiredBytes == null ||
             prepared != null || storageError) return
         start(RomAction.EXTRACT) {
-            prepared = prepareRomDocument(context, uri, checked) { status = it }
+            prepared = prepareRomDocument(context, uri, checked) { phase = it }
             clearSelection()
         }
     }
@@ -169,7 +172,7 @@ internal class RomPanelState(
         if (!checked.canAuditIndependently || checked.manifest.extraction.auditRequiredBytes() == null ||
             storageError || !BuildConfig.DEBUG || !BuildConfig.APPOS_RUNTIME) return
         start(RomAction.AUDIT) {
-            val (verified, result) = auditRomDocument(context, uri, checked) { status = it }
+            val (verified, result) = auditRomDocument(context, uri, checked) { phase = it }
             selected = uri to verified
             status = context.getString(R.string.rom_temp_released)
             auditResult = result
@@ -222,6 +225,7 @@ internal class RomPanelState(
                         if (action == RomAction.EXTRACT && prepared != null && !storageError) clearSelection()
                     }
                 } finally {
+                    phase = null
                     cancelText = null
                     busy.value = false
                     job = null
@@ -389,8 +393,19 @@ internal fun RomPackagePanel(
                 Text(stringResource(R.string.rom_verify), Modifier.weight(1f), style = type.bodyMedium)
                 Switch(checked = verify, onCheckedChange = null, enabled = !busy)
             }
-            if (state.cancelText != null) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
-            if (state.status.isNotBlank()) Text(state.status, style = type.bodySmall, color = colors.onSurfaceVariant)
+            // Large packages can spend minutes here. Only redraw on real byte progress.
+            val phase = state.phase
+            phase?.percent?.let { percent ->
+                LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+            }
+            val status = when (phase) {
+                is OtaProgress.Writing -> stringResource(R.string.rom_writing_partition, phase.name, phase.percent)
+                is OtaProgress.Payload -> stringResource(R.string.rom_verifying, phase.percent)
+                is OtaProgress.Verifying -> stringResource(R.string.rom_check_partition, phase.name, phase.percent)
+                OtaProgress.Scanning -> stringResource(R.string.rom_auditing)
+                null -> state.status
+            }
+            if (status.isNotBlank()) Text(status, style = type.bodySmall, color = colors.onSurfaceVariant)
             state.cancelText?.let { label ->
                 OutlinedButton(onClick = state::cancel, shapes = ButtonDefaults.shapes()) { Text(label) }
             }

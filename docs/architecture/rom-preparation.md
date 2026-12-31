@@ -9,11 +9,19 @@
 
 - 通过 [SAF](../../host-app/app/src/main/java/org/openavm/storage/RomPackage.kt) 取得只读文档描述符，不申请持久授权。提取时重新打开同一 URI，复核头和清单的 SHA-256、属性及机型标识。检查过全文时再比对先前计算的 payload 摘要。
 - [提取器](../../host-app/app/src/main/java/org/openavm/storage/OtaWriter.kt) 按数据偏移依次读取，保留每个操作的原始目标块顺序。跳过的分区数据仍计入 payload 校验。不使用 ZIP 内的路径写盘。仅提取存在且有内容的 system、system_ext、product、vendor、odm、mi_ext。不会提取 boot、刷写固件、挂载宿主分区或执行包内脚本。
-- 接受 REPLACE、REPLACE_XZ、REPLACE_BZ 和 ZERO。按目标块限制解压输出，最多允许最后一块有零填充。XZ 单流限制 80 MiB 解码内存。每个目标分区都必须提供 SHA-256。操作哈希和 FILE_HASH 在声明时核对，ZIP 另查 payload 的 CRC。包内摘要不能认证厂商身份，尚无签名链或 AVB 验证。
+- 接受 REPLACE、REPLACE_XZ、REPLACE_BZ 和 ZERO。按目标块限制解压输出，最多允许最后一块有零填充。XZ 主解码器限制 80 MiB。每个目标分区都必须提供 SHA-256。操作哈希和 FILE_HASH 在声明时核对，ZIP 另查 payload 的 CRC。包内摘要不能认证厂商身份，尚无签名链或 AVB 验证。
 - 只支持根目录未再次压缩的 payload.bin。文件上限 128 GiB，清单上限 16 MiB，目标分区合计最多 32 GiB。永久提取要求另留 1 GiB。拒绝需旧镜像的增量包、目标块重叠、缺失或越界，以及需额外生成校验树或纠错数据的分区。
 - 部分更新不能保存或启动。仅对明确标记为部分更新、minor 为 7–9、无源分区或快照合并依赖、所选分区可独立完整重建的包开放临时检查。要求包含 system，逐项验证目标摘要和块覆盖。旧版本依赖、清除数据、降级或回滚标记会阻止临时检查。详见 [AOSP 清单定义](https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto) 和[本地判定](../../host-app/app/src/main/java/org/openavm/storage/OtaManifest.kt)。
-- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，仅永久提取在全部校验成功后在同一文件系统原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
+- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，永久提取通过全部校验后，才在同一文件系统内原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
 - 重启时检查目录、普通文件、分区长度和回执以恢复清单。额外文件、符号链接或缺失的分区均会阻止使用。回执只用于识别候选，不能替代启动前的完整校验。
+
+## 解码与进度
+
+沿用 XZ for Java 的单流校验和字典缓存。至少两个可用处理器、虚拟机堆剩余预算至少 128 MiB 时，可并行解码相邻的两个小型 REPLACE_XZ 操作。每个操作的压缩和输出长度均不超过 2 MiB。额外解码器的内存限制为 8 MiB，使用独立的输入、输出及复制缓冲区。字典超出额外解码器预算时，交回主解码器串行处理。其他错误仍使整个操作失败。只有主任务读取 SAF 和写入临时文件。
+
+进度条按阶段更新。提取按需写入的目标块计数，跳过 ZERO 空洞。校验按实际字节计数，包含全部空洞。系统文件扫描没有预估百分比。
+
+V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组 16 个 XZ 操作，每轮写出 32 MiB，顺序为 ABBAABBA，剔除首轮 A 和 B 后各取三次中位数。写入阶段耗时从 2,345 ms 降到 1,247 ms，连同校验从 2,376 ms 降到 1,277 ms。八轮输出摘要全部匹配。该测试只覆盖这组数据，未计入 SAF 选取、完整 ROM 扫描或 Guest 运行开销。
 
 ## 选择独立实例
 

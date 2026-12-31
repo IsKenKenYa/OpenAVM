@@ -27,6 +27,7 @@ internal fun decodeOtaOperation(
     output: OutputStream,
     buffer: ByteArray = ByteArray(COPY_BUFFER_BYTES),
     xzCache: ArrayCache = ArrayCache.getDefaultCache(),
+    xzLimitKiB: Int = XZ_MEMORY_KIB,
 ): Long {
     require(packedBytes > 0 && maxOutputBytes > 0 && buffer.isNotEmpty()) { "OTA 更新操作长度异常" }
     checkInterruption()
@@ -43,7 +44,10 @@ internal fun decodeOtaOperation(
             require(packedBytes <= maxOutputBytes) { "OTA 原始数据超过目标范围" }
             source
         }
-        "REPLACE_XZ" -> SingleXZInputStream(source, XZ_MEMORY_KIB, xzCache)
+        "REPLACE_XZ" -> {
+            require(xzLimitKiB in 1..XZ_MEMORY_KIB)
+            SingleXZInputStream(source, xzLimitKiB, xzCache)
+        }
         "REPLACE_BZ" -> BZip2CompressorInputStream(source, false)
         else -> throw IllegalArgumentException("不支持的 OTA 替换操作")
     }

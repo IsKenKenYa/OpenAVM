@@ -73,13 +73,21 @@ class PreparedRomTest {
         return out.toByteArray()
     }
 
-    private fun data(error: String = ""): ByteArray {
+    private fun data(error: String = "", pairXz: Boolean = false): ByteArray {
         val xz = ByteArrayOutputStream().apply {
             XZOutputStream(this, LZMA2Options(1)).use { it.write(first + second) }
         }.toByteArray()
-        val bz = ByteArrayOutputStream().apply {
-            BZip2CompressorOutputStream(this).use { it.write(first) }
+        val product = ByteArrayOutputStream().apply {
+            if (pairXz) {
+                val options = LZMA2Options(0)
+                if (error == "large-dictionary") options.dictSize = 8 * 1024 * 1024
+                XZOutputStream(this, options).use { it.write(first) }
+            } else {
+                BZip2CompressorOutputStream(this).use { it.write(first) }
+            }
         }.toByteArray()
+        if (error == "bad-first-stream") product[0] = 0
+        if (error == "bad-second-stream") xz[0] = 0
         fun op(type: Int, offset: Int, data: ByteArray, vararg blocks: Int) = proto {
             writeEnum(1, type)
             writeUInt64(2, offset.toLong())
@@ -100,15 +108,15 @@ class PreparedRomTest {
         }
         val manifest = proto {
             writeByteArray(13, part("system", second + zero + first,
-                op(8, bz.size + first.size, xz, 2, 0), op(6, 0, byteArrayOf(), 1)))
-            writeByteArray(13, part("boot", first, op(0, bz.size, first, 0)))
-            writeByteArray(13, part("product", first, op(1, 0, bz, 0)))
+                op(8, product.size + first.size, xz, 2, 0), op(6, 0, byteArrayOf(), 1)))
+            writeByteArray(13, part("boot", first, op(0, product.size, first, 0)))
+            writeByteArray(13, part("product", first, op(if (pairXz) 8 else 1, 0, product, 0)))
             if (error == "delta" || error == "self-contained") writeUInt32(12, 7)
             if (error == "partial" || error == "self-contained") writeBool(16, true)
         }
         val header = ByteBuffer.allocate(24)
             .putInt(0x43724155).putLong(2).putLong(manifest.size.toLong()).putInt(3).array()
-        return header + manifest + byteArrayOf(2, 3, 4) + bz + first + xz + byteArrayOf(0, 5, 6)
+        return header + manifest + byteArrayOf(2, 3, 4) + product + first + xz + byteArrayOf(0, 5, 6)
     }
 
     private fun archive(bytes: ByteArray, digest: ByteArray = sha(bytes)): File = temp.newFile().apply {
@@ -230,6 +238,56 @@ class PreparedRomTest {
             assertNull(store.current())
             assertTrue(source.isFile)
         }
+    }
+
+    @Test(timeout = 30000) fun pairedXzMatchesSerialAcrossSkippedDataAndLargerDictionaries() {
+        for (mode in listOf("", "large-dictionary")) {
+            val file = archive(data(mode, pairXz = true))
+            for (parallel in listOf(false, true)) {
+                val dir = temp.newFolder()
+                val writer = OtaWriter(dir, {}, pairXz = parallel)
+                val result = readRomPackage(file, {}) { report, body ->
+                    writer.verify(writer.write(report, body, Long.MAX_VALUE))
+                }
+                assertTrue(result.checkedPayloadHash)
+                assertArrayEquals(second + zero + first, dir.resolve("system.img").readBytes())
+                assertArrayEquals(first, dir.resolve("product.img").readBytes())
+                assertFalse(dir.resolve("boot.img").exists())
+            }
+        }
+    }
+
+    @Test(timeout = 10000) fun pairedXzRejectsMalformedStreamsInEitherPositionAndBadPackedHashes() {
+        for (mode in listOf("bad-first-stream", "bad-second-stream", "operation")) {
+            val file = archive(data(mode, pairXz = true))
+            val writer = OtaWriter(temp.newFolder(), {}, pairXz = true)
+            val reason = if (mode == "operation") IllegalArgumentException::class.java else java.io.IOException::class.java
+            assertThrows(reason) {
+                readRomPackage(file, {}) { report, body -> writer.write(report, body, Long.MAX_VALUE) }
+            }
+        }
+    }
+
+    @Test fun progressUsesWrittenBlocksThenChecksEveryByteIncludingSparseZeros() {
+        val file = archive(data())
+        val events = mutableListOf<OtaProgress>()
+        store.prepare(file, inspectRomPackage(file)) { events.add(it) }
+        assertEquals(listOf(0, 33, 100), events.filterIsInstance<OtaProgress.Writing>().map { it.percent })
+        assertEquals(100, events.filterIsInstance<OtaProgress.Payload>().last().percent)
+        assertEquals(
+            listOf("system" to 0, "system" to 75, "product" to 75, "product" to 100),
+            events.filterIsInstance<OtaProgress.Verifying>().map { it.name to it.percent },
+        )
+    }
+
+    @Test fun aBadDigestNeverReportsVerificationComplete() {
+        val file = archive(data("partition"))
+        val events = mutableListOf<OtaProgress>()
+        assertThrows(IllegalArgumentException::class.java) {
+            store.prepare(file, inspectRomPackage(file)) { events.add(it) }
+        }
+        assertFalse(events.any { it is OtaProgress.Verifying && it.percent == 100 })
+        assertNull(store.current())
     }
 
     @Test fun invalidDigestAndSourceDependenciesRollBackEveryImage() {

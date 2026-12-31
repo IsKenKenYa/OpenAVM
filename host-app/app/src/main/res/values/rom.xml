@@ -63,11 +63,11 @@
     <string name="rom_remove_title">Remove extracted partitions?</string>
     <string name="rom_remove_body">This deletes %1$s (%2$s total). The original ROM package, existing GSI and VM data will be kept.</string>
     <string name="rom_remove_confirm">Remove</string>
-    <string name="rom_writing_partition">Extracting %1$s · %2$d MiB</string>
-    <string name="rom_check_partition">Verifying %1$s.img…</string>
+    <string name="rom_writing_partition">Extracting · %1$s · %2$d%%</string>
+    <string name="rom_check_partition">Verifying images · %1$s · %2$d%%</string>
     <string name="rom_audit_temporary">Check without saving</string>
     <string name="rom_audit_temporary_help">Removes temporary images after checking</string>
-    <string name="rom_audit_reserve">Minimum · scan uses up to 16 GiB more</string>
+    <string name="rom_audit_reserve">Minimum · scan uses up to 16 GiB</string>
     <string name="rom_temp_released">Temporary partitions removed</string>
     <string name="rom_audit_title">System files</string>
     <string name="rom_audit_platform">API %1$d · %2$d entries</string>

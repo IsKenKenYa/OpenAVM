@@ -14,7 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
-import org.openavm.R
 import org.openavm.nativebridge.ImageInspectModel
 import org.openavm.nativebridge.NativeEnvelopeParser
 import org.openavm.nativebridge.OpenAvmNativeBridge
@@ -57,16 +56,10 @@ internal suspend fun currentPreparedRom(context: Context, withHeaders: Boolean =
         context.romStore().current(if (withHeaders) ::inspectHeader else null)
     }
 
-internal fun Context.romProgress(event: OtaProgress): String = when (event) {
-    is OtaProgress.Payload -> getString(R.string.rom_verifying, event.percent)
-    is OtaProgress.Writing -> getString(R.string.rom_writing_partition, event.name, event.mebibytes)
-    is OtaProgress.Verifying -> getString(R.string.rom_check_partition, event.name)
-}
-
 internal suspend fun prepareRomDocument(
-    context: Context, uri: Uri, checked: RomPackageReport, progress: (String) -> Unit,
+    context: Context, uri: Uri, checked: RomPackageReport, progress: (OtaProgress) -> Unit,
 ): PreparedRom = withRomDocument(context, uri) { file ->
-    context.romStore().prepare(file, checked) { progress(context.romProgress(it)) }
+    context.romStore().prepare(file, checked, progress)
 }
 
 internal suspend fun discardPreparedRom(context: Context, expectedId: String) =

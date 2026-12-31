@@ -12,7 +12,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.openavm.BuildConfig
-import org.openavm.R
 import org.openavm.userspace.GuestOutput
 import org.openavm.userspace.collectGuestOutput
 
@@ -63,14 +62,14 @@ internal suspend fun auditPreparedRom(context: Context, expectedId: String): Par
     }
 
 internal suspend fun auditRomDocument(
-    context: Context, uri: Uri, checked: RomPackageReport, progress: (String) -> Unit,
+    context: Context, uri: Uri, checked: RomPackageReport, progress: (OtaProgress) -> Unit,
 ): Pair<RomPackageReport, PartitionAudit> = withContext(Dispatchers.IO) {
     val scan = partitionScanner(context, staged = true)
     context.romStore().auditDocument(
-        checked, { progress(context.romProgress(it)) },
+        checked, progress,
         open = { read -> withRomDocument(context, uri, read) },
         scan = { saved, limit ->
-            progress(context.getString(R.string.rom_auditing))
+            progress(OtaProgress.Scanning)
             // The temporary receipt is removed when this lease ends. Keep the
             // verified payload hash, never a reference to the temporary slot.
             checked.copy(
