@@ -25,15 +25,16 @@
 
 --- a/entry/appos_gfx.cpp
 +++ b/entry/appos_gfx.cpp
-@@ -101,6 +101,7 @@
+@@ -101,6 +101,8 @@
      std::atomic<uint64_t> triggers{0}, incs{0}, unanswered{0}, dma{0}, dmaMiss{0};
      std::atomic<uint64_t> processes{0}, cleanups{0}, orphanCleanups{0}, cbCloses{0}, refused{0}, queries{0};
      std::atomic<uint64_t> composes{0}, composePosts{0}, composePostFails{0}, scanBroken{0};
 +    std::atomic<uint64_t> ahbImports{0}, ahbFallbacks{0};
++    std::atomic<uint64_t> glReadBytes{0}, glRead565{0}, glReadRepacks{0}, glReadUs{0};
      std::atomic<uint64_t> bufferReads{0}, displayReads{0}, readPixels{0};
      std::atomic<uint64_t> swaps{0}, swapFails{0}, surfaceFences{0};
      std::atomic<uint64_t> swapUs{0}, swapLockUs{0};
-@@ -545,6 +546,8 @@
+@@ -545,9 +547,15 @@
          json += buf;
          json += "\"driver\":\"" + escape(s.driver.substr(0, 128)) + "\",";
          json += "\"sync_hz\":" + std::to_string(s.syncHz) + ",";
@@ -42,11 +43,26 @@
          json += "\"buffer_reads\":" + std::to_string(sStats.bufferReads.load()) + ",";
          json += "\"display_reads\":" + std::to_string(sStats.displayReads.load()) + ",";
          json += "\"read_pixels\":" + std::to_string(sStats.readPixels.load()) + ",";
-@@ -737,6 +740,16 @@
++        json += "\"gl_read_bytes\":" + std::to_string(sStats.glReadBytes.load()) + ",";
++        json += "\"gl_read_565\":" + std::to_string(sStats.glRead565.load()) + ",";
++        json += "\"gl_read_repacks\":" + std::to_string(sStats.glReadRepacks.load()) + ",";
++        json += "\"gl_read_us\":" + std::to_string(sStats.glReadUs.load()) + ",";
+         json += "\"native_swaps\":" + std::to_string(sStats.swaps.load()) + ",";
+         json += "\"native_swap_fails\":" + std::to_string(sStats.swapFails.load()) + ",";
+         json += "\"native_swap_us\":" + std::to_string(sStats.swapUs.load()) + ",";
+@@ -737,6 +745,24 @@
          (width == host.height && height == host.width)) sStats.displayReads++;
  }
 
 +// Only the primary, full-size Android desktop uses a shared composition target.
++extern "C" __attribute__((visibility("hidden"))) void openavmGlRead(
++        uint64_t bytes, bool rgb565, bool repack, uint64_t elapsedUs) {
++    sStats.glReadBytes.fetch_add(bytes, std::memory_order_relaxed);
++    sStats.glReadUs.fetch_add(elapsedUs, std::memory_order_relaxed);
++    if (rgb565) sStats.glRead565.fetch_add(1, std::memory_order_relaxed);
++    if (repack) sStats.glReadRepacks.fetch_add(1, std::memory_order_relaxed);
++}
++
 +extern "C" __attribute__((visibility("hidden"))) bool openavmDesktopTarget(int w, int h) {
 +    return sState && sState->name.rfind("openavm.desktop.", 0) == 0 &&
 +           w == sState->host.width && h == sState->host.height;
@@ -82,16 +98,59 @@
  typedef std::shared_ptr<ColorBufferGl> ColorBufferGlPtr;
 --- a/.deps/gfxstream/host/gl/color_buffer_gl.cpp
 +++ b/.deps/gfxstream/host/gl/color_buffer_gl.cpp
-@@ -13,6 +13,8 @@
+@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
 +#define EGL_EGLEXT_PROTOTYPES
 +#include <android/hardware_buffer.h>
++#include <chrono>
  #include "color_buffer_gl.h"
 
  #include <GLES2/gl2ext.h>
-@@ -1371,8 +1373,49 @@
+@@ -529,6 +532,9 @@
+         outputParams.pixelDataType);
+ }
+
++// Report the actual GL request, including any RGBA scratch read. Never sample pixels.
++extern "C" void openavmGlRead(uint64_t bytes, bool rgb565, bool repack, uint64_t elapsedUs);
++
+ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFormat pixelFormat,
+                                void* pixels, uint32_t pixelsSize) {
+     RecursiveScopedContextBind context(m_helper);
+@@ -553,6 +559,8 @@
+         return false;
+     }
+
++    using ReadClock = std::chrono::steady_clock;
++    const auto start = ReadClock::now();
+     waitSync();
+
+     if (!bindFbo(&m_fbo, m_tex, m_needFboReattach)) {
+@@ -565,7 +573,8 @@
+     s_gles2.glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlignment);
+     s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+
+-    if (isReadbackToFormatSupported(pixelFormat)) {
++    const bool direct = isReadbackToFormatSupported(pixelFormat);
++    if (direct) {
+         s_gles2.glReadPixels(x, y, width, height, formatParams.pixelDataComponents,
+                              formatParams.pixelDataType, pixels);
+     } else {
+@@ -586,6 +595,12 @@
+     }
+     s_gles2.glPixelStorei(GL_PACK_ALIGNMENT, prevAlignment);
+     unbindFbo();
++    if (res && width > 0 && height > 0) {
++        const auto elapsed = ReadClock::now() - start;
++        openavmGlRead(static_cast<uint64_t>(width) * height * (direct ? formatParams.bpp : 4),
++                      pixelFormat == GfxstreamFormat::R5G6B5_UNORM, !direct,
++                      std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
++    }
+     return res;
+ }
+
+@@ -1376,8 +1391,49 @@
      return true;
  }
 
@@ -142,7 +201,7 @@
 
      if (image == EGL_NO_IMAGE_KHR) {
          fprintf(stderr, "%s: error: failed to import pixmap\n", __func__);
-@@ -1387,6 +1430,7 @@
+@@ -1392,6 +1448,7 @@
      if (!cbFormatOpenglParamsOpt) {
          const std::string formatString = ToString(m_format);
          GFXSTREAM_ERROR("Unsupported format:%s.", formatString.c_str());
@@ -150,7 +209,7 @@
          return false;
      }
      FormatOpenglParams& cbFormatOpenglParams = *cbFormatOpenglParamsOpt;
-@@ -1400,6 +1444,10 @@
+@@ -1405,6 +1462,10 @@
      }
 
      RecursiveScopedContextBind context(m_helper);
@@ -161,7 +220,7 @@
 
      std::vector<uint8_t> contents;
      if (preserveContent) {
-@@ -1407,12 +1455,20 @@
+@@ -1412,12 +1473,20 @@
      }
 
      s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)NULL);

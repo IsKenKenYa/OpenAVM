@@ -2,4 +2,6 @@
 <overlay>
     <item target="dimen/config_highResTaskSnapshotScale" value="@dimen/snapshot_high" />
     <item target="dimen/config_lowResTaskSnapshotScale" value="@dimen/snapshot_low" />
+    <!-- AOSP selects eligible task snapshots and keeps alpha when needed. -->
+    <item target="bool/config_use16BitTaskSnapshotPixelFormat" value="@bool/snapshot_rgb565" />
 </overlay>

@@ -142,6 +142,22 @@ class AppOsGfxTest {
         assertTrue(report.contains("surface_fences=unknown"))
     }
 
+    @Test fun glOutputFormatDoesNotUnderestimateScratchReadBytes() {
+        // One direct RGB565 read and one converted from an RGBA scratch buffer.
+        fun sample(bytes: Long, reads: Int, repacks: Int, us: Int) = JSONObject()
+            .put("gl_read_bytes", bytes).put("gl_read_565", reads)
+            .put("gl_read_repacks", repacks).put("gl_read_us", us)
+        val before = sample(4_000_000_000L, 1, 0, 280)
+        val after = sample(4_000_000_000L + 632L * 1400 * (2 + 4), 3, 1, 1120)
+        val report = after.gfxReport(before, 144)
+        assertTrue(report.contains("gl_read_bytes=5308800"))
+        assertTrue(report.contains("gl_read_565=2"))
+        assertTrue(report.contains("gl_read_repacks=1"))
+        assertTrue(report.contains("gl_read_us=840"))
+        assertTrue(before.gfxReport(after, 144).contains("gl_read_bytes=unknown"))
+        assertTrue(JSONObject().gfxReport(before, 144).contains("gl_read_bytes=unknown"))
+    }
+
     @Test fun staticBindingsMatchAppOsJniWithoutLoadingNativeLibraries() {
         val cls = Main::class.java
         val int = Int::class.javaPrimitiveType!!

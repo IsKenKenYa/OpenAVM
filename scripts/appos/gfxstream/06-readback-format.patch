@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/google/gfxstream/commit/2ded6213d8f12428492a9381e46bce1c33a02a7a
+# Backported to gfxstream b09afb62 for the OpenAVM Android host build.
+# GLES source/output probe, cache key and GL state restoration only.
+--- a/host/gl/color_buffer_gl.cpp
++++ b/host/gl/color_buffer_gl.cpp
+@@ -503,15 +503,20 @@
+     auto colorBufferParamsOpt = GetFormatOpenglParameters(m_format);
+     if (!colorBufferParamsOpt) {
+         const std::string formatString = ToString(m_format);
+-        GFXSTREAM_ERROR("ColorBufferGl::create(format:%s) unsupported.", formatString.c_str());
++        GFXSTREAM_ERROR(
++            "ColorBufferGl::isReadbackToFormatSupported(source:%s): source format unsupported.",
++            formatString.c_str());
+         return false;
+     }
+     const FormatOpenglParams& colorBufferParams = *colorBufferParamsOpt;
+
+-    auto outputParamsOpt = GetFormatOpenglParameters(m_format);
++    auto outputParamsOpt = GetFormatOpenglParameters(outputFormat);
+     if (!outputParamsOpt) {
+-        const std::string formatString = ToString(m_format);
+-        GFXSTREAM_ERROR("ColorBufferGl::create(format:%s) unsupported.", formatString.c_str());
++        const std::string formatString = ToString(outputFormat);
++        GFXSTREAM_ERROR(
++            "ColorBufferGl::isReadbackToFormatSupported(source:%s, output:%s): output format "
++            "unsupported.",
++            ToString(m_format).c_str(), formatString.c_str());
+         return false;
+     }
+     const FormatOpenglParams& outputParams = *outputParamsOpt;
+--- a/host/gl/pixel_read_formats.cpp
++++ b/host/gl/pixel_read_formats.cpp
+@@ -35,8 +35,11 @@
+
+     std::lock_guard<std::mutex> lock(mMutex);
+     uint8_t data[MAX_PIXEL_SIZE_BYTES];
+-    PixelReadbackCombination fmtCombo{
+-        .internalFormat = internalFormat, .pixelFormat = texFormat, .pixelType = texType};
++    PixelReadbackCombination fmtCombo{.internalFormat = internalFormat,
++                                      .pixelFormat = texFormat,
++                                      .pixelType = texType,
++                                      .readFormat = readFormat,
++                                      .readType = readType};
+
+     // Check our cached results
+     auto it = mSupportedFormats.find(fmtCombo);
+@@ -74,6 +77,11 @@
+
+     GLint prevViewport[4];
+     s_gles2.glGetIntegerv(GL_VIEWPORT, prevViewport);  // Save viewport state
++    GLfloat prevClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    s_gles2.glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearColor);
++    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
++    s_gles2.glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
++    const GLboolean prevScissorTest = s_gles2.glIsEnabled(GL_SCISSOR_TEST);
+
+     // Some GL drivers may report GL_NO_ERROR on glReadPixels, but silently fails (e.g. swiftshader
+     // GL glReadPixels w/ GL_RGB10_A2). Instead of checking for correctness of the pixel, which can
+@@ -81,6 +89,10 @@
+     // our readback buffer, and set the clear color to a white color. If glReadPixels makes anything
+     // in our readback buffer non-zero, we will assume that it works.
+     memset(data, 0, MAX_PIXEL_SIZE_BYTES);
++    if (prevScissorTest) {
++        s_gles2.glDisable(GL_SCISSOR_TEST);
++    }
++    s_gles2.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     s_gles2.glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+     s_gles2.glClear(GL_COLOR_BUFFER_BIT);
+     s_gles2.glViewport(0, 0, 1, 1);
+@@ -121,6 +133,12 @@
+     }
+
+     // Restore the GL context back to the previous state.
++    s_gles2.glClearColor(prevClearColor[0], prevClearColor[1], prevClearColor[2],
++                         prevClearColor[3]);
++    s_gles2.glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
++    if (prevScissorTest) {
++        s_gles2.glEnable(GL_SCISSOR_TEST);
++    }
+     s_gles2.glBindFramebuffer(GL_FRAMEBUFFER, prevFbo);  // Restore previous FBO
+     s_gles2.glDeleteFramebuffers(1, &fbo);               // Delete temporary FBO
+     s_gles2.glViewport(prevViewport[0], prevViewport[1], prevViewport[2],
+--- a/host/gl/pixel_read_formats.h
++++ b/host/gl/pixel_read_formats.h
+@@ -34,10 +34,13 @@
+     GLenum internalFormat;
+     GLenum pixelFormat;
+     GLenum pixelType;
++    GLenum readFormat;
++    GLenum readType;
+
+     bool operator==(const PixelReadbackCombination& other) const {
+         return internalFormat == other.internalFormat && pixelFormat == other.pixelFormat &&
+-               pixelType == other.pixelType;
++               pixelType == other.pixelType && readFormat == other.readFormat &&
++               readType == other.readType;
+     }
+ };
+
+@@ -49,8 +52,15 @@
+ template <>
+ struct hash<gfxstream::host::gl::PixelReadbackCombination> {
+     size_t operator()(const gfxstream::host::gl::PixelReadbackCombination& c) const {
+-        return hash<GLenum>()(c.internalFormat) ^ hash<GLenum>()(c.pixelFormat) ^
+-               hash<GLenum>()(c.pixelType);
++        auto combine = [](size_t seed, GLenum v) {
++            return seed ^ (hash<GLenum>()(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2));
++        };
++        size_t seed = hash<GLenum>()(c.internalFormat);
++        seed = combine(seed, c.pixelFormat);
++        seed = combine(seed, c.pixelType);
++        seed = combine(seed, c.readFormat);
++        seed = combine(seed, c.readType);
++        return seed;
+     }
+ };
+ }  // namespace std
