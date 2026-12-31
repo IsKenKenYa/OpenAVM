@@ -6,6 +6,10 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.res.Resources;
+import android.graphics.HardwareBufferRenderer;
+import android.graphics.RenderNode;
+import android.hardware.HardwareBuffer;
+import android.hardware.SyncFence;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -23,10 +27,13 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.time.Duration;
 import java.util.Locale;
 import java.util.LongSummaryStatistics;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /** Small, permission-free Guest fixture. A visible increment acknowledges a completed disk write. */
 public final class MainActivity extends Activity {
@@ -35,6 +42,10 @@ public final class MainActivity extends Activity {
     private TextView counter;
     private Button button;
     private Button run;
+    private Button scrollRun, vk, replay;
+    private UiBenchList list;
+    private int scrollOffset;
+    private volatile boolean cancelReplay;
     private CheckBox peak;
     private float previousRate;
     private String policy, firstRates;
@@ -43,7 +54,7 @@ public final class MainActivity extends Activity {
     private long nextSample;
     private int samples, budgeted, atBudget;
     private TextView result;
-    private ObjectAnimator motion;
+    private ValueAnimator motion;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable finishRun = () -> stopRun(true);
     private Window.OnFrameMetricsAvailableListener listener;
@@ -79,8 +90,11 @@ public final class MainActivity extends Activity {
         run = new Button(this);
         run.setText("Measure UI frames · 30 s");
         run.setAllCaps(false);
-        run.setOnClickListener(view -> startRun());
+        run.setOnClickListener(view -> startRun(false));
         page.addView(run);
+        scrollRun = action(page, "Scroll list · 30 s", view -> startRun(true));
+        vk = action(page, "Check Vulkan", view -> diagnostic(false));
+        replay = action(page, "Replay list offscreen · 6 s", view -> diagnostic(true));
         result = new TextView(this);
         result.setGravity(Gravity.CENTER);
         result.setTextColor(0xff172849);
@@ -89,7 +103,85 @@ public final class MainActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.addView(page);
         setContentView(scroll);
+        list = new UiBenchList(this);
+        list.setVisibility(View.GONE);
+        addContentView(list, new ViewGroup.LayoutParams(-1, -1));
         update(false);
+    }
+
+    private Button action(LinearLayout page, String title, View.OnClickListener click) {
+        Button control = new Button(this);
+        control.setAllCaps(false);
+        control.setText(title);
+        control.setOnClickListener(click);
+        page.addView(control);
+        return control;
+    }
+
+    private void busy(boolean value) {
+        for (View v : new View[] {run, scrollRun, vk, replay, peak}) v.setEnabled(!value);
+        counter.setKeepScreenOn(value);
+    }
+
+    private static native String vulkanInfo();
+
+    private void diagnostic(boolean offscreen) {
+        busy(true);
+        cancelReplay = false;
+        result.setText(offscreen ? "Rendering without a display surface…" : "Checking Vulkan…");
+        // Only touch Views on the UI thread. Replay an immutable recording on the worker.
+        RenderNode scene = offscreen ? list.recordScene() : null;
+        STORAGE.execute(() -> {
+            String message;
+            try {
+                if (scene != null) message = replayScene(scene);
+                else {
+                    System.loadLibrary("smokevk");
+                    message = vulkanInfo();
+                }
+            } catch (Exception | LinkageError e) {
+                message = "Unavailable: " + e.getClass().getSimpleName();
+            }
+            String report = message;
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                busy(false);
+                result.setText(cancelReplay ? "Interrupted" : report);
+            });
+        });
+    }
+
+    // Measure completed HWUI work, not on-screen FPS. One request in flight, no readback.
+    private String replayScene(RenderNode scene) throws Exception {
+        int width = scene.getWidth(), height = scene.getHeight() - 256;
+        try (HardwareBuffer buffer = HardwareBuffer.create(width, height, HardwareBuffer.RGBA_8888,
+                1, HardwareBuffer.USAGE_GPU_COLOR_OUTPUT | HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
+             HardwareBufferRenderer renderer = new HardwareBufferRenderer(buffer)) {
+            renderer.setContentRoot(scene);
+            long start = System.nanoTime();
+            int count = 0, frame = 0;
+            boolean warm = true;
+            while (!cancelReplay) {
+                scene.setTranslationY(-((frame++ * 13) & 255));
+                CompletableFuture<HardwareBufferRenderer.RenderResult> next = new CompletableFuture<>();
+                renderer.obtainRenderRequest().draw(Runnable::run, next::complete);
+                HardwareBufferRenderer.RenderResult drawn = next.get(3, TimeUnit.SECONDS);
+                try (SyncFence fence = drawn.getFence()) {
+                    if (drawn.getStatus() != HardwareBufferRenderer.RenderResult.SUCCESS
+                            || !fence.await(Duration.ofSeconds(2))) return "Render or fence failed";
+                }
+                long now = System.nanoTime();
+                if (warm) {
+                    if (now - start >= 1_000_000_000L) { warm = false; start = now; }
+                } else {
+                    count++;
+                    if (now - start < 5_000_000_000L) continue;
+                    return String.format(Locale.ROOT, "Offscreen HWUI %dx%d\n%d in %.3f s · %.2f/s",
+                            width, height, count, (now - start) / 1e9, count * 1e9 / (now - start));
+                }
+            }
+            return "Interrupted";
+        }
     }
 
     private static String rates(Display display) {
@@ -115,7 +207,7 @@ public final class MainActivity extends Activity {
 
     // The default run leaves Android's refresh policy untouched. The paired
     // run votes on this window only, with the same workload and warm-up.
-    private void startRun() {
+    private void startRun(boolean scrolling) {
         if (!ValueAnimator.areAnimatorsEnabled()) {
             result.setText("Animations disabled");
             return;
@@ -142,7 +234,7 @@ public final class MainActivity extends Activity {
             params.preferredRefreshRate = max;
             getWindow().setAttributes(params);
         }
-        peak.setEnabled(false);
+        busy(true);
         gpuNs = new LongSummaryStatistics();
         final long start = System.nanoTime() + 1_000_000_000L;
         final long end = start + 30_000_000_000L;
@@ -187,15 +279,26 @@ public final class MainActivity extends Activity {
             }
         };
         getWindow().addOnFrameMetricsAvailableListener(listener, ui);
-        run.setEnabled(false);
-        counter.setKeepScreenOn(true);
         result.setText("Warming up + 30 s");
-        float distance = 44 * getResources().getDisplayMetrics().density;
-        motion = ObjectAnimator.ofFloat(counter, View.TRANSLATION_X, -distance, distance);
+        if (scrolling) {
+            list.setSelection(0);
+            list.setVisibility(View.VISIBLE);
+            scrollOffset = 0;
+            motion = ValueAnimator.ofInt(0, 63_000);
+            motion.setDuration(Math.round(31_500 / ValueAnimator.getDurationScale()));
+            motion.addUpdateListener(animation -> {
+                int offset = (int) animation.getAnimatedValue();
+                list.scrollListBy(offset - scrollOffset);
+                scrollOffset = offset;
+            });
+        } else {
+            float distance = 44 * getResources().getDisplayMetrics().density;
+            motion = ObjectAnimator.ofFloat(counter, View.TRANSLATION_X, -distance, distance);
+            motion.setDuration(700);
+            motion.setRepeatMode(ValueAnimator.REVERSE);
+            motion.setRepeatCount(ValueAnimator.INFINITE);
+        }
         motion.setInterpolator(new LinearInterpolator());
-        motion.setDuration(700);
-        motion.setRepeatMode(ValueAnimator.REVERSE);
-        motion.setRepeatCount(ValueAnimator.INFINITE);
         motion.start();
         ui.postDelayed(finishRun, 31_500); // drain late frame reports
     }
@@ -213,11 +316,18 @@ public final class MainActivity extends Activity {
             params.preferredRefreshRate = previousRate;
             getWindow().setAttributes(params);
         }
-        peak.setEnabled(true);
         motion.cancel();
+        boolean scrolling = list.getVisibility() == View.VISIBLE;
+        list.setVisibility(View.GONE);
         counter.setTranslationX(0);
-        counter.setKeepScreenOn(false);
-        run.setEnabled(true);
+        busy(false);
+        if (scrolling && complete) {
+            if (list.getFirstVisiblePosition() <= 0 || !list.canScrollVertically(1)) {
+                result.setText("Incomplete scroll");
+                return;
+            }
+            policy = "List row " + list.getFirstVisiblePosition() + " · " + policy;
+        }
         if (!complete || frames == 0) {
             result.setText(complete ? "No frame metrics" : "Interrupted");
             return;
@@ -246,10 +356,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (!focused) stopRun(false);
+        if (!focused) {
+            cancelReplay = true;
+            stopRun(false);
+        }
     }
 
     @Override protected void onPause() {
+        cancelReplay = true;
         stopRun(false);
         super.onPause();
     }

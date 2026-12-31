@@ -1,0 +1,12 @@
+Android Open Source Project, UiBench
+Copyright (C) 2015, 2017 The Android Open Source Project
+Apache License 2.0 (see Apache-2.0.txt)
+
+Source: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/tests/UiBench/src/com/android/test/uibench/
+Original files and Git blob IDs:
+TextUtils.java                             2df91047cdf83e418c67e14b3e5052875ea4d3f3
+FadingEdgeListActivity.java                f8e9f03ee5994add32a874181994dfc8d7b73215
+listview/FadingEdgeListFragment.java       538066ef7abf056d3b42e14bf35202bdddad1604
+
+OpenAVM adapted the plain text generator and fading-edge workload to a standalone
+ListView, increased the row count and added a timed scroll to the test APK.

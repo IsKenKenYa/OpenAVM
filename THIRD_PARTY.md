@@ -190,3 +190,7 @@ Debug 和 Release 的解释器静态链接只读策略库，Debug 另带命令�
 解释器不提供完整安全隔离。运行准备仅限[已核对摘要的测试 GSI](crates/openavm-userspace/src/stage.rs)，只读检查与执行准备分开。镜像中的程序和系统库来自用户经 SAF 导入的文件，不随 APK 分发。成功解析依赖或运行单个程序不能证明 Guest 的 Binder、HAL 或 Android 桌面可用。
 
 **未集成的候选**　[Wayondroid](https://github.com/yoro1836/wayondroid) 使用 GPL-3.0，目标为定制 Android 13 镜像。[TAWC](https://github.com/wmww/tawc#license) 的 `deps/` 之外代码按 MIT 提供，整包为 GPLv3，原始运行时面向 Linux 程序。[redroid](https://github.com/remote-android/redroid-doc) 的上游部署依赖特权容器。[rsbinder](https://github.com/hiking90/rsbinder) 可用于 RPC，但用户态 broker 仍为实验功能，尚需验证未修改 GSI 的 Binder 兼容性。
+
+### Android UiBench 列表测试
+
+独立的 [Guest 测试 APK](scripts/guest-smoke/build.ps1) 在 [UiBenchList.java](scripts/guest-smoke/UiBenchList.java) 中复用 [AOSP UiBench](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/tests/UiBench/src/com/android/test/uibench/) 的固定种子文本生成、列表适配器和渐隐边缘设置。改为平台 ListView，延长列表并增加离屏录制入口。上游采用 Apache-2.0，保留版权与修改说明。[来源清单](scripts/guest-smoke/UiBench.txt) 记录三个源文件及 Git blob ID。测试包在 `assets/licenses/` 中包含该清单、Apache-2.0 与 OpenAVM 的 AGPL-3.0 文本。宿主应用不打包这份测试负载。
