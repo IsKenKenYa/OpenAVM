@@ -155,7 +155,9 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 [Goldfish 同步补丁](scripts/appos/goldfish-sync.patch)修改同一 Apache-2.0 版 AppOS 的 [gfxdev.rs](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/ukernel/service/src/gfxdev.rs) 和 [m3_05_sync 测试](https://github.com/jacksonlin-labs/AppOS/blob/534fd482ab53791365a2f51b476595e8cfcac381/loader/tests/cases/m3_05_gfxdev.c)，修复失败的栅栏提交占用时间点及等待记录的问题。
 
-**卡刷包独立实例**　复用同一 AppOS 版本的目录布局、存储生成器、ARM64 加载器和内核服务。[固定输入选择](scripts/appos/openavm_source.rs)为本项目的 Apache-2.0 适配。文件系统识别复用本仓 `openavm-storage` 的有界镜像头检查。实例切换未新增第三方运行时依赖。测试用系统镜像和合成 OTA 均不随构建分发。
+**卡刷包独立实例**　复用同一 AppOS 版本的目录布局、存储生成器、ARM64 加载器和内核服务。[固定输入选择](scripts/appos/openavm_source.rs)采用本项目的 AGPL-3.0-only。文件系统识别复用本仓 `openavm-storage` 的有界镜像头检查。实例切换未新增第三方运行时依赖。测试用系统镜像和合成 OTA 均不随构建分发。
+
+**临时分区检查**　[流式检查补丁](scripts/appos/partition-stream.patch)适配 AppOS `534fd482` 的 [Store、ext4 与 EROFS 读取器](https://github.com/jacksonlin-labs/AppOS/tree/534fd482ab53791365a2f51b476595e8cfcac381/ukernel/unpack/src)（Apache-2.0）。沿用上游的目录遍历、解码器、APEX 与 CAPEX 展开逻辑，复用[输出限制](scripts/appos/partition-limits.patch)和 Rust 标准库 `std::io::sink`。不分发测试使用的厂商固件或提取结果。
 
 原生桌面显示复用上述 AppOS 快照的 VFS、gfxwire、evdev，以及用户导入的 Android 17 DP11.261030.003 系统中已有的 screenrecord、screencap、cmd、sh 和 toybox。实际程序从实例镜像执行，不从第三方 APK 提取或随宿主分发。主路径使用 [AOSP screenrecord](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/main/cmds/screenrecord/screenrecord.cpp) 的非安全虚拟显示与 [FrameOutput](https://android.googlesource.com/platform/frameworks/av/+/master/cmds/screenrecord/FrameOutput.cpp) 的 RGB888 分帧输出（Apache-2.0）。运行时固定 DP11 的 screenrecord SHA-256 为 `1ffdb1c9fc16b680aa733e80020c7b951ba54511721b77f142e8c1bfcb865a48`。仅参考公开接口，复用原镜像程序，无新增第三方源码或库。回退显示格式按 [AOSP screencap](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/cmds/screencap/screencap.cpp) 核对。独立 [APK 验收样例](scripts/guest-smoke/MainActivity.java) 只使用 Android SDK 平台 API，不引入外部依赖。
 

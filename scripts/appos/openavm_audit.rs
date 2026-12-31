@@ -36,7 +36,7 @@ fn scan(dir: &Path, work: &Path) -> Result<partitions::Summary> {
         let file = verified_partition(&dir.join(format!("{name}.img")), bytes, digest)?;
         inputs.push((name, file));
     }
-    partitions::assemble(inputs, work, limit)
+    partitions::assemble(inputs, work, limit, true)
 }
 
 pub fn run() -> Result<()> {
@@ -67,8 +67,11 @@ pub fn run() -> Result<()> {
     if env::var_os("OPENAVM_AUDIT_CLEAN").as_deref() == Some("1".as_ref()) {
         return Ok(());
     }
+    // The host holds the store lock for the entire scan. No document or
+    // command-line path is ever used to select the partition directory.
+    let staged = env::var_os("OPENAVM_AUDIT_STAGED").as_deref() == Some("1".as_ref());
     fs::create_dir(&work)?;
-    let result = scan(&root.join("ready"), &work);
+    let result = scan(&root.join(if staged { "partial" } else { "ready" }), &work);
     fs::remove_dir_all(work)?;
     println!("{}", result?.report());
     Ok(())

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+# AppOS 534fd482. Stream regular file contents only during unpublished audits.
+--- a/unpack/src/store.rs
++++ b/unpack/src/store.rs
+@@ -132,4 +132,5 @@
+     remaining: Option<std::cell::Cell<u64>>,
+     metadata: usize,
++    audit_stream: Option<std::cell::Cell<u64>>,
+ }
+ impl Store {
+@@ -143,4 +144,5 @@
+             remaining: None,
+             metadata: 0,
++            audit_stream: None,
+         })
+     }
+@@ -157,4 +159,28 @@
+         }
+         Ok(Charged { inner, limit, credit: 0 })
++    }
++
++    /// For an unpublished audit only. Keep the on-disk and streamed-output
++    /// limits separate. Still run the original decoder on every regular file.
++    pub fn audit_files(&mut self, max_streamed: u64) {
++        self.audit_stream = Some(std::cell::Cell::new(max_streamed));
++    }
++
++    pub(crate) fn file_blob(
++        &mut self, path: &str, fill: impl FnOnce(&mut dyn Write) -> Result<()>,
++    ) -> Result<Option<String>> {
++        if let Some(left) = &self.audit_stream {
++            // scan_extra and extract_selected reopen APEX containers by hash.
++            let container = (path.ends_with(".apex") || path.ends_with(".capex"))
++                && path.rsplit_once('/').is_some_and(|(dir, _)| dir.ends_with("/apex"));
++            if !container && !matches!(path, "/system/build.prop"
++                | "/system/etc/selinux/plat_sepolicy.cil" | "/system/etc/vintf/manifest.xml")
++            {
++                charge(left, BLOCK)?;
++                fill(&mut Charged { inner: std::io::sink(), limit: Some(left), credit: 0 })?;
++                return Ok(None);
++            }
++        }
++        self.blob(fill).map(Some)
+     }
+
+@@ -230,4 +256,7 @@
+     }
+     pub fn write_index(&self, name: &Path, entries: &BTreeMap<String, Entry>) -> Result<()> {
++        if self.audit_stream.is_some() {
++            return Err(bad("audit entries cannot become an installation index"));
++        }
+         let tmp = self.root.join(name).with_extension("tmp");
+         let mut f = self.output(File::create(&tmp)?)?;
+@@ -314,4 +343,25 @@
+
+     #[test]
++    fn audit_stream_limits_and_reopened_inputs() -> Result<()> {
++        let p = std::env::temp_dir().join(format!("appos-audit-{}", std::process::id()));
++        fs::create_dir(&p)?;
++        let mut s = Store::new(&p, Header { format: 1, build: "test".into() })?;
++        s.limit_output(12 * BLOCK);
++        s.audit_files(4 * BLOCK);
++        let ordinary = "/odm/etc/models/file.bin";
++        assert!(s.file_blob(ordinary, |w| w.write_all(b"model"))?.is_none());
++        assert_eq!(fs::read_dir(p.join("blobs"))?.count(), 0);
++        assert!(s.file_blob(ordinary, |w| w.write_all(&[1; BLOCK as usize + 1])).is_err());
++        for k in ["/system/build.prop", "/system/apex/x.capex", "/odm/apex/y.apex",
++                  "/system/etc/selinux/plat_sepolicy.cil", "/system/etc/vintf/manifest.xml"] {
++            let h = s.file_blob(k, |w| w.write_all(k.as_bytes()))?.ok_or_else(|| bad("missing hash"))?;
++            assert_eq!(fs::read(s.blob_path(&h))?, k.as_bytes());
++        }
++        assert!(s.finish().is_err());
++        assert!(!p.join("index.jsonl").exists());
++        fs::remove_dir_all(p)
++    }
++
++    #[test]
+     fn oversized_blob_is_not_published() -> Result<()> {
+         let p = std::env::temp_dir().join(format!("appos-large-{}", std::process::id()));
+--- a/unpack/src/erofs.rs
++++ b/unpack/src/erofs.rs
+@@ -350,9 +350,7 @@
+             match e.t {
+                 'f' => {
+-                    e.h = Some(
+-                        store
+-                            .blob(|w| self.data(&n, w))
+-                            .map_err(|err| bad(format!("{p}: {err}")))?,
+-                    );
++                    e.h = store
++                        .file_blob(&p, |w| self.data(&n, w))
++                        .map_err(|err| bad(format!("{p}: {err}")))?;
+                 }
+                 'l' => {
+--- a/unpack/src/ext4.rs
++++ b/unpack/src/ext4.rs
+@@ -364,8 +364,10 @@
+                 }
+                 'f' => {
+-                    e.h = if let Some(old) = hard.get(&ino) {
++                    // A previous hard link may have been streamed. Reopen the
++                    // inode if the current path needs a real container blob.
++                    e.h = if let Some(old) = hard.get(&ino).filter(|old| old.h.is_some()) {
+                         old.h.clone()
+                     } else {
+-                        Some(store.blob(|w| self.data(&n, w))?)
++                        store.file_blob(&path, |w| self.data(&n, w))?
+                     };
+                     hard.insert(ino, e.clone());

@@ -21,6 +21,9 @@ use std::{
 pub const NAMES: [&str; 6] = ["system", "system_ext", "product", "vendor", "odm", "mi_ext"];
 pub const MAX_OUTPUT: u64 = 16 << 30;
 pub const MAX_INPUT: u64 = 32 << 30;
+// The audit decodes these bytes to a bounded sink, separate from the limit
+// on real disk writes. The normal extraction and boot stores are unchanged.
+const MAX_STREAMED: u64 = 32 << 30;
 
 #[cfg(any(test, target_os = "android"))]
 pub fn receipt<'a>(text: &'a str, id: &str) -> Result<Vec<(&'static str, u64, &'a str)>> {
@@ -171,7 +174,12 @@ fn system_version(store: &Store) -> Result<(String, u32)> {
 
 /// Caller exclusively owns the empty working directory. The store is useful
 /// for offline inspection but is not a verified boot layout.
-pub fn assemble(mut images: Vec<(&str, File)>, dir: &Path, budget: u64) -> Result<Summary> {
+pub fn assemble(
+    mut images: Vec<(&str, File)>,
+    dir: &Path,
+    budget: u64,
+    audit_only: bool,
+) -> Result<Summary> {
     if images.is_empty()
         || images.len() > NAMES.len()
         || !dir.is_dir()
@@ -205,6 +213,9 @@ pub fn assemble(mut images: Vec<(&str, File)>, dir: &Path, budget: u64) -> Resul
         },
     )?;
     store.limit_output(budget);
+    if audit_only {
+        store.audit_files(MAX_STREAMED);
+    }
     let mut erofs = 0;
     for (name, mut input) in images {
         let mount = mountpoint(&mut store, name)?;
@@ -237,12 +248,15 @@ pub fn assemble(mut images: Vec<(&str, File)>, dir: &Path, budget: u64) -> Resul
         factory_apex(path) && !pending.contains(path)
     })?;
     let names: BTreeSet<_> = expanded.iter().map(|item| item.name.as_str()).collect();
-    if extra.iter().any(|item| {
-        pending.contains(item.file.as_str()) && names.contains(item.name.as_str())
-    }) {
+    if extra
+        .iter()
+        .any(|item| pending.contains(item.file.as_str()) && names.contains(item.name.as_str()))
+    {
         return Err(bad("duplicate APEX name across partitions"));
     }
-    store.finish()?;
+    if !audit_only {
+        store.finish()?;
+    }
     let has_file = |path: &str| {
         store
             .entries

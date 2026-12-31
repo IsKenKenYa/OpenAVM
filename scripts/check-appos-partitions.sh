@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Offline host probe for separate partition images. No installer or Guest.
 set -euo pipefail
-[[ $# == 2 && -n "$1" && -n "$2" ]] ||
-  { echo "usage: $0 <image-directory> <output-directory>" >&2; exit 2; }
+[[ ( $# == 2 || ( $# == 3 && "${3-}" == --audit ) ) && -n "$1" && -n "$2" ]] ||
+  { echo "usage: $0 <image-directory> <output-directory> [--audit]" >&2; exit 2; }
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 images=$1
 output=$2
@@ -28,7 +28,7 @@ tar -xzf "$archive" -C "$tmp" --strip-components=1 "$name/ukernel" \
   "$name/loader/app/res/raw/images.json" "$name/loader/app/test/fixtures"
 # This patch gates the Unix-only installer and keeps the runtime's APEX reader.
 patch -d "$tmp/ukernel" --batch --forward --fuzz=0 -p1 < "$root/scripts/userspace/appos-gsi.patch"
-for change in partition-apex partition-limits; do
+for change in partition-apex partition-limits partition-stream; do
   patch -d "$tmp/ukernel" --batch --forward --fuzz=0 -p1 < "$root/scripts/appos/$change.patch"
 done
 examples="$tmp/ukernel/unpack/examples"
@@ -41,4 +41,4 @@ args=(--manifest-path "$tmp/ukernel/Cargo.toml" --locked --offline --release
       --target-dir "$cache/partitions-build" -p appos-unpack)
 cargo test "${args[@]}" --lib -- store::tests apex::tests erofs::tests ext4::tests
 cargo test "${args[@]}" --example partition_probe
-cargo run "${args[@]}" --example partition_probe -- "$images" "$output"
+cargo run "${args[@]}" --example partition_probe -- "$images" "$output" "${@:3}"

@@ -12,10 +12,14 @@ use std::{
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
-    let [images, output] = args.as_slice() else {
-        return Err(bad(
-            "usage: partition_probe <images> <new output directory>",
-        ));
+    let (images, output, audit) = match args.as_slice() {
+        [images, output] => (images, output, false),
+        [images, output, mode] if mode.as_os_str() == "--audit" => (images, output, true),
+        _ => {
+            return Err(bad(
+                "usage: partition_probe <images> <new output directory> [--audit]",
+            ))
+        }
     };
     let mut inputs = Vec::new();
     for ent in fs::read_dir(images)? {
@@ -44,7 +48,7 @@ fn main() -> Result<()> {
     let staging = output.with_file_name(format!(".openavm-partitions-{}", std::process::id()));
     fs::create_dir(&staging)?;
     let result =
-        partitions::assemble(inputs, &staging, partitions::MAX_OUTPUT).and_then(|summary| {
+        partitions::assemble(inputs, &staging, partitions::MAX_OUTPUT, audit).and_then(|summary| {
             fs::rename(&staging, output)?;
             Ok(summary)
         });
