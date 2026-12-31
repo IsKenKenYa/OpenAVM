@@ -361,7 +361,12 @@ private fun GuestSurface(
     val width = frame.width
     val height = frame.height
     val layer = remember(overlay) {
-        SurfaceView(overlay.context).apply { holder.setFormat(PixelFormat.RGBA_8888) }
+        SurfaceView(overlay.context).apply {
+            // Direct display can still have an EGL swap in flight between
+            // loss of visibility and ON_STOP cancelling the guest.
+            if (frame.bitmap == null) setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
+            holder.setFormat(PixelFormat.RGBA_8888)
+        }
     }
     AndroidView(factory = { layer }, modifier = Modifier.aspectRatio(width.toFloat() / height))
     // Keep the same graphics producer and touch mapping while the display vote changes.
