@@ -47,6 +47,7 @@ backports=("$ROOT"/scripts/appos/gfxstream/0*.patch)
 for change in "${backports[@]}"; do
     patch -d "$src" -p1 --batch --fuzz=0 < "$change"
 done
+patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-android-target.patch"
 
 # The Android Java shell requires SDK 36.1. Reuse only the upstream tool
 # helpers here, using OpenAVM's NDK and an existing CMake/Ninja installation.
@@ -177,6 +178,8 @@ with (assets / 'appos-graphics.txt').open('w', encoding='utf-8', newline='\n') a
     print('Applied AppOS Android CMake patch. Built with OpenAVM tool paths and 16 KiB ELF alignment.', file=out)
     print('OpenAVM modified gfxstream host/frame_buffer.cpp, host/render_control.cpp, host/gl/glestranslator/egl/egl_imp.cpp, host/gl/glestranslator/egl/egl_os_api_egl.cpp and AppOS entry/appos_gfx.cpp.', file=out)
     print('Changes cover composition, frame timing, address-space DMA and display diagnostics.', file=out)
+    print('OpenAVM also modified host/CMakeLists.txt, host/gl/color_buffer_gl.{h,cpp},', file=out)
+    print('host/gl/compositor_gl.cpp and AppOS tools/check_artifact.py for Android EGL buffers.', file=out)
     print('The included notices cover upstream distributions and toolchains more broadly than this build.', file=out)
     print('For actual renderer inputs see appos-graphics-bom.tsv. The JNI bridge is AppOS loader/app/jni/gfx_jni.c.', file=out)
     for name in ('LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.txt'):

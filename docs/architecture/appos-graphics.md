@@ -51,12 +51,17 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 ### 共享缓冲和读回边界
 
+[Android 合成目标](../../scripts/appos/gfx-android-target.patch)在主屏尺寸的 RGBA8 合成目标首次使用时申请 [AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer)。复用 gfxstream 的 EGLImage 导入流程，使用 [EGL_NATIVE_BUFFER_ANDROID](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_image_native_buffer.txt) 绑定纹理。合成会覆盖目标像素，导入时无需保存旧图。按 [EGL 客户端缓冲生命周期](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_get_native_client_buffer.txt)释放分配方的引用。分配、导入或首次帧缓冲检查失败时沿用普通 GL 存储，同一目标不逐帧重试。
+
+宿主仍经过 gfxstream 的 GL 绘制和 EGL 窗口交换。没有把同一缓冲直接交给屏幕扫描，也未消除驱动内部可能发生的复制。
+
 Ranchu 的 [Mapper 5](https://android.googlesource.com/device/generic/goldfish/+/refs/heads/android17-release/hals/gralloc/mapper.cpp#601) 在 CPU 读取非 YUV 图形缓冲时要求 `ANDROID_EMU_read_color_buffer_dma`。例如从应用回到主页时，系统可能为最近任务生成缩略图。AppOS 已提供通过文件描述符共享的地址空间、块分配、映射和 DMA 地址转换。此版本未实现完整的共享槽分配协议。只在会话映射可用时通过 gfxstream 的直接内存路径提供上述能力，校验 DMA 目标区间，不启用共享槽分配器。
 
 GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差值，缺失或倒退记作 `unknown`。跟踪开启时沿用 250 ms 状态轮询，将差值写入 [Perfetto](https://perfetto.dev/docs/data-sources/atrace) 的 `OpenAVM.*` 计数器。无需逐帧 Binder 调用。
 
 | 计数 | 解释 |
 | --- | --- |
+| `ahb_import`、`ahb_fallback` | 首次导入并通过帧缓冲检查的目标数、尝试后回退的目标数。一份成功导入的目标可服务很多帧，持续绘制时导入计数可以不变。 |
 | `buffer_reads`、`display_reads`、`read_pixels` | gfxstream FrameBuffer 的 RGB/YUV 读取请求数、其中与虚拟屏幕同尺寸或宽高对调的请求数、所有请求的累计像素面积。面积不等于传输字节数。应用的其他 GL 读像素指令和驱动内部复制可能未统计。 |
 | `surface_fences`、`triggers`、`incs`、`unanswered` | 直连窗口路径处理的合成栅栏、触发等待、时间线推进和未响应请求。各计数涉及的操作范围不同。 |
 | `native_swaps`、`native_swap_fails` | 宿主 `libEGL` 实际执行 `eglSwapBuffers` 的成功和失败次数。进入驱动前拒绝的请求不计入。旧版 `egl_swaps` 在 [gfxstream 包装层](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_imp.cpp#1262)统计，可能漏掉[系统返回的失败](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_os_api_egl.cpp#848)，新版宿主要求使用新版渲染器。首次提交还要核对新会话和渲染器状态。 |
@@ -66,7 +71,7 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 ## 构建验证
 
-使用 Windows 存量工具链与 NDK r30 实测。220 个 Ninja 步骤完成，原版清单记录 1,550 项。上游构建仍报告构建信息宏重定义与 `initLibrary` 的 C 链接返回类型警告。后端只依赖 `libc.so`、`libdl.so`、`liblog.so`、`libm.so` 和 `libnativewindow.so`。两库和两个通知文件的摘要及路径去标识均已复核。未知许可证、未登记第三方依赖、新增或缺失短授权文件、路径替换和摘要变化这六种负例均在生成资产前失败。以上检查不包含安装、渲染或输入。
+使用 Windows 存量工具链与 NDK r30 实测。原始构建有 220 个 Ninja 步骤，共享目标版增量复用 192 个编译对象中的 176 个，清单记录 1,550 项。上游构建仍报告构建信息宏重定义与 `initLibrary` 的 C 链接返回类型警告。后端只依赖 `libc.so`、`libdl.so`、`liblog.so`、`libm.so`、`libnativewindow.so` 和 `libEGL.so`。两库和两个通知文件的摘要及路径去标识均已复核。未知许可证、未登记第三方依赖、新增或缺失短授权文件、路径替换和摘要变化这六种负例均在生成资产前失败。以上检查不包含安装、渲染或输入。
 
 ## 连接边界
 

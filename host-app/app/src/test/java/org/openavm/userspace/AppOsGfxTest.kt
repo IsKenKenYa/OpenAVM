@@ -79,6 +79,18 @@ class AppOsGfxTest {
         }
     }
 
+    @Test fun sharedTargetsReportSessionDeltasWithoutImplyingPresentation() {
+        val initial = JSONObject().put("ahb_import", 5).put("ahb_fallback", 2)
+        val status = JSONObject().put("ahb_import", 8).put("ahb_fallback", 3)
+        val report = status.gfxReport(initial, 144)
+        assertTrue(report.contains("ahb_import=3 "))
+        assertTrue(report.contains("ahb_fallback=1 "))
+        assertTrue(report.contains("native_swaps=unknown"))
+        assertFalse(status.newDesktopPost(initial))
+        assertTrue(status.gfxReport(JSONObject(), 144).contains("ahb_import=unknown"))
+        assertTrue(initial.gfxReport(status, 144).contains("ahb_fallback=unknown"))
+    }
+
     @Test fun reportRejectsRawDiagnosticsAndNeverTreatsMissingReadCountersAsZero() {
         val initial = JSONObject().put("buffer_reads", 4).put("sessions", 1)
         val status = JSONObject().put("driver", "Translator (Adreno (TM) 830) /path/private")

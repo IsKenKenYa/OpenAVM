@@ -77,7 +77,7 @@ internal fun JSONObject.newDesktopPost(before: JSONObject): Boolean =
 private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "dma", "dma_miss",
     "composes", "compose_posts", "compose_post_fails", "scan_broken", "inputs", "input_drops",
     "buffer_reads", "display_reads", "read_pixels", "native_swaps", "native_swap_fails",
-    "native_swap_us", "egl_lock_us",
+    "native_swap_us", "egl_lock_us", "ahb_import", "ahb_fallback",
     "surface_fences", "triggers", "incs", "unanswered")
 
 // Reuse the control connection's 250 ms status poll. No per-frame Binder calls
