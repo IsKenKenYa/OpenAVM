@@ -186,7 +186,7 @@
  }
 
 -gfxstream::host::FeatureSet makeFeatures() {
-+gfxstream::host::FeatureSet makeFeatures(bool vulkan) {
++gfxstream::host::FeatureSet makeFeatures(bool vulkan, bool immediate) {
      gfxstream::host::FeatureSet f;
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, EglOnEgl, true);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlesDynamicVersion, true);
@@ -203,25 +203,30 @@
 +    // layer name becomes "", which Android treats as a non-existent layer.
 +    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanNullOptionalStrings, vulkan);
 +    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanUseDedicatedAhbMemoryType, vulkan);
-+    // Enable the same encoder/decoder pairs as gfxstream's renderer. Sequence
-+    // numbers are scoped to the existing ProcessPipe resources.
++    // CP2A's Impeller workers can starve each other on the per-process sequence
++    // counter. Negotiate gfxstream's immediate encoder and decoder together.
 +    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanIgnoredHandles, vulkan);
-+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanQueueSubmitWithCommands, vulkan);
-+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanBatchedDescriptorSetUpdate, vulkan);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanQueueSubmitWithCommands, vulkan && !immediate);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanBatchedDescriptorSetUpdate, vulkan && !immediate);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanAllocateHostVisibleAsUdmabuf, false);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, ExternalBlob, false);
      return f;
-@@ -270,7 +289,9 @@
+@@ -270,10 +289,14 @@
      s.kernel66 = gfxstream::base::IsAndroidKernel6_6();
      s.udmabufDevice = gfxstream::base::HasUdmabufDevice();
      gfxstream::host::SetGfxstreamLogCallback(toLogcat);
 -    auto features = makeFeatures();
-+    const bool requestVk = s.name.rfind("openavm.desktop.", 0) == 0 &&
-+                           s.name.find(".vk.") != std::string::npos;
-+    auto features = makeFeatures(requestVk && s.dlVulkan);
++    const bool ranchu = s.name.rfind("openavm.desktop.", 0) == 0;
++    const bool requestVk = ranchu && s.name.find(".vk.") != std::string::npos;
++    auto features = makeFeatures(requestVk && s.dlVulkan, s.name.find(".imm.") != std::string::npos);
      s.vulkanFeature = features.Vulkan.enabled();
      s.udmabufFeature = features.VulkanAllocateHostVisibleAsUdmabuf.enabled();
      s.lib = gfxstream::initLibrary();
++    // Match the Guest allocator's YV12 luma alignment for both GLES and Vulkan.
++    s.lib->setGrallocImplementation(ranchu ? GOLDFISH_GRALLOC : MINIGBM);
+     // G1: on Android this label still means EGL-on-EGL; SELECTED_RENDERER_HOST would make
+     // the translator compile desktop core-profile helpers on the phone's GLES driver.
+     s.lib->setRenderer(SELECTED_RENDERER_SWIFTSHADER_INDIRECT);
 @@ -357,16 +378,28 @@
              status = -ENODEV;
          } else {

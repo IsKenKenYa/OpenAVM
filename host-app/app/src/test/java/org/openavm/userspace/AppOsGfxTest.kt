@@ -45,6 +45,18 @@ class AppOsGfxTest {
         assertThrows(IllegalArgumentException::class.java) { desktopHost(241, true, nonce) }
     }
 
+    @Test fun immediateVulkanWorksOnBothTransportsAndLeavesGlesUnchanged() {
+        val nonce = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
+        val token = "1234567890abcdef1234567890abcdef"
+        val pipe = desktopHost(144, true, nonce, immediate = true)
+        val asg = desktopHost(144, true, nonce, asg = true, immediate = true)
+        assertEquals("openavm.desktop.144.vk.imm.$token", pipe)
+        assertEquals("openavm.desktop.144.vk.asg.imm.$token", asg)
+        assertTrue(asg.length <= 64)
+        assertEquals(token, desktopNonce(asg))
+        assertEquals(desktopHost(144, false, nonce), desktopHost(144, false, nonce, asg = true, immediate = true))
+    }
+
     @Test fun installTicketUsesTheActiveRendererNonceAcrossTransportModes() {
         val nonce = UUID.fromString("12345678-90ab-cdef-1234-567890abcdef")
         val gl = desktopHost(60, false, nonce)

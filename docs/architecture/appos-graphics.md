@@ -55,6 +55,10 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 短回复复用 AppOS 的 `KIND_PIPE` 握手和 `SCM_RIGHTS`。服务可附带已打开图形管道的套接字副本。渲染端按当前会话校验服务连接的进程和 UID，另查副本为同 UID 的匿名 Unix 流套接字。创建副本对应套接字对的是 Guest 的 `loader/shim/vfd.c`，其 PID 与服务不同。直写只用 `MSG_DONTWAIT`，不改变共享文件状态。首次短写或背压后，未写尾部与后续回复都经原服务队列返回，避免乱序。旧端或无副本时仍使用原路径。渲染端只关闭副本，管道生命周期由 VFS 管理。 回程线程在收到首段数据前用 AppOS 的 `Sock.wait` 等待读事件。直写完整回复时无需唤醒该线程。出现回退后继续使用原读取循环，挂断时先读完积压数据。
 
+**桌面图形协商**　Ranchu 桌面选择 gfxstream 的 `GOLDFISH_GRALLOC`，与 Guest 分配器的 YV12 平面步长一致。Cuttlefish 探针继续用 `MINIGBM`。分配器匹配只能修正传输布局，解码出的内容仍需单独验证。
+
+CP2A 桌面在多线程创建 Vulkan 管线时曾长时间等待，切换到 pipe 也能复现。此配置在会话名的 `vk.` 或 `vk.asg.` 后附加 `imm.`，协商 gfxstream 已有的逐条提交路径，同时关闭 `VulkanQueueSubmitWithCommands` 和依赖它的 `VulkanBatchedDescriptorSetUpdate`。传输方式、共享显存和呈现时机独立选择。`imm.` 不改变交换链的呈现模式。其他镜像保留原来的批处理，GLES 不使用该标记。
+
 **共享命令缓冲（ASG，实验）**　在带图形引擎的 Debug 构建中，勾选「优先使用 Vulkan」后，默认仅在已验证的 V2417A（PD2417、MT6989）请求 ASG。其他设备和 GLES 继续用 pipe。显式传 `-PopenavmGfxAsg=true` 或 `false` 可对照两种传输，默认值为 `auto`。启用仍需 4 KiB 页、宿主声明 ASG 与 Vulkan 均可用、Guest 驱动校验完整。缺少任一条件就不启用 ASG。已经建立的连接若断开，需重启会话。
 
 [地址空间设备](../../scripts/appos/goldfish-asg.patch)按文件分配独立的带封印 memfd，只允许映射该文件的 12 KiB 环和 1 MiB 数据区。[宿主入口](../../scripts/appos/gfx-asg.patch)通过会话认证后交给 gfxstream 的 Renderer、RingStream 和 RenderThread。进程管理、DMA 和同步仍用现有 AppOS 通道。ASG 传递命令与回复，像素共享仍由 AHardwareBuffer 负责。
