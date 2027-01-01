@@ -228,7 +228,7 @@
  use crate::shm::NodeAttrs;
  use crate::vfs::{self, mkdev, File, Mapping, MmapReq, Node, OpenFile, Vfs};
  use std::any::Any;
-@@ -600,11 +601,103 @@
+@@ -600,11 +601,106 @@
  // ---------------------------------------------------------------------------------
  // Address space.
 
@@ -266,8 +266,11 @@
 +                p.size = 1;
 +            }
 +            ASG_NOTIFY_AVAILABLE => {
++                // These are wake hints, not commands. A full stream already has
++                // a pending wake. Never block the producer while the renderer
++                // is consuming the very ring this ioctl just published.
 +                self.channel.as_ref().ok_or(libc::ENOTCONN)?
-+                    .send_bytes(&[ASG_NOTIFY_AVAILABLE as u8])
++                    .try_send(&[ASG_NOTIFY_AVAILABLE as u8])
 +                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
 +                p.metadata = 0;
 +            }
@@ -332,7 +335,7 @@
  }
 
  pub struct AsFile {
-@@ -618,6 +711,11 @@
+@@ -618,6 +714,11 @@
              Ok(b) => AllocateBlock::decode(&b),
              Err(errno) => return errno,
          };
@@ -344,7 +347,7 @@
          if let Err(errno) = self.gfx.area() {
              return errno;
          }
-@@ -625,7 +723,6 @@
+@@ -625,7 +726,6 @@
              Ok(block) => block,
              Err(errno) => return err(errno),
          };
@@ -352,7 +355,7 @@
          st.owned.insert(offset, size).expect("a fresh block is nobody's");
          let reply = AllocateBlock { size, offset, phys_addr: AREA_PHYS + offset };
          if let Err(errno) = call.write_mem(arg, &reply.encode()) {
-@@ -654,7 +751,11 @@
+@@ -654,7 +754,11 @@
              Ok(b) => Ping::decode(&b),
              Err(errno) => return errno,
          };
@@ -365,7 +368,7 @@
          call.write_mem(arg, &p.encode()).map_or_else(|errno| errno, |()| 0)
      }
 
-@@ -663,10 +764,8 @@
+@@ -663,10 +767,8 @@
              Ok(b) => ClaimShared::decode(&b),
              Err(errno) => return errno,
          };
@@ -378,7 +381,7 @@
              Ok(()) => 0,
              Err(errno) => err(errno),
          }
-@@ -716,6 +815,9 @@
+@@ -716,6 +818,9 @@
          // The bounded renderer lookup never calls back into the address
          // space driver. No global allocator lock is held across it.
          let st = self.st.lock().map_err(|_| err(libc::EIO))?;
@@ -388,7 +391,7 @@
          let owned = st.owned.covers(req.off, len);
          if !owned && !st.claimed.covers(req.off, len) {
              return Err(err(libc::EPERM));
-@@ -738,7 +840,13 @@
+@@ -738,7 +843,13 @@
 
      /// `as_release`: the blocks go back to the host with the file.
      fn on_last_close(&self) {
@@ -403,7 +406,7 @@
          for (offset, _) in owned {
              self.gfx.release(offset);
          }
-@@ -754,6 +862,14 @@
+@@ -754,6 +865,14 @@
 
  /// What waits for a guest's GL fences.
  pub trait SyncHost: Send + Sync {
@@ -418,7 +421,7 @@
      fn vk_semaphore_tag(&self) -> Option<(u64, u64)> {
          None
      }
-@@ -771,6 +887,104 @@
+@@ -771,6 +890,121 @@
  pub struct HeldHost;
  impl SyncHost for HeldHost {
      fn trigger_wait(&self, _glsync: u64, _thread: u64, _timeline: TimelineRef) {}
@@ -495,6 +498,23 @@
 +        }
 +        let both = MmapReq { off: 0, len: 12288 + 1048576, flags: libc::MAP_SHARED, prot: libc::PROT_READ };
 +        assert!(st.asg.unwrap().mapping(&st.claimed, &both).is_err());
++    }
++
++    #[test]
++    fn asg_coalesces_only_pending_wakes_and_reports_disconnect() {
++        let (sender, peer) = std::os::unix::net::UnixStream::pair().unwrap();
++        let sender = Sock::from(OwnedFd::from(sender));
++        while sender.try_send(&[3; 1024]).unwrap() > 0 {}
++        let host: Mutex<Arc<dyn SyncHost>> = Mutex::new(Arc::new(Renderer(Mutex::new(Some(sender)))));
++        let mut st = graphics(&host);
++        let mut p = Ping { metadata: 2, size: 1, ..Ping::default() };
++        st.ping(&mut p, &host).unwrap();
++        p.metadata = 3;
++        st.ping(&mut p, &host).unwrap();
++        assert_eq!(p.metadata, 0);
++        drop(peer);
++        p.metadata = 3;
++        assert!(matches!(st.ping(&mut p, &host), Err(libc::EPIPE | libc::ECONNRESET)));
 +    }
 +
 +    #[test]

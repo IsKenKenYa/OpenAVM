@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <fcntl.h>
 #include <cstring>
+#include <thread>
 
 #include "appos_gfx_reply.h"
 
@@ -27,6 +28,35 @@ protected:
         for (int end : ends) if (end >= 0) close(end);
     }
 };
+
+TEST_F(GraphicsReplyTest, AsgCoalescesEarlyWakesAndValidatesEveryByte) {
+    const uint8_t valid[] = {3, 3, 3};
+    ASSERT_EQ(3, write(ends[1], valid, sizeof(valid)));
+    EXPECT_EQ(3, readAsgWake(direct, 3));
+    const uint8_t invalid[] = {3, 0, 3};
+    ASSERT_EQ(3, write(ends[1], invalid, sizeof(invalid)));
+    EXPECT_EQ(-1, readAsgWake(direct, 3));
+}
+
+TEST_F(GraphicsReplyTest, AsgDisconnectWatchDoesNotConsumePendingData) {
+    alarm(5);
+    ASSERT_EQ(1, write(ends[1], "\3", 1));
+    ASSERT_EQ(0, shutdown(ends[1], SHUT_WR));
+    EXPECT_TRUE(waitAsgDisconnect(direct));
+    EXPECT_EQ(1, readAsgWake(direct, 3));
+    EXPECT_EQ(0, readAsgWake(direct, 3));
+    alarm(0);
+}
+
+TEST_F(GraphicsReplyTest, AsgSessionShutdownInterruptsBothWaiters) {
+    alarm(5);
+    std::thread renderer([&] { EXPECT_EQ(0, readAsgWake(direct, 3)); });
+    std::thread watcher([&] { EXPECT_TRUE(waitAsgDisconnect(direct)); });
+    EXPECT_EQ(0, shutdown(ends[0], SHUT_RDWR));
+    renderer.join();
+    watcher.join();
+    alarm(0);
+}
 
 TEST_F(GraphicsReplyTest, AcceptsOnlyServiceStreamWithoutChangingFlags) {
     EXPECT_TRUE(isReplyPeer(ends[0], direct, getpid()));

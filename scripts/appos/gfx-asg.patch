@@ -18,6 +18,46 @@
  #define APPOS_GFX_HELLO_VULKAN 4            /* gfxstream initialized both Vulkan and GLES */
  #define APPOS_GFX_HELLO_NATIVE_SYNC 2        /* ANDROID_EMU_native_sync_v2 is offered */
 
+--- a/entry/appos_gfx_reply.h
++++ b/entry/appos_gfx_reply.h
+@@ -4,6 +4,7 @@
+
+ #include <errno.h>
++#include <poll.h>
+ #include <stdint.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+@@ -52,4 +53,29 @@
+     return n;
+ }
+
++// ASG payloads live in the ring. The socket queues only identical wake bytes,
++// including notifications that race the consumer's transition to sleep.
++inline ssize_t readAsgWake(int fd, uint8_t notify) {
++    uint8_t bytes[256];
++    ssize_t n;
++    do {
++        n = read(fd, bytes, sizeof(bytes));
++    } while (n < 0 && errno == EINTR);
++    for (ssize_t i = 0; i < n; ++i) {
++        if (bytes[i] != notify) return -1;
++    }
++    return n;
++}
++
++// The control thread must still interrupt a stalled large transfer or a
++// full reply ring on disconnect. Never compete with the renderer for data.
++inline bool waitAsgDisconnect(int fd) {
++    pollfd peer{fd, POLLRDHUP, 0};
++    int result;
++    do {
++        result = poll(&peer, 1, -1);
++    } while (result < 0 && errno == EINTR);
++    return result == 1 && (peer.revents & (POLLRDHUP | POLLHUP));
++}
++
+ }  // namespace appos
 --- a/entry/appos_gfx.cpp
 +++ b/entry/appos_gfx.cpp
 @@ -14,6 +14,7 @@
@@ -199,7 +239,7 @@
      if (magic != APPOS_GFX_MAGIC) {
          if (*memfd >= 0) close(*memfd);
          return false;
-@@ -796,6 +833,118 @@
+@@ -796,6 +833,99 @@
      sStats.vkMaps++;
  }
 
@@ -250,23 +290,23 @@
 +    if (mapping == MAP_FAILED) {
 +        refuse();
 +    } else {
-+        // Same wake predicate as AddressSpaceGraphicsContext. A notify received
-+        // before the render thread parks must persist until its next wait.
-+        std::mutex mutex;
-+        std::condition_variable wake;
-+        bool pending = false, exiting = false;
 +        gfxstream::AsgConsumerCreateInfo info{};
 +        info.version = 1;
 +        info.ring_storage = static_cast<char*>(mapping);
 +        info.buffer = info.ring_storage + ringSize;
 +        info.buffer_size = gfxstream::host::kAsgWriteBufferSize;
 +        info.buffer_flush_interval = gfxstream::host::kAsgWriteStepSize;
-+        info.callbacks.onUnavailableRead = [&] {
-+            std::unique_lock<std::mutex> hold(mutex);
-+            wake.wait(hold, [&] { return pending || exiting; });
-+            pending = false;
-+            return exiting ? gfxstream::AsgOnUnavailableReadStatus::kExit
-+                           : gfxstream::AsgOnUnavailableReadStatus::kContinue;
++        info.callbacks.onUnavailableRead = [fd] {
++            const ssize_t n = appos::readAsgWake(fd, ASG_NOTIFY_AVAILABLE);
++            if (n > 0) {
++                sStats.asgNotifications += n;
++                return gfxstream::AsgOnUnavailableReadStatus::kContinue;
++            }
++            if (n < 0) {
++                ++sStats.asgErrors;
++                shutdown(fd, SHUT_RDWR);
++            }
++            return gfxstream::AsgOnUnavailableReadStatus::kExit;
 +        };
 +        // Obtain the view before the consumer starts. Creating a view resets
 +        // the indices, so never do this again after acknowledging SET_VERSION.
@@ -279,32 +319,13 @@
 +            ++sStats.asgOpen;
 +            if (writeFully(fd, &ready, sizeof(ready))) {
 +                ++sStats.asgCreated;
-+                for (;;) {
-+                    uint8_t command;
-+                    const ssize_t n = read(fd, &command, 1);
-+                    if (n < 0 && errno == EINTR) continue;
-+                    if (n == 0) break;
-+                    if (n < 0 || command != ASG_NOTIFY_AVAILABLE) {
-+                        ++sStats.asgErrors;
-+                        break;
-+                    }
-+                    ++sStats.asgNotifications;
-+                    {
-+                        std::lock_guard<std::mutex> hold(mutex);
-+                        pending = true;
-+                    }
-+                    wake.notify_one();
-+                }
++                if (!appos::waitAsgDisconnect(fd)) ++sStats.asgErrors;
 +            } else {
 +                ++sStats.asgErrors;
 +            }
 +            // Also interrupt a stalled large transfer or a full reply ring.
 +            __atomic_store_n(&view.ring_config->in_error, 1, __ATOMIC_RELEASE);
-+            {
-+                std::lock_guard<std::mutex> hold(mutex);
-+                exiting = true;
-+            }
-+            wake.notify_one();
++            shutdown(fd, SHUT_RDWR);
 +            renderer->addressSpaceGraphicsConsumerDestroy(consumer);
 +            --sStats.asgOpen;
 +        }
@@ -318,7 +339,7 @@
  void serveConnection(int fd) {
      uint32_t kind = 0;
      uint64_t arg = 0;
-@@ -807,6 +956,11 @@
+@@ -807,6 +937,11 @@
      }
      switch (kind) {
          case APPOS_GFX_KIND_CONTROL: serveControl(fd, arg, memfd); return;

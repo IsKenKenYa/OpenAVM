@@ -67,7 +67,9 @@ Ranchu Vulkan 恢复 gfxstream 的命令缓冲和描述符批处理，ASG 与 pi
 
 [地址空间设备](../../scripts/appos/goldfish-asg.patch)按文件分配独立的带封印 memfd，只允许映射该文件的 12 KiB 环和 1 MiB 数据区。[宿主入口](../../scripts/appos/gfx-asg.patch)通过会话认证后交给 gfxstream 的 Renderer、RingStream 和 RenderThread。进程管理、DMA 和同步仍用现有 AppOS 通道。ASG 传递命令与回复，像素共享仍由 AHardwareBuffer 负责。
 
-`asg_created` 统计已成功握手的连接，`asg_notifications` 统计提醒次数，`asg_errors` 统计连接与通知错误。旧版 pipe 的字节和 `composes` 扫描计数不能覆盖 ASG，实际出帧需同时检查 `compose_posts`、`native_swaps` 与宿主呈现轨迹。
+共享环的命令与回复仍由 gfxstream 处理。RenderThread 在上游 `onUnavailableRead` 回调中直接读取已有 Unix 流套接字的唤醒字节。先到的提醒留在内核队列里，同一次读取可以合并多个提醒。写端使用 AppOS 的非阻塞发送，队列满时已有待处理提醒。控制线程仅监听对端断连，置错并唤醒可能卡在大块传输、已满回复环或读取中的消费者，等消费者退出后再解除映射。
+
+`asg_created` 统计已成功握手的连接，`asg_notifications` 统计已读取的有效提醒字节，`asg_errors` 统计连接与通知错误。提醒允许合并，不能据此推算唤醒次数或命令条数。旧版 pipe 的字节和 `composes` 扫描计数不能覆盖 ASG，实际出帧需同时检查 `compose_posts`、`native_swaps` 与宿主呈现轨迹。[套接字测试](../../scripts/appos/gfx-reply-test.cpp)覆盖提前通知、多字节校验和双等待者退出，Rust 的 `gfxdev::asg_tests` 覆盖发送队列饱和及断连。
 
 [环形缓冲测试](../../scripts/appos/asg-stream-test.cpp)与当前补丁后的 `host/ring_stream.cpp`、上游 `host/address_space/ring_buffer_unittest.cpp` 一起用 NDK GoogleTest 编译。沿用宿主的 GLES、快照开关和头文件路径，链接 gfxstream 的 `host_address_space`、`host_common`、`common_base` 和 `common_logging` 静态库，Android ARM64 链接使用 `-Wl,-z,max-page-size=16384`。在两台设备上验证并发、唤醒和退出，性能用下面的桌面负载单独测量。
 
