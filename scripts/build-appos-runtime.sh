@@ -59,6 +59,7 @@ else
     : > "$vendor/openavm-keymint-cp2a"
 fi
 cp "$ROOT/scripts/appos/openavm-keymint."{rc,xml} "$vendor/"
+cp "$ROOT/scripts/appos/openavm-display.rc" "$vendor/"
 # Reuse the same pinned Starnix sources and licenses as the interpreter.
 OPENAVM_POLICY_OFFLINE=1 bash "$ROOT/scripts/userspace/policy/build.sh" --static
 cp -R "$ROOT/target/starnix-study/licenses" "$notices/starnix"

@@ -25,6 +25,24 @@ class StageTests(unittest.TestCase):
         self.original = (HERE / "build.prop").read_bytes().replace(b"\r", b"")
         self.prop.write_bytes(self.original)
 
+    def test_media_profiles_and_license_are_staged_together(self):
+        stage_media = runpy.run_path(str(HERE / "stage-vendor.py"))["stage_media"]
+        (self.root / "etc").mkdir()
+        notices = self.root / "notices"
+        notices.mkdir()
+        stage_media(self.root, notices)
+        profiles = self.root / "etc/media_profiles_V1_0.xml"
+        self.assertEqual(profiles.read_bytes(), (HERE / profiles.name).read_bytes())
+        config = ET.parse(profiles).getroot()
+        self.assertEqual(config.tag, "MediaSettings")
+        self.assertTrue(config.findall("CamcorderProfiles"))
+        self.assertTrue(config.findall("VideoEncoderCap"))
+        notice = (notices / "goldfish-media-Apache-2.0.txt").read_bytes()
+        self.assertIn(b"Android Open Source Project", notice)
+        self.assertIn(b"Apache License", notice)
+        with self.assertRaises(FileExistsError):
+            stage_media(self.root, notices)
+
     def test_exact_driver_set_and_no_overwrite(self):
         egl.stage(self.root)
         self.assertEqual(self.prop.read_bytes(), self.original + b"ro.hardware.vulkan=pastel\n")

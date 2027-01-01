@@ -58,6 +58,12 @@ CP2A 的 Tethering APEX 使用 128 字节的套接字存储，DP11 为 192 字�
 
 [离线用例](../../scripts/appos/ubpf-socket-test.c)支持传入 `--framework` 和已校验的 CP2A `netd@funcs.o`，覆盖新旧权限表、TCP 选项和创建者记录。两种 DP11 程序仍沿用原测试入口。V2417A 上 CP2A 的 `netd1shot` 自检以 0 退出，之后启动 SurfaceFlinger 及 Zygote。此结果尚未验证应用实际联网。
 
+### 图形与系统服务
+
+CP2A 显式指定媒体配置文件名。虚拟 Vendor 在该路径提供[原版 Goldfish 配置](../../scripts/appos/media_profiles_V1_0.xml)，供 Zygote 预加载。仅在 CP2A 的系统初始化阶段，使用 [Android 的投屏开关](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/display/DisplayManagerService.java)取消强制投屏，并[关闭着色器预热](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/SurfaceFlinger.cpp)，避免预热阶段创建不受支持的 YV12 纹理。运行时仍可使用 Vulkan。真实应用的 YV12 显示能力尚未验证。
+
+V2417A 进入开机动画。两秒间隔的连续采样中，SurfaceFlinger 进程保持不变，曾短暂观察到 SystemUI 和引导应用。系统服务随后因缺少蓝牙适配器退出。这一阶段尚未完成桌面或 APK 验收。
+
 ## 检查系统文件
 
 在含原生引擎的 Debug 包中，展开已保存的卡刷包并点「检查文件」。[PartitionAudit](../../host-app/app/src/main/java/org/openavm/storage/PartitionAudit.kt) 同样负责新包的临时检查。它调用 AppOS 的 ext4、EROFS 和 APEX 解包器，检查普通文件时将无需再读的内容解码到空输出流，保留系统属性、策略、清单和 APEX 等检查输入。临时结果不会生成可安装索引。详见[分区适配](../../scripts/appos/openavm_partitions.rs)和[流式读取补丁](../../scripts/appos/partition-stream.patch)。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Stage Cuttlefish 17174557 Guest policy and its notice from the local CI cache."""
+"""Stage Cuttlefish Guest policy and the AOSP emulator's media profiles."""
 
 import gzip
 import hashlib
@@ -87,6 +87,17 @@ def production_policy(cil: bytes) -> bytes:
     return result
 
 
+def stage_media(vendor: Path, notices: Path) -> None:
+    profiles = checked(Path(__file__).with_name("media_profiles_V1_0.xml"), 18462,
+                       "601701d8f66181c17637c01b4a7fbef7ff0267eedd7c82b04a3f0933169fae97")
+    with (vendor / "etc/media_profiles_V1_0.xml").open("xb") as out:
+        out.write(profiles)
+    with (notices / "goldfish-media-Apache-2.0.txt").open("xb") as out:
+        out.write(b"AOSP device/generic/goldfish codecs/media/profiles.xml 296e55aa0244e8929e393e00e34471fef2a5d662\n"
+                  b"Copyright (C) 2010 The Android Open Source Project\n\n")
+        out.write((Path(__file__).resolve().parents[2] / "LICENSES/Apache-2.0.txt").read_bytes())
+
+
 def stage(vendor: Path, notices: Path) -> None:
     if vendor.is_symlink() or notices.is_symlink() or notices.resolve().is_relative_to(vendor.resolve()):
         raise ValueError("expected separate Vendor and notice directories")
@@ -99,6 +110,7 @@ def stage(vendor: Path, notices: Path) -> None:
         out.write(text)
     dest = vendor / "etc/selinux"
     dest.mkdir(parents=True)
+    stage_media(vendor, notices)
     for name, data in files.items():
         with (dest / name).open("xb") as out:
             out.write(data)

@@ -101,6 +101,8 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 ### 后端 B · 镜像检查与用户态执行
 
+[虚拟 Vendor 的媒体配置](scripts/appos/media_profiles_V1_0.xml)原样复用 AOSP [Goldfish profiles.xml](https://android.googlesource.com/device/generic/goldfish/+/296e55aa0244e8929e393e00e34471fef2a5d662/codecs/media/profiles.xml)（Android 17，`296e55aa`，Copyright (C) 2010 The Android Open Source Project，[Apache-2.0](LICENSES/Apache-2.0.txt)）。仅为 CP2A 提供其系统属性指定的文件名。保留原文件声明，随调试运行时附带许可。配置不代表宿主相机已接通。
+
 [openavm-userspace](crates/openavm-userspace/Cargo.toml) 的 Rust 组件取自 crates.io。[Cargo.lock](Cargo.lock) 记录实际版本、传递依赖和包校验值。下表链接到发布包标记的上游源码提交。这四个组件合用时至少需要 Rust 1.89。
 
 | 组件及锁定版本 | 上游许可 | 选型、维护与边界 |

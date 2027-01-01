@@ -196,6 +196,13 @@ impl Storage {
         if self.framework_image() {
             let erofs = fstab.replacen("/system ext4 ", "/system erofs ", 1);
             put(dir, "etc/fstab.ranchu", erofs.as_bytes())?;
+            // CP2A sets media.settings.xml explicitly, so libmedia does not
+            // fall back to the default during Zygote's MediaProfiles preload.
+            put(
+                dir,
+                "etc/media_profiles_vendor.xml",
+                include_bytes!("openavm_vendor/etc/media_profiles_V1_0.xml"),
+            )?;
         } else {
             put(dir, "etc/fstab.ranchu", fstab.as_bytes())?;
         }

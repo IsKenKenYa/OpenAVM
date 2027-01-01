@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# System properties of the CP2A Guest. The virtual display has no Wi-Fi Direct.
+# Defer shader compilation to avoid the unsupported YV12 warm-up texture.
+on early-init
+    setprop persist.debug.wfd.enable 0
+    setprop service.sf.prime_shader_cache 0

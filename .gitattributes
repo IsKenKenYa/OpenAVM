@@ -2,5 +2,6 @@
 *.patch text eol=lf
 scripts/appos/fstab.* text eol=lf
 scripts/appos/*.rc text eol=lf
+scripts/appos/media_profiles_V1_0.xml text eol=lf
 guest-vendor/etc/init/*.rc text eol=lf
 guest-vendor/etc/selinux/*.txt text eol=lf

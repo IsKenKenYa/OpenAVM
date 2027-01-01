@@ -13,6 +13,12 @@ use std::path::Path;
 
 const KEYMINT: &str = "/system/bin/openavm-keymint";
 const CP2A_KEYMINT: &[u8] = include_bytes!("openavm_vendor/openavm-keymint-cp2a");
+const CP2A_DISPLAY: (&str, &[u8], u32, &str) = (
+    "/system/etc/init/openavm-display.rc",
+    include_bytes!("openavm_vendor/openavm-display.rc"),
+    0o644,
+    "system_file",
+);
 const FILES: &[(&str, &[u8], u32, &str)] = &[
     (
         KEYMINT,
@@ -94,7 +100,8 @@ impl Store {
         let base = self.dir.join("extra");
         directory(&base)?;
         let mut ino = self.entries.values().map(|e| e.ino).max().unwrap_or(1);
-        for (path, bytes, mode, label) in FILES.iter().copied() {
+        let files = FILES.iter().copied().chain(framework.then_some(CP2A_DISPLAY));
+        for (path, bytes, mode, label) in files {
             let bytes = if framework && path == KEYMINT {
                 CP2A_KEYMINT
             } else {
@@ -187,7 +194,9 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(CP2A_KEYMINT));
         assert_eq!(store.entry(KEYMINT).unwrap().target, digest);
         assert_ne!(CP2A_KEYMINT, FILES[0].1);
-        assert_eq!(store.extra.len(), FILES.len());
+        assert_eq!(store.extra.len(), FILES.len() + 1);
+        assert!(store.entry(CP2A_DISPLAY.0).is_some());
+        assert!(fixture.load()?.entry(CP2A_DISPLAY.0).is_none());
         Ok(())
     }
 
