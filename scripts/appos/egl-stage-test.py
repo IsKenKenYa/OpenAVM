@@ -172,6 +172,16 @@ class StageTests(unittest.TestCase):
         for name in ("persist.sys.force_ignore_blur", "ro.surface_flinger.supports_background_blur"):
             self.assertNotIn(name, goldfish + framework)
 
+    def test_only_framework_ranchu_disables_per_uid_frame_rate_divisors(self):
+        egl.stage(self.root)
+        framework = (HERE / "openavm-display.rc").read_text(encoding="utf-8")
+        override = "ro.surface_flinger.enable_frame_rate_override"
+        self.assertIn("on early-init && property:ro.hardware.egl=emulation\n"
+                      f"    setprop {override} false", framework)
+        self.assertEqual(framework.count(override), 1)
+        for name in ("goldfish.rc", "goldfish.prop"):
+            self.assertNotIn(override, (self.root / name).read_text(encoding="utf-8"))
+
     def test_primary_display_uses_the_negotiated_hwc_rate(self):
         egl.stage(self.root)
         config = (self.root / "display_port_0.xml").read_text(encoding="utf-8")
