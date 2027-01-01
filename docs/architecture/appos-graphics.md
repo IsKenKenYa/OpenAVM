@@ -109,7 +109,9 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 **可选 Ranchu Vulkan**　在第 1 步的命令末尾加 `--vulkan`，从相同 Vendor 验证 [Vulkan 驱动、zlib 和 Zstandard](../../scripts/appos/goldfish-vulkan-17096306.txt)。使用第 2 步的方式额外导入 `openavm-goldfish-17096306-vulkan.tar`。它有独立目录，共 50 个文件，含 46 个 ARM64 ELF。保留原来的 47 文件 GLES 缓存。两个归档都只用于本机调试。
 
-开启 GPU 桌面后可勾选「优先使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`、关闭 Zygote 的 GL 预加载并使用 SkiaVk。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+开启 GPU 桌面后可勾选「优先使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
+
+**Zygote 与系统效果**　常规 Ranchu Vulkan 实例沿用 Goldfish 的预加载策略。CP2A 在同一个入口初始化 HWUI 的模糊着色器，跳过整个入口会导致桌面或设置进程缺少效果对象。若此时加载 Vulkan，进程专属的 Goldfish 连接会触发 Zygote 的文件描述符检查。[系统侧 init 配置](../../scripts/appos/openavm-display.rc)让 Zygote 走 [EGL 预加载](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/libs/hwui/apex/jni_runtime.cpp)，等 [SystemServer](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/java/com/android/server/SystemServer.java) 发布启动计数再让应用使用 SkiaVk。保留原系统的背景模糊设置和文件描述符检查。回归时分别在桌面与浅色设置页展开左右面板，检查背景随内容变化、文字对比度和进程连续性。另查驱动映射、Vulkan 提交和实际呈现时间。
 
 选择「记住图形设置」后，普通启动和启动并安装均在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。诊断不会写入 GPU 偏好。
 

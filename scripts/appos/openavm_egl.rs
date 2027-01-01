@@ -399,7 +399,7 @@ pub(super) struct Services {
 
 // The Ranchu services and mapper must use the same gralloc handles as the
 // emulation drivers. Do not mix in the Cuttlefish V2, minigbm or DRM HALs.
-fn stage_goldfish(dir: &str) -> Result<Services, i32> {
+fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
     // The direct surface has no CPU bitmap. Let Android's input policy wake
     // this AppOS evdev touchscreen, even when the display isn't posting.
     stage_dir(dir, "usr", "vendor_file")?;
@@ -449,9 +449,11 @@ fn stage_goldfish(dir: &str) -> Result<Services, i32> {
     let mut props = include_bytes!("goldfish.prop").to_vec();
     if vulkan {
         props.extend_from_slice(b"ro.hardware.vulkan=ranchu\n");
-        // Match Goldfish vendor_common.mk. A preloaded driver can leave a
-        // process-bound Goldfish connection in Zygote before app forks.
-        props.extend_from_slice(b"ro.zygote.disable_gl_preload=1\n");
+        // CP2A also initializes its HWUI effects in the graphics preload.
+        // Its display rc keeps the process-bound Vulkan driver out of Zygote.
+        if !framework_image {
+            props.extend_from_slice(b"ro.zygote.disable_gl_preload=1\n");
+        }
     }
     put(dir, "build.prop", &props)?;
     // Goldfish HWC3 uses port 0. Without DisplayDeviceConfig, DP11's default
@@ -545,7 +547,7 @@ pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     stage_dir(dir, "bin", "vendor_file")?;
     stage_dir(dir, "etc/vintf/manifest", "vendor_configs_file")?;
     let mut services = if goldfish_nonce().is_some() {
-        stage_goldfish(dir)?
+        stage_goldfish(dir, storage.framework_image())?
     } else {
         stage_cuttlefish(storage, dir)?
     };

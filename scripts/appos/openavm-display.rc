@@ -5,6 +5,15 @@ on early-init
     setprop persist.debug.wfd.enable 0
     setprop service.sf.prime_shader_cache 0
 
+# Keep the stock shader preload on EGL, including on a Zygote restart.
+# Ranchu Vulkan opens a per-process graphics channel that cannot cross fork.
+on property:init.svc.zygote=running && property:ro.hardware.vulkan=ranchu
+    setprop debug.hwui.renderer skiagl
+
+# Android publishes this after the fork, before starting applications.
+on property:sys.system_server.start_count=* && property:ro.hardware.vulkan=ranchu
+    setprop debug.hwui.renderer skiavk
+
 # CP2A defines a read-only physical density. Use SurfaceFlinger's emulator
 # override when the virtual display supplies its own density.
 on early-init && property:ro.boot.qemu.lcd_density=*

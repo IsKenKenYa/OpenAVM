@@ -155,6 +155,23 @@ class StageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate profiles"):
             goldfish["pinned_files"](radios=True, vulkan=True)
 
+    def test_framework_keeps_effects_and_opens_vulkan_after_fork(self):
+        egl.stage(self.root)
+        goldfish = (self.root / "goldfish.rc").read_text(encoding="utf-8")
+        framework = (HERE / "openavm-display.rc").read_text(encoding="utf-8")
+        self.assertNotIn("ro.zygote.disable_gl_preload", (self.root / "goldfish.prop").read_text())
+        early = "on early-init && property:ro.hardware.vulkan=ranchu"
+        self.assertIn(early + "\n    setprop debug.renderengine.backend skiavkthreaded", goldfish)
+        self.assertIn(early + " && property:ro.zygote.disable_gl_preload=1\n"
+                      "    setprop debug.hwui.renderer skiavk", goldfish)
+        self.assertEqual(goldfish.count("setprop debug.hwui.renderer skiavk"), 1)
+        for event, renderer in (("init.svc.zygote=running", "skiagl"),
+                                ("sys.system_server.start_count=*", "skiavk")):
+            self.assertIn(f"on property:{event} && property:ro.hardware.vulkan=ranchu\n"
+                          f"    setprop debug.hwui.renderer {renderer}", framework)
+        for name in ("persist.sys.force_ignore_blur", "ro.surface_flinger.supports_background_blur"):
+            self.assertNotIn(name, goldfish + framework)
+
     def test_primary_display_uses_the_negotiated_hwc_rate(self):
         egl.stage(self.root)
         config = (self.root / "display_port_0.xml").read_text(encoding="utf-8")

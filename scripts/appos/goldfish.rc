@@ -10,11 +10,13 @@ on early-init
     setprop debug.renderengine.backend skiaglthreaded
     setprop ro.surface_flinger.renderengine_graphite_vulkan false
 
-# Only the verified Ranchu profile sets this property and disables the
-# Goldfish Zygote GL preload. Leave the base image on SkiaGL.
+# SurfaceFlinger has its own process. It can use Vulkan before Zygote.
 on early-init && property:ro.hardware.vulkan=ranchu
-    setprop debug.hwui.renderer skiavk
     setprop debug.renderengine.backend skiavkthreaded
+
+# With preload enabled, openavm-display.rc switches HWUI after the fork.
+on early-init && property:ro.hardware.vulkan=ranchu && property:ro.zygote.disable_gl_preload=1
+    setprop debug.hwui.renderer skiavk
 
 service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.allocator-service.ranchu
     class hal animation
