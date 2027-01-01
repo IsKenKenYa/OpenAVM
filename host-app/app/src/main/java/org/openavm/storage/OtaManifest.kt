@@ -27,7 +27,11 @@ internal data class OtaPartition(
 internal val systemImages = listOf("system", "system_ext", "product", "vendor", "odm", "mi_ext")
 private const val GIB = 1L shl 30
 
-internal data class OtaExtraction(val partitions: List<String>, val bytes: Long) {
+internal fun partitionDigestRow(name: String, size: Long, hash: ByteArray) = "$name $size ${hash.toHexString()}"
+
+internal data class OtaExtraction(
+    val partitions: List<String>, val bytes: Long, val targetRows: List<String> = emptyList(),
+) {
     // Check the output limit before adding the reserve, even for a manifest near Long.MAX_VALUE.
     val requiredBytes: Long? = if (bytes <= 32 * GIB) bytes + GIB else null
 }
@@ -88,6 +92,7 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
     // the manifest's block size, delta version and partial-update flag are known.
     private data class Coverage(
         val bytes: Long, val endBlock: Long, val hasGap: Boolean, val directlyWritable: Boolean,
+        val hash: ByteArray?,
     ) {
         fun complete(block: Long) = !hasGap && endBlock == bytes / block && bytes % block == 0L
     }
@@ -154,9 +159,15 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
                 val target = coverage.getValue(name)
                 target.directlyWritable && target.complete(blockSize)
             }
+        // Keep just the selected target identities for a picker preview.
+        // Only extraction retains the operation plan and verifies each image.
+        val targetRows = selected.mapNotNull { name ->
+            val target = coverage.getValue(name)
+            target.hash?.let { partitionDigestRow(name, target.bytes, it) }
+        }
         return OtaManifest(
             coverage.keys.toList(), incremental, expanded, dynamic, partial, operations, blockSize, hasSystemPayload,
-            OtaExtraction(selected, selected.sumOf { coverage.getValue(it).bytes }), plan.orEmpty(),
+            OtaExtraction(selected, selected.sumOf { coverage.getValue(it).bytes }, targetRows), plan.orEmpty(),
             independentPartial = independent,
         )
     }
@@ -219,7 +230,7 @@ private class ManifestReader(private val input: CodedInputStream, capturePlan: B
             if (range.startBlock > end) gap = true
             end = range.startBlock + range.blockCount
         }
-        coverage[id] = Coverage(bytes, end, gap, supported && !generated && hash != null)
+        coverage[id] = Coverage(bytes, end, gap, supported && !generated && hash != null, hash)
         if (id == "system") hasSystemPayload = hasReplacement
         expanded += bytes
         plan?.add(OtaPartition(id, bytes, hash, steps.orEmpty(), generated))

@@ -13,22 +13,24 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** DP11.261030.003 + Cuttlefish 17174557. Only AppOsRuntime runs this compiler. */
+/** The two pinned Android 17 platforms share the virtual Cuttlefish 17174557 vendor. */
 internal object NativePolicy {
     private val publish = Mutex()
-    private const val SIZE = 889_797
-    private const val SHA256 = "16bf6d878ddb15a939f6de4e9d641c4fdf353b16441f9d783677f60803ebae6e"
 
-    private fun verified(path: Path): ByteArray {
-        check(Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == SIZE.toLong()) {
+    private class Pin(val size: Int, val sha256: String)
+    private val dp11 = Pin(889_797, "16bf6d878ddb15a939f6de4e9d641c4fdf353b16441f9d783677f60803ebae6e")
+    private val cp2a = Pin(1_172_152, "8b1c3cc59a32be73751d82639244e36a01ae52693e10c9612ee3c631eab2ef55")
+
+    private fun Pin.verified(path: Path): ByteArray {
+        check(Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == size.toLong()) {
             "原生 Guest 策略文件类型或长度不符"
         }
-        val bytes = ByteArray(SIZE)
+        val bytes = ByteArray(size)
         DataInputStream(Files.newInputStream(path, NOFOLLOW_LINKS)).use {
             it.readFully(bytes)
             check(it.read() == -1) { "原生 Guest 策略长度发生变化" }
         }
-        check(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == SHA256) {
+        check(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == sha256) {
             "原生 Guest 策略摘要不符"
         }
         return bytes
@@ -37,6 +39,13 @@ internal object NativePolicy {
     /** Called after @image has initialized rw/data and the store has been verified.
      * Returns true for a new compilation, false for a verified cache hit. */
     suspend fun prepare(guest: File, compile: suspend (List<String>) -> Unit): Boolean {
+        // Mirror the native layout gate. Never select a policy by the output's size or digest.
+        check(guest.parentFile?.name == "no_backup") { "原生 Guest 数据目录无效" }
+        val pin = when (guest.name) {
+            "appos-guest", "appos-ota" -> dp11
+            "appos-framework" -> cp2a
+            else -> error("原生 Guest 数据目录无效")
+        }
         val rw = guest.resolve("rw")
         val data = rw.resolve("data")
         fun checkDirs() {
@@ -47,7 +56,7 @@ internal object NativePolicy {
         checkDirs()
         val target = rw.toPath().resolve("openavm-v33.policy")
         if (Files.exists(target, NOFOLLOW_LINKS)) {
-            verified(target)
+            pin.verified(target)
             return false
         }
         val output = Files.createTempFile(data.toPath(), "openavm-", ".policy")
@@ -63,7 +72,7 @@ internal object NativePolicy {
                 "/system/etc/selinux/plat_sepolicy_genfs_202604.cil",
             ))
             checkDirs()
-            val bytes = verified(output)
+            val bytes = pin.verified(output)
             // Publish outside Guest /data. V2417A denies hard links to app files.
             // Serialize the same-directory move and never request replacement.
             val pending = Files.createTempFile(rw.toPath(), ".openavm-", ".pending")

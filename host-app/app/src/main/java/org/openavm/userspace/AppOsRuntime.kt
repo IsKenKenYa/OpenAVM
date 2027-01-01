@@ -27,14 +27,26 @@ import org.openavm.storage.currentPreparedRom
 internal fun ApplicationInfo.runnerPrefix(): String =
     if (BuildConfig.APPOS_RUNTIME) "$nativeLibraryDir/" else "$sourceDir!/lib/arm64-v8a/"
 
-/** The two slots deliberately never share a writable layer, even for identical system bytes. */
+/** Slots never share a writable layer, even for identical system bytes. */
 internal sealed class AppOsSource(val guest: String, val image: String) {
     data object Gsi : AppOsSource("no_backup/appos-guest", "files/images/system-gsi.img")
-    data class Ota(val id: String) : AppOsSource("no_backup/appos-ota", "no_backup/ota-images/ready/system.img")
+    data class Ota(val id: String, val framework: Boolean = false) : AppOsSource(
+        guestRoot(framework), "${imageRoot(framework)}/system.img",
+    ) {
+        companion object {
+            fun guestRoot(framework: Boolean) =
+                if (framework) "no_backup/appos-framework" else "no_backup/appos-ota"
+            fun imageRoot(framework: Boolean) =
+                if (framework) "no_backup/ota-framework/ready" else "no_backup/ota-images/ready"
+        }
+    }
+
+    val isFramework get() = this is Ota && framework
+    val build get() = if (isFramework) "CP2A.260605.016" else "DP11.261030.003"
+    val apexCount get() = if (isFramework) 39 else 44
 }
 
 internal object AppOsRuntime {
-    private const val BUILD = "DP11.261030.003"
     // The preview request, input channel and diagnostic log are process-wide.
     private val active = Mutex()
 
@@ -47,7 +59,6 @@ internal object AppOsRuntime {
         }
     }
     private const val BOOTSTRAP = "/system/bin/bootstrap/linker64"
-    private const val READY = "OPENAVM_APPOS_STORE_V1 build=$BUILD apex=44 created="
 
     private fun GuestOutput.clean() = !timedOut && !pipeIncomplete && exitCode == 0
 
@@ -75,14 +86,16 @@ internal object AppOsRuntime {
         }
     }
 
-    fun checkedStore(output: GuestOutput): Boolean = output.clean() &&
-        output.output.trimEnd() in setOf(READY + "0", READY + "1")
+    fun checkedStore(output: GuestOutput, source: AppOsSource = AppOsSource.Gsi): Boolean {
+        val prefix = "OPENAVM_APPOS_STORE_V1 build=${source.build} apex=${source.apexCount} created="
+        return output.clean() && output.output.trimEnd() in setOf(prefix + "0", prefix + "1")
+    }
 
     fun checkedLinker(output: GuestOutput): Boolean = output.clean() &&
         output.output.lineSequence().firstOrNull() == "Usage: $BOOTSTRAP [--list] PROGRAM [ARGS-FOR-PROGRAM...]" &&
         "PT_INTERP" in output.output
 
-    // Fixed GSI's bootstrap linker reports a vdso and 26 resolved dependencies.
+    // Each bootstrap linker reports a vdso and its complete DT_NEEDED closure.
     // Check the paths it selected without retaining its addresses.
     private val initLibraries = setOf(
         "base", "bootloader_message", "cutils", "ext4_utils", "fs_mgr", "gsi", "log", "logwrap", "lp",
@@ -90,16 +103,24 @@ internal object AppOsRuntime {
         "c", "m", "dl", "z", "ext2_uuid", "crypto", "crypto_utils", "sparse", "jsoncpp", "lzma",
     ).map { "lib$it.so" }.toSet()
 
-    fun checkedInitLibraries(output: GuestOutput): Boolean {
+    private val frameworkInitLibraries = initLibraries - "libbootloader_message.so" + setOf(
+        "libPlatformProperties.so", "lib_cust_mount_helper.so", "lib_opcust_mount_helper.so",
+        "libssl.so", "soc_flags_lib_cc.so", "libfec.so", "libfec_rs.so", "libpcre2.so",
+        "libpackagelistparser.so", "libvndksupport.so", "libaconfig_storage_read_api_cc.so", "libdl_android.so",
+    )
+
+    fun checkedInitLibraries(output: GuestOutput, source: AppOsSource = AppOsSource.Gsi): Boolean {
         if (!output.clean()) return false
+        val expected = if (source.isFramework) frameworkInitLibraries else initLibraries
         val lines = output.output.trim().lines()
-        if (lines.size != 1 + initLibraries.size || !lines.first().startsWith("linux-vdso.so.1 => [vdso] ")) return false
+        if (lines.size != 1 + expected.size || !lines.first().startsWith("linux-vdso.so.1 => [vdso] ")) return false
         val matched = mutableSetOf<String>()
         for (line in lines.drop(1)) {
             val name = line.trim().substringBefore(" => ")
             val path = line.substringAfter(" => ").substringBefore(" (")
-            val dir = if (name in setOf("libc.so", "libm.so", "libdl.so")) "/system/lib64/bootstrap" else "/system/lib64"
-            if (name !in initLibraries || !matched.add(name) || path != "$dir/$name") return false
+            val dir = if (name in setOf("libc.so", "libm.so", "libdl.so", "libdl_android.so"))
+                "/system/lib64/bootstrap" else "/system/lib64"
+            if (name !in expected || !matched.add(name) || path != "$dir/$name") return false
         }
         return true
     }
@@ -111,26 +132,27 @@ internal object AppOsRuntime {
         SECOND_STAGE("已验证 Guest 策略并进入 init 第二阶段"),
         BOOTSTRAP("已加载 Guest 策略并激活 4 个引导 APEX"),
         POST_DATA("已加载 Guest 策略、激活 4 个引导 APEX，进入 post-fs-data"),
-        APEX_ACTIVATED("apexd 已激活全部 44 个 APEX"),
-        APEX_CONFIGURED("已激活 44 个 APEX，perform_apex_config 成功"),
-        ART_BOOT("已激活 44 个 APEX，art_boot 正常退出"),
-        BPF_FAILED("已激活 44 个 APEX，art_boot 正常退出。bpfloader 启动失败"),
-        BPF_JIT_FAILED("已激活 44 个 APEX，art_boot 正常退出。bpfloader 报告 eBPF JIT 失败"),
-        BPF_HANDOFF_FAILED("已激活 44 个 APEX，art_boot 正常退出。网络 BPF 加载完成，后续加载失败"),
-        BPF_EXITED("已激活 44 个 APEX，art_boot 和 bpfloader 均正常退出"),
-        NETD_ABORTED("已激活 44 个 APEX，bpfloader 正常退出。网络初始化进程 netd1shot 异常中止"),
-        NETD_RESTARTS("已激活 44 个 APEX。网络服务 netd 反复退出（状态 4），Zygote 随后被终止"),
-        ZYGOTE_ABORTED("已激活 44 个 APEX。Zygote 异常中止（SIGABRT）"),
-        ALLOCATOR_FAILED("已激活 44 个 APEX。图形缓冲区分配服务退出（状态 1）"),
-        SERVER_WAITING_FOR_GRAPHICS("已激活 44 个 APEX。system_server 已运行并等待 SurfaceFlinger，图形缓冲区分配服务退出（状态 1）"),
-        SURFACEFLINGER_ABORTED("已激活 44 个 APEX。SurfaceFlinger 异常中止（SIGABRT）"),
-        SERVER_HAL_QUERY("已激活 44 个 APEX，system_server 已查询硬件服务"),
-        SERVER_RESTARTS("已激活 44 个 APEX。开机动画进程已启动。多轮 system_server 查询硬件服务后，Zygote 均被终止"),
-        ZYGOTE_AND_ALLOCATOR_FAILED("已激活 44 个 APEX。Zygote 异常中止（SIGABRT），图形缓冲区分配服务退出（状态 1）"),
-        ZYGOTE_STARTED("已激活 44 个 APEX，init 已启动 Zygote 进程，尚未确认就绪"),
+        APEX_ACTIVATED("apexd 已激活全部 APEX"),
+        APEX_CONFIGURED("已激活 APEX，perform_apex_config 成功"),
+        ART_BOOT("已激活 APEX，art_boot 正常退出"),
+        BPF_FAILED("已激活 APEX，art_boot 正常退出。bpfloader 启动失败"),
+        BPF_JIT_FAILED("已激活 APEX，art_boot 正常退出。bpfloader 报告 eBPF JIT 失败"),
+        BPF_HANDOFF_FAILED("已激活 APEX，art_boot 正常退出。网络 BPF 加载完成，后续加载失败"),
+        BPF_EXITED("已激活 APEX，art_boot 和 bpfloader 均正常退出"),
+        NETD_ABORTED("已激活 APEX，bpfloader 正常退出。网络初始化进程 netd1shot 异常中止"),
+        NETD_RESTARTS("已激活 APEX。网络服务 netd 反复退出（状态 4），Zygote 随后被终止"),
+        ZYGOTE_ABORTED("已激活 APEX。Zygote 异常中止（SIGABRT）"),
+        ALLOCATOR_FAILED("已激活 APEX。图形缓冲区分配服务退出（状态 1）"),
+        SERVER_WAITING_FOR_GRAPHICS("已激活 APEX。system_server 已运行并等待 SurfaceFlinger，图形缓冲区分配服务退出（状态 1）"),
+        SURFACEFLINGER_ABORTED("已激活 APEX。SurfaceFlinger 异常中止（SIGABRT）"),
+        SERVER_HAL_QUERY("已激活 APEX，system_server 已查询硬件服务"),
+        SERVER_RESTARTS("已激活 APEX。开机动画进程已启动。多轮 system_server 查询硬件服务后，Zygote 均被终止"),
+        ZYGOTE_AND_ALLOCATOR_FAILED("已激活 APEX。Zygote 异常中止（SIGABRT），图形缓冲区分配服务退出（状态 1）"),
+        ZYGOTE_STARTED("已激活 APEX，init 已启动 Zygote 进程，尚未确认就绪"),
     }
 
     private const val RECEIPT = "appos-kernel: selinux: verified v33 MLS bytes=889797 allow=1 deny=1"
+    private const val FRAMEWORK_RECEIPT = "appos-kernel: selinux: verified v33 MLS bytes=1172152 allow=1 deny=1"
     private const val STAMP = """\[[ ]*[0-9]{1,7}\.[0-9]{6}] """
     private val loading = Regex(STAMP + "init: Loading SELinux policy")
     private val second = Regex(STAMP + "init: init second stage started!")
@@ -138,7 +160,7 @@ internal object AppOsRuntime {
     private val exited = Regex(STAMP +
         """init: Service 'apexd-bootstrap' \(pid [0-9]+\) exited with status 0 waiting took [0-9.]+ seconds""")
     private val postData = Regex(STAMP + """init: processing action \(post-fs-data\) from \(/system/etc/init/hw/init\.rc:[0-9]+\)""")
-    private val activated = Regex(STAMP + """apexd: Activated 44 packages\. duration=[0-9]+ms""")
+    private val activated = Regex(STAMP + """apexd: Activated (44|39) packages\. duration=[0-9]+ms""")
     private val configured = Regex(STAMP + """init: Command 'perform_apex_config' action=post-fs-data """ +
         """\(/system/etc/init/hw/init\.rc:[0-9]+\) took [0-9]+ms and succeeded""")
     private const val DURATION = """ waiting took [0-9]+\.[0-9]+ seconds"""
@@ -245,19 +267,22 @@ internal object AppOsRuntime {
             daemonStart, daemonFailed, zygoteStart, zygoteExit, allocatorStart, allocatorExit, serverWaiting,
             surfaceStart, surfaceExit, animationStart, serverQuery, displayRecord, serviceRecord, completedAction,
             drmFailure, networkRecord, outboundRecord)
-            .joinToString("|", "^(?:$RECEIPT|", ")$") { it.pattern },
+            .joinToString("|", "^(?:$RECEIPT|$FRAMEWORK_RECEIPT|", ")$") { it.pattern },
         RegexOption.MULTILINE,
     )
 
-    internal fun bootStep(log: String): BootStep {
+    internal fun bootStep(log: String, source: AppOsSource = AppOsSource.Gsi): BootStep {
         val lines = log.lines()
         if (TRUNCATED_EVIDENCE in lines) return BootStep.NO_REPORT
         if (lines.any { it.startsWith("appos-kernel: selinux: policy validation failed") ||
                 it.startsWith("appos-kernel: selinux: untrusted policy ") ||
                 it.contains("init: SELinux:  Could not load policy:") }) return BootStep.REJECTED
         val load = lines.indexOfFirst(loading::matches)
-        val verified = lines.indexOf(RECEIPT)
-        if (load < 0 || verified <= load || lines.lastIndexOf(RECEIPT) != verified) return BootStep.NO_REPORT
+        val receipt = if (source.isFramework) FRAMEWORK_RECEIPT else RECEIPT
+        val verified = lines.indexOf(receipt)
+        if (load < 0 || verified <= load || lines.count { it == RECEIPT || it == FRAMEWORK_RECEIPT } != 1) {
+            return BootStep.NO_REPORT
+        }
         val stage = lines.indexOfFirst(second::matches)
         if (stage <= verified) return BootStep.POLICY
         val count = lines.indexOfFirst(bootstrap::matches)
@@ -266,7 +291,9 @@ internal object AppOsRuntime {
         val post = lines.indexOfFirst(postData::matches)
         if (post <= exit) return BootStep.BOOTSTRAP
         val apex = lines.indexOfFirst(activated::matches)
-        if (apex <= post) return BootStep.POST_DATA
+        if (apex <= post || activated.matchEntire(lines[apex])?.groupValues?.get(1) != source.apexCount.toString()) {
+            return BootStep.POST_DATA
+        }
         val config = lines.indexOfFirst(configured::matches)
         // Fast init actions can omit the timing message. In that case use
         // the next service's own exit record without certifying the command.
@@ -410,7 +437,7 @@ internal object AppOsRuntime {
     ) = buildMap {
         put("PATH", "/system/bin")
         put("APPOS_GUEST_DIR", source.guest)
-        put("APPOS_EXPECT_BUILD", BUILD)
+        put("APPOS_EXPECT_BUILD", source.build)
         if ((stage == "store" || stage == "files") && source is AppOsSource.Ota) {
             put("OPENAVM_PREPARED_ID", source.id)
         }
@@ -497,8 +524,10 @@ internal object AppOsRuntime {
                 }
             }
             if (source is AppOsSource.Ota) {
-                val current = currentPreparedRom(context)
-                require(current?.id == source.id && current.pinnedDp11) { "提取的分区已更改，请重新选择" }
+                val current = currentPreparedRom(context, framework = source.framework)
+                require(current?.id == source.id && current.bootable && current.pinnedFramework == source.framework) {
+                    "提取的分区已更改，请重新选择"
+                }
             }
             val image = base.resolve(source.image)
             require(image.canonicalFile == image && Files.isRegularFile(image.toPath(), NOFOLLOW_LINKS)) {
@@ -509,11 +538,18 @@ internal object AppOsRuntime {
             if (!Files.exists(store.toPath(), NOFOLLOW_LINKS)) Files.createDirectory(store.toPath())
             require(Files.isDirectory(store.toPath(), NOFOLLOW_LINKS))
             if (!store.resolve("store.current").isFile) {
-                check(StatFs(store.path).availableBytes >= 5L * 1024 * 1024 * 1024) { "原生镜像准备需要 5 GiB 可用空间" }
+                val requiredGiB = if (source.isFramework) 12L else 5L
+                check(StatFs(store.path).availableBytes >= requiredGiB * 1024 * 1024 * 1024) {
+                    "原生镜像准备需要 $requiredGiB GiB 可用空间"
+                }
             }
-            val slot = if (source is AppOsSource.Ota) "ota" else "gsi"
+            val slot = when {
+                source.isFramework -> "framework"
+                source is AppOsSource.Ota -> "ota"
+                else -> "gsi"
+            }
             val file = context.cacheDir.resolve("appos.log")
-            file.writeText("run=$id build=$BUILD slot=$slot\n")
+            file.writeText("run=$id build=${source.build} slot=$slot\n")
             base to file
         }
         fun frameReport() = gfxSummary ?: if (desktop != null) null else
@@ -580,7 +616,7 @@ internal object AppOsRuntime {
                 val valid = verify(result)
                 val elapsed = (System.nanoTime() - begin) / 1_000_000
                 // Do not persist registers, addresses, or raw Guest stderr.
-                val reason = if (stage == "init") bootStep(result.stderr).name
+                val reason = if (stage == "init") bootStep(result.stderr, source).name
                 else if (!valid) result.stderr.lineSequence().lastOrNull {
                     it.startsWith("appos-kernel: first stage:") || it.startsWith("appos-unpack:")
                 }
@@ -604,7 +640,8 @@ internal object AppOsRuntime {
         call("loader", loader, 10_000L, ::checkedLoader)
         status = "原生 ARM64 加载器自检通过"
         progress("正在校验 Android 17 镜像并准备持久存储…")
-        val ready = call("store", listOf("$binaries/libapposunpack.so", "openavm-gsi"), 360_000L, ::checkedStore)
+        val ready = call("store", listOf("$binaries/libapposunpack.so", "openavm-gsi"),
+            if (source.isFramework) 900_000L else 360_000L) { checkedStore(it, source) }
         status += if (ready.output.trimEnd().endsWith("=1")) "，已建立镜像存储" else "，已复用镜像存储"
         progress("正在原生运行镜像中的 Android 链接器…")
         call("linker", loader + listOf("@image", BOOTSTRAP, "--help"), 30_000L, ::checkedLinker)
@@ -618,13 +655,13 @@ internal object AppOsRuntime {
         status += if (compiled) "，已联编并校验 Guest 策略" else "，已复核 Guest 策略缓存"
         progress("正在挂载系统分区并解析 init…")
         call("boot-link", loader + listOf("@boot", BOOTSTRAP, "--list", "/system/bin/init"),
-            30_000L, ::checkedInitLibraries)
-        status += "。已解析 init 的 26 个依赖库"
+            30_000L) { checkedInitLibraries(it, source) }
+        status += "。已核对 init 的依赖库"
         progress("正在启动原版 init 并核对 Guest 策略…")
         val init = try {
             withInitDiagnostics(log, id, ::frameReport) {
                 call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE) {
-                    it.clean() && bootStep(it.stderr) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
+                    it.clean() && bootStep(it.stderr, source) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -638,7 +675,7 @@ internal object AppOsRuntime {
             }
             append(end?.message ?: when {
                 init.timedOut -> "启动超时"
-                init.exitCode == 137 && bootStep(init.stderr) in setOf(
+                init.exitCode == 137 && bootStep(init.stderr, source) in setOf(
                     BootStep.BPF_FAILED, BootStep.BPF_JIT_FAILED, BootStep.BPF_HANDOFF_FAILED, BootStep.NETD_ABORTED,
                 ) -> "虚拟系统的网络服务初始化失败（137）"
                 init.exitCode == 137 -> "init 被强制终止（137）。若日志确认系统反复回收子进程，" +
@@ -661,7 +698,7 @@ internal object AppOsRuntime {
         }
         if (!init.timedOut && !init.pipeIncomplete && session.canRememberGpu(gpuPosted, end)) onCleanGpuStop()
         update(UserspaceState(
-            nativeStatus = "$status。${bootStep(init.stderr).message}。$milestone。$frames。$stop。",
+            nativeStatus = "$status。${bootStep(init.stderr, source).message}。$milestone。$frames。$stop。",
             notice = stop,
         ))
     }

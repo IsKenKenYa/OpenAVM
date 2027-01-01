@@ -17,8 +17,11 @@ import org.junit.rules.TemporaryFolder
 class NativePolicyTest {
     @get:Rule val folder = TemporaryFolder()
 
+    private fun guest(name: String = "appos-guest") =
+        folder.newFolder().canonicalFile.resolve("no_backup/$name").apply { assertTrue(mkdirs()) }
+
     @Test fun compilerChecksNeverallowAndRejectsWrongDigestEvenAtExpectedSize() {
-        val guest = folder.newFolder().canonicalFile
+        val guest = guest()
         val data = guest.resolve("rw/data")
         assertTrue(data.mkdirs())
         val paths = mutableSetOf<String>()
@@ -55,8 +58,62 @@ class NativePolicyTest {
         assertEquals(2, paths.size)
     }
 
+    @Test fun onlyTheDedicatedFrameworkDirectoryUsesTheCp2aPin() {
+        for (name in listOf("appos-guest", "appos-ota", "appos-framework")) {
+            val guest = guest(name)
+            val data = guest.resolve("rw/data")
+            assertTrue(data.mkdirs())
+            val cache = guest.resolve("rw/openavm-v33.policy")
+            val expected = if (name == "appos-framework") 1_172_152 else 889_797
+            for (size in listOf(889_797, 1_172_152)) {
+                cache.writeBytes(ByteArray(size))
+                val failure = assertThrows(IllegalStateException::class.java) {
+                    runBlocking { NativePolicy.prepare(guest) { throw AssertionError("must not compile") } }
+                }
+                assertEquals(
+                    if (size == expected) "原生 Guest 策略摘要不符" else "原生 Guest 策略文件类型或长度不符",
+                    failure.message,
+                )
+                assertEquals(size.toLong(), cache.length())
+            }
+        }
+    }
+
+    @Test fun frameworkCompilationUsesTheVirtualVendorAndRejectsACrossedOutput() {
+        val guest = guest("appos-framework")
+        val data = guest.resolve("rw/data")
+        assertTrue(data.mkdirs())
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                NativePolicy.prepare(guest) { args ->
+                    assertFalse("-N" in args)
+                    assertEquals(listOf(
+                        "/vendor/etc/selinux/plat_pub_versioned.cil",
+                        "/vendor/etc/selinux/vendor_sepolicy.cil",
+                    ), args.filter { it.startsWith("/vendor/") })
+                    assertTrue(args.none { it.startsWith("/odm/") || it.startsWith("/mi_ext/") })
+                    val out = args[args.indexOf("-o") + 1]
+                    data.resolve(out.removePrefix("/data/")).writeBytes(ByteArray(889_797))
+                }
+            }
+        }
+        assertEquals("原生 Guest 策略文件类型或长度不符", failure.message)
+        assertTrue(data.listFiles()!!.isEmpty())
+        assertFalse(guest.resolve("rw/openavm-v33.policy").exists())
+    }
+
+    @Test fun refusesUnknownAndMisplacedGuestsBeforeCompilation() {
+        val misplaced = folder.newFolder().canonicalFile.resolve("files/appos-framework")
+        for (guest in listOf(guest("appos-framework-old"), misplaced)) {
+            assertTrue(guest.resolve("rw/data").mkdirs())
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { NativePolicy.prepare(guest) { throw AssertionError("must not compile") } }
+            }
+        }
+    }
+
     @Test fun cancellationOnlyRemovesThePrivateCompilerOutput() {
-        val guest = folder.newFolder().canonicalFile
+        val guest = guest()
         val data = guest.resolve("rw/data")
         assertTrue(data.mkdirs())
         val other = data.resolve("openavm-other.policy").apply { writeText("keep") }
@@ -69,7 +126,7 @@ class NativePolicyTest {
     }
 
     @Test fun invalidCacheIsNeverReplacedOrCompiledOver() {
-        val guest = folder.newFolder().canonicalFile
+        val guest = guest()
         assertTrue(guest.resolve("rw/data").mkdirs())
         val cache = guest.resolve("rw/openavm-v33.policy")
         for (bytes in listOf(ByteArray(7), ByteArray(889_797))) {
@@ -82,7 +139,7 @@ class NativePolicyTest {
     }
 
     @Test fun refusesASymlinkToAnotherGuestDataTree() {
-        val guest = folder.newFolder().canonicalFile
+        val guest = guest()
         val other = folder.newFolder().canonicalFile
         assertTrue(guest.resolve("rw").mkdir())
         try {

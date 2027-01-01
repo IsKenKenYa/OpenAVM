@@ -72,12 +72,16 @@ class GuestStorageUsageTest {
         file("no_backup/appos-ota/store.current.tmp")
         file("no_backup/appos-ota/rw-backup/item")
         file("no_backup/appos-ota-other/rw/data/item")
+        file("no_backup/ota-framework/ready/product.img", 13)
+        file("no_backup/ota-framework/partial/product.img", 32)
+        file("no_backup/appos-framework/store-1/index.jsonl", 9)
+        file("no_backup/appos-framework/rw/data/item", 4)
         val sizes = runBlocking { measureGuestStorage(root, size = Files::size) }
         assertEquals(8L, sizes.getValue(GuestArea.IMAGE))
         assertEquals(7L, sizes.getValue(GuestArea.DATA))
-        assertEquals(14L, sizes.getValue(GuestArea.OTA_IMAGES))
-        assertEquals(35L, sizes.getValue(GuestArea.OTA_INSTANCE))
-        assertEquals(64L, sizes.values.sum())
+        assertEquals(27L, sizes.getValue(GuestArea.OTA_IMAGES))
+        assertEquals(48L, sizes.getValue(GuestArea.OTA_INSTANCE))
+        assertEquals(90L, sizes.values.sum())
     }
 
     @Test fun countsRetainedInstanceWithoutAnyImageAndAppliesTheScanLimit() {

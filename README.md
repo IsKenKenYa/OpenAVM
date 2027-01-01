@@ -26,7 +26,7 @@ GPU 桌面默认只启用一次。勾选「记住图形设置」后，成功显�
 
 在 [V2417A 的早期测试](docs/architecture/native-arm64.md#受限联网)中，Android 17 GSI 使用两种检测地址均能解析 DNS、通过 HTTPS 打开测试页。使用中国大陆地址后，Android 网络验证也通过。可用[联网样例](scripts/guest-network/README.md)分别检查系统验证、域名解析、HTTPS 和直连 TCP、UDP。网络环境与目标服务都会影响结果。
 
-**系统更新包**　在「系统」的「卡刷包检查」中[选择 OTA ZIP 或 payload.bin](docs/architecture/rom-preparation.md)。已有分区时，含原生运行时的 Debug 版可临时检查另一个包，完成后保留原系统。当前仅支持启动已适配的 DP11 单分区镜像。
+**系统更新包**　在「系统」的「卡刷包检查」中[选择 OTA ZIP 或 payload.bin](docs/architecture/rom-preparation.md)。含原生运行时的 Debug 版可临时检查另一个包，也可分别保存 DP11 单分区镜像与 CP2A 六分区样本。DP11 已验证进入桌面，CP2A 为实验适配，两个实例和原 GSI 的应用数据分开保存。
 
 **语言**　可在 Android 的应用语言设置中为 OpenAVM 选择简体中文或英语。导航、首页、设置、安装确认和虚拟机控制已接入系统语言资源。部分诊断和导入详情仍为中文。虚拟机内部语言由 Guest 自行设置。欢迎[参与翻译和验证](CONTRIBUTING.md)。
 
@@ -67,6 +67,8 @@ bash scripts/check-appos-gsi.sh --test-compose  # 离线运行上游合成数据
 # 仅调试软件 KeyMint 需要同一份本机 GSI 作为链接库来源，第二个路径须为新目录
 cargo run --offline -p openavm-userspace --example inspect_gsi -- "$GSI" target/keymint-stage --apexd
 bash scripts/build-keymint-probe.sh target/keymint-stage/system/lib64
+# 可选，支持 CP2A 还需用对应样本的四个系统库单独链接。保留上方 DP11 入口。
+# bash scripts/build-keymint-probe.sh --framework "$CP2A_SYSTEM/lib64"
 bash scripts/userspace/policy/build.sh --test   # Starnix 只读策略查询与反例测试
 bash scripts/userspace/test-guest-caps.sh      # Guest 能力集正反例，Windows 需 VS x64 Native Tools 环境
 bash scripts/build-policy-query.sh      # 调试 APK 中的策略查询工具和许可证

@@ -276,6 +276,29 @@ class OtaManifestTest {
         return header.array() + manifest + auditBlock
     }
 
+    @Test fun frameworkPreviewNeedsAllTargetDigestsAndCannotReplacePayloadVerification() {
+        // Synthetic operation bytes are deliberately invalid. The quick path may
+        // select a slot, but a declared payload hash cannot pass a full read.
+        val targets = frameworkReceipt.drop(1)
+        val body = targets.reversed().mapIndexed { index, row ->
+            val (name, size, digest) = row.split(' ')
+            val bytes = size.toLong()
+            partition(name, bytes, operation(8, index.toLong(), 1, blocks = bytes / 4096), digest.hexToByteArray())
+        }.reduce { a, b -> a + b }
+        val props = "FILE_HASH=" + Base64.getEncoder().encodeToString(frameworkReceipt.first().hexToByteArray())
+        val file = archive(auditPayload(body, minor = 0, partial = false), props = props)
+        val report = inspectRomPackage(file)
+        assertTrue(report.frameworkCandidate)
+        assertTrue(report.manifest.plan.isEmpty())
+        assertEquals(targets, report.manifest.extraction.targetRows)
+        assertFalse(report.copy(payloadSha256 = "0".repeat(64)).frameworkCandidate)
+        assertFalse(report.copy(declaredPayloadHash = null).frameworkCandidate)
+        assertFalse(report.copy(incremental = true).frameworkCandidate)
+        val missing = report.manifest.extraction.copy(targetRows = targets.dropLast(1))
+        assertFalse(report.copy(manifest = report.manifest.copy(extraction = missing)).frameworkCandidate)
+        assertThrows(IllegalArgumentException::class.java) { inspectRomPackage(file) {} }
+    }
+
     @Test fun completePartialTargetsCanOnlyBeAuditedWithOrWithoutAPlan() {
         val system = partition(op = operation(0, size = 4096), hash = sha256(auditBlock))
         val parts = system + partition("vendor", hash = sha256(ByteArray(4096))) + partition("boot")

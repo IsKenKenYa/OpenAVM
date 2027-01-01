@@ -67,7 +67,10 @@ internal fun GuestApkConfirmation(
                             stringResource(R.string.flow_apk_title), Modifier.semantics { heading() },
                             style = type.titleMediumEmphasized, color = colors.onSurface,
                         )
-                        val target = if (apk.source is AppOsSource.Ota) R.string.flow_apk_ota else R.string.flow_apk_gsi
+                        val target = when (val source = apk.source) {
+                            is AppOsSource.Ota -> if (source.framework) R.string.rom_framework_install else R.string.flow_apk_ota
+                            AppOsSource.Gsi -> R.string.flow_apk_gsi
+                        }
                         val subtitle = if (online) R.string.apk_destination_online else R.string.apk_destination_offline
                         Text(stringResource(subtitle, stringResource(target)), style = type.bodySmall)
                     }

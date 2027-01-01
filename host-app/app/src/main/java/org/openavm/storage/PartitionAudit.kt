@@ -58,16 +58,18 @@ internal fun readAuditResult(result: GuestOutput, expected: Int): PartitionAudit
     return report
 }
 
-internal suspend fun auditPreparedRom(context: Context, expectedId: String): PartitionAudit =
-    withContext(Dispatchers.IO) {
-        context.romStore().audit(expectedId, partitionScanner(context, staged = false))
-    }
+internal suspend fun auditPreparedRom(
+    context: Context, expectedId: String, framework: Boolean = false,
+): PartitionAudit = withContext(Dispatchers.IO) {
+    context.romStore(framework).audit(expectedId, partitionScanner(context, staged = false, framework = framework))
+}
 
 internal suspend fun auditRomDocument(
     context: Context, uri: Uri, checked: RomPackageReport, progress: (OtaProgress) -> Unit,
 ): Pair<RomPackageReport, PartitionAudit> = withContext(Dispatchers.IO) {
-    val scan = partitionScanner(context, staged = true)
-    context.romStore().auditDocument(
+    val framework = checked.frameworkCandidate
+    val scan = partitionScanner(context, staged = true, framework = framework)
+    context.romStore(framework).auditDocument(
         checked, progress,
         open = { read -> withRomDocument(context, uri, read) },
         scan = { saved, limit ->
@@ -82,12 +84,14 @@ internal suspend fun auditRomDocument(
     )
 }
 
-private fun partitionScanner(context: Context, staged: Boolean): suspend (PreparedRom, Long) -> PartitionAudit {
+private fun partitionScanner(
+    context: Context, staged: Boolean, framework: Boolean,
+): suspend (PreparedRom, Long) -> PartitionAudit {
     val app = context.applicationInfo
     check(BuildConfig.APPOS_RUNTIME && BuildConfig.DEBUG && app.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
     val base = context.dataDir.canonicalFile
     check(context.noBackupFilesDir.canonicalFile == base.resolve("no_backup"))
-    val scratch = base.resolve("no_backup/ota-images/audit-work").toPath()
+    val scratch = context.romDirectory(framework).resolve("audit-work").toPath()
     return { saved, limit ->
         val command = ProcessBuilder("${app.nativeLibraryDir}/libapposunpack.so", "openavm-audit")
             .directory(base)
@@ -96,6 +100,7 @@ private fun partitionScanner(context: Context, staged: Boolean): suspend (Prepar
             put("PATH", "/system/bin")
             put("OPENAVM_PREPARED_ID", saved.id)
             put("OPENAVM_AUDIT_LIMIT", limit.toString())
+            if (framework) put("OPENAVM_AUDIT_FRAMEWORK", "1")
             if (staged) put("OPENAVM_AUDIT_STAGED", "1")
         }
         currentCoroutineContext().ensureActive()

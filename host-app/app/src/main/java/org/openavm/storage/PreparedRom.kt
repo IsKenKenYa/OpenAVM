@@ -8,6 +8,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.Semaphore
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +23,10 @@ internal data class PreparedRom(
     val id: String, val bytes: Long, val partitions: List<String>, val pinnedDp11: Boolean = false,
     val headers: List<PartitionHeader> = emptyList(),
     val payloadSha256: String? = null,
-)
+    val pinnedFramework: Boolean = false,
+) {
+    val bootable get() = pinnedDp11 || pinnedFramework
+}
 
 internal data class PartitionHeader(val name: String, val bytes: Long, val format: String)
 
@@ -49,25 +53,59 @@ private fun ImageInspectModel.headerLabel() = when (format) {
 internal fun isPinnedDp11(partitionRows: List<String>): Boolean =
     partitionRows.singleOrNull() == "system 2133286912 2bc98fa49890e220e7b9b0a3386b07afccdbf6326208320985cc134007857554"
 
-internal fun Context.romStore() = PreparedRomStore(noBackupFilesDir.resolve("ota-images"))
+// Android 17 CP2A. Match the payload and all selected partitions in the same
+// fixed order used by OtaWriter. No image, filename or device name is a pin.
+internal val frameworkReceipt = listOf(
+    "de73375aba5882874ace54d1870d1d885221d410e53df14318b042e7df4edb9f",
+    "system 977903616 5fb004472674e139e77626ec790697aa273a6dcf82c8328488df32e429860aa5",
+    "system_ext 816267264 d8bb9355630f2305ff4242bc9df1babd98c96d2f1053a5092b90277a169ae383",
+    "product 5211504640 66a052246effd555f9b48313a2329c052c14872a3f5b942286fddc9bd13221fa",
+    "vendor 590016512 5a7277b770617519e5ca4d9f3f4ae655902fb3bee5f1c078fc7b40203c9af2d2",
+    "odm 5085470720 01081e5964ce32a2b23363c1ef45801a93a66dcb61cf978c10cb7b0685eea6d5",
+    "mi_ext 175931392 15347fd83105c93fab38cec54b7ef3291d758197a3aa6bd41f534c985508bc6d",
+)
 
-internal suspend fun currentPreparedRom(context: Context, withHeaders: Boolean = false): PreparedRom? =
-    runInterruptible(Dispatchers.IO) {
-        context.romStore().current(if (withHeaders) ::inspectHeader else null)
-    }
+private val frameworkFileHash = Base64.getEncoder().encodeToString(frameworkReceipt.first().hexToByteArray())
+private val frameworkTargets = frameworkReceipt.drop(1)
+
+internal fun isPinnedFramework(payload: String, partitionRows: List<String>): Boolean =
+    payload == frameworkReceipt.first() && partitionRows == frameworkTargets
+
+// This is a routing hint only. Publication requires the verified receipt
+// below, even if the ZIP declared exactly the expected hashes.
+internal val RomPackageReport.frameworkCandidate: Boolean
+    get() = fullSystemCandidate && canAuditIndependently &&
+        manifest.extraction.partitions == systemImages && manifest.extraction.targetRows == frameworkTargets &&
+        (declaredPayloadHash != null || payloadSha256 != null) &&
+        (declaredPayloadHash == null || declaredPayloadHash == frameworkFileHash) &&
+        (payloadSha256 == null || payloadSha256 == frameworkReceipt.first())
+
+internal class FrameworkMismatch : IllegalArgumentException()
+
+internal fun Context.romDirectory(framework: Boolean) =
+    noBackupFilesDir.resolve(if (framework) "ota-framework" else "ota-images")
+
+internal fun Context.romStore(framework: Boolean = false) = PreparedRomStore(romDirectory(framework), framework)
+
+internal suspend fun currentPreparedRom(
+    context: Context, withHeaders: Boolean = false, framework: Boolean = false,
+): PreparedRom? = runInterruptible(Dispatchers.IO) {
+    context.romStore(framework).current(if (withHeaders) ::inspectHeader else null)
+}
 
 internal suspend fun prepareRomDocument(
     context: Context, uri: Uri, checked: RomPackageReport, progress: (OtaProgress) -> Unit,
 ): PreparedRom = withRomDocument(context, uri) { file ->
-    context.romStore().prepare(file, checked, progress)
+    context.romStore(checked.frameworkCandidate).prepare(file, checked, progress)
 }
 
-internal suspend fun discardPreparedRom(context: Context, expectedId: String) =
-    runInterruptible(Dispatchers.IO) { context.romStore().discard(expectedId) }
+internal suspend fun discardPreparedRom(context: Context, expectedId: String, framework: Boolean = false) =
+    runInterruptible(Dispatchers.IO) { context.romStore(framework).discard(expectedId) }
 
 /** One private preparation slot. The Guest has no mapping to this directory. */
 internal class PreparedRomStore(
     private val root: File,
+    private val framework: Boolean = false,
     // Count only currently free space. Do not evict other apps' caches for a ROM.
     private val available: (File) -> Long = { StatFs(it.path).availableBytes },
 ) {
@@ -158,7 +196,11 @@ internal class PreparedRomStore(
         }
         require("system" in names)
         require(directory.list()?.toSet() == names.map { "$it.img" }.toSet() + receipt) { "分区目录与校验记录不符" }
-        return PreparedRom(id, total, names, pinnedDp11 = isPinnedDp11(partitions), payloadSha256 = rows[1])
+        if (framework && !isPinnedFramework(rows[1], partitions)) throw FrameworkMismatch()
+        return PreparedRom(
+            id, total, names, pinnedDp11 = !framework && isPinnedDp11(partitions),
+            payloadSha256 = rows[1], pinnedFramework = framework,
+        )
     }
 
     fun discard(expectedId: String) = locked {
@@ -205,6 +247,7 @@ internal class PreparedRomStore(
             "缺少完整系统，无法提取"
         }
         if (!temporary) {
+            if (framework != checked.frameworkCandidate) throw FrameworkMismatch()
             require(Files.notExists(ready.toPath(), NOFOLLOW_LINKS)) { "已保留一组分区，请先确认移除" }
         }
         Files.createDirectory(staging.toPath())
@@ -236,7 +279,7 @@ internal class PreparedRomStore(
             appendLine(UUID.randomUUID().toString())
             appendLine(digest)
             for (part in parts) {
-                appendLine("${part.name} ${part.size} ${requireNotNull(part.hash).toHexString()}")
+                appendLine(partitionDigestRow(part.name, part.size, requireNotNull(part.hash)))
             }
         })
         val saved = readInventory(staging)

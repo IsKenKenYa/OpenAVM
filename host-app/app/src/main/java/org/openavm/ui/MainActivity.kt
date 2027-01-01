@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private const val START_FULLSCREEN = "start_fullscreen"
+private const val SELECTED_OTA = "selected_ota_id"
 
 @Composable
 private fun previewScreen(fullscreen: Boolean): AppOsScreen {
@@ -208,17 +209,18 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var importMessage by rememberSaveable { mutableStateOf("") }
     var revision by remember { mutableIntStateOf(0) }
     val hasGsi = ImageSlot.SYSTEM_GSI in importedPaths
-    val prepared = rom.prepared?.takeIf { !rom.storageError && it.pinnedDp11 }
+    val prepared = rom.prepared.filter { it.bootable }
+    var displaySettings by remember { mutableStateOf<SharedPreferences?>(null) }
     var selectedOta by rememberSaveable { mutableStateOf<String?>(null) }
-    val ota = prepared?.takeIf { !hasGsi || selectedOta == it.id }
-    val source = ota?.let { AppOsSource.Ota(it.id) } ?: AppOsSource.Gsi
+    val ota = prepared.firstOrNull { it.id == selectedOta } ?: if (hasGsi) null else prepared.firstOrNull()
+    val source = ota?.let { AppOsSource.Ota(it.id, framework = it.pinnedFramework) } ?: AppOsSource.Gsi
     // A picker result must not silently install to a different instance after recreation.
     var apkDestination by rememberSaveable { mutableStateOf<String?>(null) }
     var apkRead by remember { mutableStateOf<Job?>(null) }
     var apkProgress by remember { mutableStateOf<Int?>(null) }
     var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = ota?.id ?: "gsi"
-    var userspace by remember { mutableStateOf(UserspaceState()) }
+    var userspace by remember(destination) { mutableStateOf(UserspaceState()) }
     var guestCheck by remember { mutableStateOf<Job?>(null) }
     var guestFrame by remember { mutableStateOf<GuestFrame?>(null) }
     var guestInput by remember { mutableStateOf<AppOsInput?>(null) }
@@ -260,7 +262,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     fun selectSystem(otaId: String?) {
         if (selectedOta != otaId) {
             selectedOta = otaId
-            userspace = UserspaceState()
+            displaySettings?.edit { putString(SELECTED_OTA, otaId) }
         }
         navigate(HomePage.HOME)
     }
@@ -268,7 +270,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var installStatus by remember { mutableStateOf<GuestInstallStatus?>(null) }
     var fitScreen by rememberSaveable { mutableStateOf(true) }
     val hostView = LocalView.current
-    if (activeSession != null) {
+    // Large SAF reads can outlast the display timeout. Only the visible
+    // activity keeps the screen on, including while extraction can be cancelled.
+    if (activeSession != null || rom.cancelText != null) {
         DisposableEffect(hostView) {
             val previous = hostView.keepScreenOn
             hostView.keepScreenOn = true
@@ -284,7 +288,6 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     }
     val peakMode = sameResolution.maxByOrNull { it.refreshRate } ?: mode
     val peakHz = peakMode?.refreshRate ?: 0f
-    var displaySettings by remember { mutableStateOf<SharedPreferences?>(null) }
     var startFullscreen by remember { mutableStateOf(false) }
     val frameCaps = remember { mutableStateMapOf<String, AppOsFrameCap>() }
     val chosenCap = frameCaps[destination] ?: AppOsFrameCap.DISPLAY
@@ -601,6 +604,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         }
         importedPaths.putAll(existing)
         rom.restore()
+        val previous = selectedOta ?: saved[SELECTED_OTA] as? String
+        selectedOta = rom.prepared.firstOrNull { it.bootable && it.id == previous }?.id
         restoring = false
         refreshCapabilities()
     }
@@ -636,6 +641,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                         forgetGpu("gsi")
                         userspace = UserspaceState()
                         selectedOta = null
+                        displaySettings?.edit { remove(SELECTED_OTA) }
                         revision++
                     }
                     importMessage = resources.getString(
@@ -679,15 +685,26 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         } else {
             if (page == HomePage.HOME) {
                 val imported = hasGsi || ota != null
-                if (BuildConfig.APPOS_RUNTIME && hasGsi && prepared != null) {
+                if (BuildConfig.APPOS_RUNTIME && (prepared.size > 1 || (hasGsi && prepared.isNotEmpty()))) {
                     item(key = "switch_system") {
+                        val choices = buildList<Pair<String?, Int>> {
+                            if (hasGsi) add(null to R.string.flow_segment_gsi)
+                            for (saved in prepared) {
+                                val label = when {
+                                    saved.pinnedFramework -> R.string.rom_framework_segment
+                                    prepared.size > 1 -> R.string.rom_dp11_segment
+                                    else -> R.string.flow_segment_rom
+                                }
+                                add(saved.id to label)
+                            }
+                        }
                         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                            listOf(R.string.flow_segment_gsi, R.string.flow_segment_rom).forEachIndexed { index, label ->
+                            choices.forEachIndexed { index, (id, label) ->
                                 SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(index, 2),
-                                    selected = (ota != null) == (index == 1),
+                                    shape = SegmentedButtonDefaults.itemShape(index, choices.size),
+                                    selected = ota?.id == id,
                                     enabled = !isBusy,
-                                    onClick = { selectSystem(if (index == 1) prepared.id else null) },
+                                    onClick = { selectSystem(id) },
                                 ) { Text(stringResource(label)) }
                             }
                         }
@@ -696,6 +713,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 item(key = "system") {
                     HomePanels(system = {
                         val title = when {
+                            ota?.pinnedFramework == true -> stringResource(R.string.rom_framework_title)
                             ota != null -> stringResource(R.string.start_android)
                             hasGsi -> gsiName
                             else -> stringResource(R.string.flow_system_add)
@@ -1018,7 +1036,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 item(key = "images") {
                     HomePanels(system = {
                         ImportSlot(ImageSlot.SYSTEM_GSI)
-                        PreparedSystem(rom, current = ota != null, busy = isBusy) { selectSystem(prepared?.id) }
+                        PreparedSystem(rom, currentId = ota?.id, busy = isBusy, onUse = ::selectSystem)
                     }, details = {
                         RomPackagePanel(rom, isBusy, verifyRom, onVerify = { verifyRom = it }) {
                             rom.clearSelection()

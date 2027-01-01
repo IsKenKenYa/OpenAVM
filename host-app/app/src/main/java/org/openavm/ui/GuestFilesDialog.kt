@@ -157,7 +157,10 @@ internal fun GuestFilesDialog(source: AppOsSource, onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 item {
-                    val label = stringResource(if (source is AppOsSource.Ota) R.string.start_ota else R.string.start_gsi)
+                    val label = stringResource(when (source) {
+                        is AppOsSource.Ota -> if (source.framework) R.string.rom_framework_title else R.string.start_ota
+                        AppOsSource.Gsi -> R.string.start_gsi
+                    })
                     Text(stringResource(R.string.guest_files_folder, label), style = MaterialTheme.typography.titleSmall)
                     if (busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
                     val feedback = Modifier.semantics { liveRegion = LiveRegionMode.Polite }

@@ -227,6 +227,24 @@ class AppOsRuntimeTest {
 
     private fun output(text: String) = GuestOutput(0, text, false)
 
+    @Test fun frameworkStoreAndPolicyCannotBeUsedAcrossBootSlots() {
+        val source = AppOsSource.Ota("slot", framework = true)
+        val env = AppOsRuntime.launchEnvironment("store", false, source = source)
+        assertEquals("no_backup/appos-framework", env["APPOS_GUEST_DIR"])
+        assertEquals("no_backup/ota-framework/ready/system.img", source.image)
+        assertEquals("CP2A.260605.016", env["APPOS_EXPECT_BUILD"])
+        assertEquals("slot", env["OPENAVM_PREPARED_ID"])
+        val receipt = "OPENAVM_APPOS_STORE_V1 build=CP2A.260605.016 apex=39 created=0"
+        assertTrue(AppOsRuntime.checkedStore(output(receipt), source))
+        assertFalse(AppOsRuntime.checkedStore(output(receipt)))
+        assertFalse(AppOsRuntime.checkedStore(output(receipt.replace("39", "44")), source))
+        val log = "[    0.402000] init: Loading SELinux policy\n" +
+            "appos-kernel: selinux: verified v33 MLS bytes=1172152 allow=1 deny=1"
+        assertEquals(AppOsRuntime.BootStep.POLICY, AppOsRuntime.bootStep(log, source))
+        assertEquals(AppOsRuntime.BootStep.NO_REPORT, AppOsRuntime.bootStep(log))
+        assertEquals(AppOsRuntime.BootStep.NO_REPORT, AppOsRuntime.bootStep(log.replace("1172152", "889797"), source))
+    }
+
     @Test fun requiresExecAndARealTrapFromThisLoader() {
         val boot = """{"check":"M1-01","case":"boot","result":"pass","detail":{"argv0_ok":1,"entry_ok":1,"phdr_ok":1,"argc":1,"at_pagesz":4096}}"""
         val probe = """{"check":"M5-12","case":"selfcheck","result":"pass","detail":{"stub":1,"errno":38,"trapped":1,"at_pagesz":4096,"image":${0x5a00000000L}}}"""
@@ -266,5 +284,18 @@ class AppOsRuntimeTest {
         assertFalse(AppOsRuntime.checkedInitLibraries(output(listing.replace(deps[0], deps[1]))))
         assertFalse(AppOsRuntime.checkedInitLibraries(output(listing.replace("bootstrap/", ""))))
         assertFalse(AppOsRuntime.checkedInitLibraries(output(listing).copy(timedOut = true)))
+        val extra = listOf("libPlatformProperties", "lib_cust_mount_helper", "lib_opcust_mount_helper",
+            "libssl", "soc_flags_lib_cc", "libfec", "libfec_rs", "libpcre2", "libpackagelistparser",
+            "libvndksupport", "libaconfig_storage_read_api_cc", "libdl_android")
+        val frameworkListing = listing.replace(deps[1], extra.joinToString("\n") {
+            val dir = if (it == "libdl_android") "bootstrap/" else ""
+            "$it.so => /system/lib64/$dir$it.so (0x10)"
+        })
+        val source = AppOsSource.Ota("framework", framework = true)
+        assertTrue(AppOsRuntime.checkedInitLibraries(output(frameworkListing), source))
+        assertFalse(AppOsRuntime.checkedInitLibraries(output(frameworkListing)))
+        assertFalse(AppOsRuntime.checkedInitLibraries(output(listing), source))
+        assertFalse(AppOsRuntime.checkedInitLibraries(output(frameworkListing.replace(
+            "bootstrap/libdl_android", "libdl_android")), source))
     }
 }

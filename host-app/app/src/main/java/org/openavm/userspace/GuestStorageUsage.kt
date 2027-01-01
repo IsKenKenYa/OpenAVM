@@ -48,13 +48,13 @@ internal suspend fun measureGuestStorage(
     val image = images.resolve(ImageSlot.SYSTEM_GSI.fileName)
     val cache = root.resolve("cache")
     val guest = root.resolve("no_backup/appos-guest")
-    val ready = root.resolve("no_backup/ota-images/ready")
-    val ota = root.resolve("no_backup/appos-ota")
-    val parents = setOf(root, images.parent, images, cache, guest.parent, guest, ready.parent, ready, ota)
-    val otaStore = ota.resolve("store-1")
-    val otaPointer = ota.resolve("store.current")
-    val otaRw = ota.resolve("rw")
-    val otaTmpfs = ota.resolve("tmpfs")
+    val slots = listOf(false, true)
+    val ready = slots.map { root.resolve(AppOsSource.Ota.imageRoot(it)) }
+    val guests = slots.map { root.resolve(AppOsSource.Ota.guestRoot(it)) }
+    val parents = setOf(root, images.parent, images, cache, guest.parent, guest) +
+        ready + ready.map { it.parent } + guests
+    val otaTrees = guests.flatMap { listOf(it.resolve("store-1"), it.resolve("rw"), it.resolve("tmpfs")) }
+    val otaPointers = guests.map { it.resolve("store.current") }
     val store = guest.resolve("store-1")
     val pointer = guest.resolve("store.current")
     val rw = guest.resolve("rw")
@@ -70,9 +70,9 @@ internal suspend fun measureGuestStorage(
         startsWith(cache) && nameCount > cache.nameCount &&
             getName(cache.nameCount).toString().startsWith("openavm-") -> GuestArea.CACHE
         // Removing the extracted partitions leaves the independent instance intact.
-        startsWith(otaStore) || this == otaPointer || startsWith(otaRw) || startsWith(otaTmpfs) ->
+        this in otaPointers || otaTrees.any { startsWith(it) } ->
             GuestArea.OTA_INSTANCE
-        parent == ready && fileName.toString().endsWith(".img") -> GuestArea.OTA_IMAGES
+        parent in ready && fileName.toString().endsWith(".img") -> GuestArea.OTA_IMAGES
         else -> null
     }
     var remaining = limit

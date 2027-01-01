@@ -3,7 +3,7 @@
 在「系统」页的「卡刷包检查」中点「选择」，通过系统文件选择器打开本机的 A/B OTA ZIP 或 payload.bin。默认只读取清单。需要核对签名时，先打开「完整校验」再选包。检查会读取整个 payload，若 ZIP 自带 OTA 证书，还会单独读取整包校验签名。可随时取消。
 
 - **想检查另一个包**　已有提取结果时，含 AppOS 的 Debug 构建会提供「临时检查分区」。完成、失败或取消后释放临时分区，保留原有镜像和应用数据。原始文件不变。
-- **想保留分区**　只有全量候选且没有已保存的分区时，才可点「提取系统分区」。提取成功后，展开卡片可检查文件或移除分区。当前仅已适配的 Android 17 DP11 可以启动。
+- **想保留分区**　全量候选可以提取至空闲的对应槽位。已适配的 CP2A 六分区样本有独立槽位，可与现有提取结果共存。展开卡片可检查文件或移除分区。
 
 ## 数据和信任边界
 
@@ -13,7 +13,7 @@
 - 手动完整校验复用 [Android RecoverySystem.verifyPackage](https://developer.android.com/reference/android/os/RecoverySystem#verifyPackage(java.io.File,%20android.os.RecoverySystem.ProgressListener,%20java.io.File))。在同一 SAF 描述符上，用 ZIP 中的 `META-INF/com/android/otacert` 生成单证书临时列表，校验结束或取消后释放。签名匹配时，详情显示包内证书的 SHA-256 供独立核对。无证书或原始 payload 保持未验签。此检查无法认证厂商身份，不更改设备信任、启动条件或系统分区。提取时重新校验 payload，不沿用验签结果授予执行权限。
 - 只支持根目录未再次压缩的 payload.bin。文件上限 128 GiB，清单上限 16 MiB，目标分区合计最多 32 GiB。永久提取要求另留 1 GiB。拒绝需旧镜像的增量包、目标块重叠、缺失或越界，以及需额外生成校验树或纠错数据的分区。
 - 部分更新不能保存或启动。仅对明确标记为部分更新、minor 为 7–9、无源分区或快照合并依赖、所选分区可独立完整重建的包开放临时检查。要求包含 system，逐项验证目标摘要和块覆盖。旧版本依赖、清除数据、降级或回滚标记会阻止临时检查。详见 [AOSP 清单定义](https://android.googlesource.com/platform/system/update_engine/+/refs/heads/main/update_metadata.proto) 和[本地判定](../../host-app/app/src/main/java/org/openavm/storage/OtaManifest.kt)。
-- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images`。锁定后写入 `partial`，永久提取通过全部校验后，才在同一文件系统内原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。只保留一组结果。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
+- [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images` 和 `no_backup/ota-framework`。每个槽位各保留一组结果。锁定后写入 `partial`，永久提取通过全部校验后，才在同一文件系统内原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
 - 重启时检查目录、普通文件、分区长度和回执以恢复清单。额外文件、符号链接或缺失的分区均会阻止使用。回执只用于识别候选，不能替代启动前的完整校验。
 
 ## 解码与进度
@@ -28,14 +28,29 @@ V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组
 
 提取完成或重新打开应用后，调用[已有的 Rust 镜像检查器](../../crates/openavm-storage/src/android_img.rs)，每个分区读取至多 128 KiB。显示分区名、格式、大小及 EROFS 块大小。未知格式和检查失败分别提示。仅凭 ext4 魔数或 EROFS 超级块不能判断系统可以启动。
 
-启动需要含 AppOS 的 Debug 构建。提取结果必须只有一个 system，且大小和 SHA-256 均与下面的 DP11 样本相同。展开卡刷包卡片，点「在首页使用」返回首页，选择「启动系统」或「安装应用」。初次准备另需至少 5 GiB 可用空间。若原 GSI 也已导入，可用「GSI 镜像」与「卡刷包」切换，安装弹窗会再次显示目标。切换时恢复目标槽位的[联网设置](native-arm64.md#受限联网)。未设置时，普通启动默认联网，中国大陆网络检测地址默认关闭。
+启动需要含 AppOS 的 Debug 构建和匹配的镜像。展开卡刷包卡片，点「在首页使用」，选择「启动系统」或「安装应用」。安装弹窗会再次显示目标。首次建立系统副本需另留至少 5 GiB，CP2A 需另留 12 GiB。切换时恢复目标实例的[联网设置](native-arm64.md#受限联网)。普通启动与安装默认联网，中国大陆网络检测地址默认关闭。
 
 | 选择 | 每次启动读取的镜像 | AppOS 系统副本、策略缓存和可写层 |
 | --- | --- | --- |
 | 原 GSI | `files/images/system-gsi.img` | `no_backup/appos-guest` |
-| 卡刷包 | `no_backup/ota-images/ready/system.img` | `no_backup/appos-ota` |
+| DP11 单分区 | `no_backup/ota-images/ready/system.img` | `no_backup/appos-ota` |
+| CP2A 实验系统 | `no_backup/ota-framework/ready/` 下的六个镜像 | `no_backup/appos-framework` |
 
-[原生入口](../../scripts/appos/openavm_gsi.rs)只接受上述固定组合。卡刷包还需匹配本次提取标识和唯一分区记录，然后重新计算镜像哈希、核对索引及 44 个 APEX。复用已生成的系统副本时仍复核镜像和存储对象。任一步失败即停止，不回退到另一份镜像。两个实例使用相同宿主应用 UID 和前台预览通道，宿主串行运行，不能作为强隔离边界。移除分区只释放提取文件，保留独立实例和应用数据，可在存储统计中查看。该实例只分配给此固定构建。
+[原生入口](../../scripts/appos/openavm_gsi.rs)只接受上述固定组合。卡刷包需匹配本次提取标识及全部分区记录。每次启动都复核镜像和存储对象，核对索引及 APEX 清单。任一步失败即停止，不回退到另一份镜像。各实例共用宿主应用 UID 和前台预览通道，宿主串行运行，不能作为强隔离边界。移除分区只释放提取文件，保留独立实例和应用数据，可在存储统计中查看。
+
+### CP2A 的 ART 选择
+
+仅为固定的 `CP2A.260605.016` 样本启用。六份 EROFS 镜像均须匹配[固定摘要](../../scripts/appos/openavm_source.rs)。运行时使用 system、system_ext、product 和 mi_ext，配合虚拟 Vendor。原 vendor 和 odm 保留供核验，不加载手机专用硬件驱动。
+
+[分区适配器](../../scripts/appos/openavm_partitions.rs)在生成虚拟文件索引时核对两个 ART 容器的路径、来源和内容摘要。保留 system 的 Android 17 ART，在本次索引中排除 system_ext 的旧兼容包。原始分区和检查模式仍包含两份文件。主机离线展开得到 39 个 APEX，无同名候选。DP11 仍要求 44 个。展开成功只说明文件选择通过，启动还需验证策略、链接器、服务和桌面。
+
+V2417A 真机通过 SAF 提取 12,857,094,144 字节，核验原 DP11 回执未变。首次建立副本耗时 76.1 秒，9,833 个内容对象和四份索引摘要与主机一致。镜像内的 secilc 用时 15.6 秒，输出与离线策略摘要一致。切换到下述 V5 入口后，原版 apexd 实际激活 39 个包，NetBpfLoad 返回成功。随后 netd 的套接字自检中止。这一阶段没有到达桌面。
+
+### 软件 KeyMint
+
+两套系统都要求 Binder 接口版本 5。CP2A 的软件实现依赖 `android.hardware.security.keymint-V5-ndk.so`，DP11 则依赖 V6。只带 DP11 入口时，CP2A 在 `vdc keymaster earlyBootEnded` 等待，链接器报告缺少 V6。
+
+要构建 CP2A 调试引擎，先按 README 准备 DP11 入口，再对已核验的 CP2A 系统库目录运行 `bash scripts/build-keymint-probe.sh --framework "$CP2A_SYSTEM/lib64"`。脚本核对软件实现、V5 AIDL、libbinder_ndk 和 libc++ 的摘要，复用[同一服务入口](../../scripts/userspace/keymint-probe.cpp)生成另一份可执行文件。构建引擎时核对两个入口的摘要，启动时按实例目录和构建号选择。无 CP2A 入口时仍可使用 DP11。平台库始终来自运行中的镜像。
 
 ## 检查系统文件
 
@@ -57,7 +72,7 @@ V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组
 
 在 V2417A 上，两包均通过应用完整校验，详情中的证书指纹与单独校验结果一致。仅带证书、缺失签名的模拟 ZIP 校验失败。验签阶段取消后未留下临时证书。另用主机工具检查了这两包和 ext4 对照包的 116 个 APEX 及 53 个压缩容器，外层签名、各 APEX 内部公钥与哈希树匹配。Android 17 六分区样本另核对了 `vbmeta` 到 `vbmeta_system` 的公钥引用及 7 个分区的哈希树，包含只带占位属性的 `mi_product`。这些离线检查未覆盖完整引导链，应用内没有 AVB 验证。
 
-两个 Android 17 全量样本还做了离线策略编译。按 [DP11 的编译参数](../../host-app/app/src/main/java/org/openavm/userspace/NativePolicy.kt)分别使用各自的 system、system_ext 和 product 策略、202604 映射与固定虚拟 Vendor。保留 neverallow，两份结果都通过 Starnix 的加载及服务注册允许、拒绝用例。它们与 DP11 的策略摘要不同，运行时仍只接受原 DP11。软件 KeyMint 需要[按目标库单独检查链接](native-arm64.md#软件-keymint-与全部-apex)。
+两个 Android 17 全量样本还做了离线策略编译。按 [DP11 的编译参数](../../host-app/app/src/main/java/org/openavm/userspace/NativePolicy.kt)分别使用各自的 system、system_ext 和 product 策略、202604 映射与固定虚拟 Vendor。保留 neverallow，两份结果都通过 Starnix 的加载及服务注册允许、拒绝用例。运行时按实例校验策略摘要，CP2A 和 DP11 不可混用。软件 KeyMint 需要[按目标库单独检查链接](native-arm64.md#软件-keymint-与全部-apex)。
 
 V2417A 离线复用 DP11 的 AOSP `libvintf`。DP11 对照和上述两套 Android 17 均用各自的系统 XML，搭配现有虚拟 Vendor、Goldfish 和软件 KeyMint 声明。设备与框架两个方向的静态检查均通过。将副本的设备 SELinux 版本改成不匹配的值，检查按预期拒绝。
 

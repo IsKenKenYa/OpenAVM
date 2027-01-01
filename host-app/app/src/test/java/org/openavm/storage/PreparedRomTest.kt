@@ -142,6 +142,40 @@ class PreparedRomTest {
         assertFalse(isPinnedDp11(listOf(row, row.replace("system", "product"))))
     }
 
+    @Test fun frameworkBootRequiresTheExactPayloadAndAllSixReceiptRows() {
+        val sha = frameworkReceipt.first()
+        val rows = frameworkReceipt.drop(1)
+        assertEquals(systemImages, rows.map { it.substringBefore(' ') })
+        assertTrue(isPinnedFramework(sha, rows))
+        assertFalse(isPinnedFramework(sha.reversed(), rows))
+        assertFalse(isPinnedFramework(sha, rows.dropLast(1)))
+        assertFalse(isPinnedFramework(sha, rows.reversed()))
+        assertFalse(isPinnedFramework(sha, rows + rows.first()))
+        for (i in rows.indices) {
+            val modified = rows.toMutableList()
+            modified[i] = modified[i].dropLast(1) + "x"
+            assertFalse(isPinnedFramework(sha, modified))
+        }
+    }
+
+    @Test fun frameworkSlotRejectsUnrelatedImagesAndDoesNotModifyTheOriginal() {
+        val file = archive(data())
+        val checked = inspectRomPackage(file)
+        val saved = store.prepare(file, checked)
+        val other = temp.root.resolve("ota-framework")
+        val trial = PreparedRomStore(other, framework = true) { 2L shl 30 }
+        assertThrows(FrameworkMismatch::class.java) { trial.prepare(file, checked) }
+        assertNull(trial.current())
+        assertFalse(other.resolve("partial").exists())
+        // A valid receipt copied from the ordinary slot is not a framework receipt.
+        root.resolve("ready").copyRecursively(other.resolve("ready"))
+        assertThrows(FrameworkMismatch::class.java) { trial.current() }
+        assertThrows(FrameworkMismatch::class.java) { trial.discard(saved.id) }
+        assertTrue(other.resolve("ready/system.img").isFile)
+        assertEquals(saved, store.current())
+        assertArrayEquals(second + zero + first, root.resolve("ready/system.img").readBytes())
+    }
+
     @Test fun unlistedFilesPreventRestoringOrRemovingTheSlot() {
         val source = archive(data())
         val saved = store.prepare(source, inspectRomPackage(source))

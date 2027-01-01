@@ -70,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openavm.BuildConfig
 import org.openavm.R
+import org.openavm.storage.FrameworkMismatch
 import org.openavm.storage.OtaProgress
 import org.openavm.storage.OtaSignatureFailure
 import org.openavm.storage.PartitionAudit
@@ -81,6 +82,7 @@ import org.openavm.storage.auditRequiredBytes
 import org.openavm.storage.auditRomDocument
 import org.openavm.storage.currentPreparedRom
 import org.openavm.storage.discardPreparedRom
+import org.openavm.storage.frameworkCandidate
 import org.openavm.storage.inspectRomDocument
 import org.openavm.storage.prepareRomDocument
 
@@ -109,12 +111,13 @@ internal class RomPanelState(
 ) {
     private var selected by mutableStateOf<Pair<Uri, RomPackageReport>?>(null)
     val report get() = selected?.second
-    var prepared by mutableStateOf<PreparedRom?>(null)
-        private set
+    private var slots by mutableStateOf<Map<Boolean, Result<PreparedRom?>>>(emptyMap())
+    val prepared get() = slots.values.mapNotNull { it.getOrNull() }
+    val storageError get() = slots.values.any { it.isFailure }
+    fun unavailable(framework: Boolean) = slots[framework]?.isFailure != false
+    fun saved(framework: Boolean) = slots[framework]?.getOrNull()
     var pendingRemoval by mutableStateOf<PreparedRom?>(null)
     var auditResult by mutableStateOf<PartitionAudit?>(null)
-        private set
-    var storageError by mutableStateOf(false)
         private set
     var status by mutableStateOf("")
         private set
@@ -125,13 +128,15 @@ internal class RomPanelState(
     private var job: Job? = null
 
     suspend fun restore() {
-        try {
-            prepared = currentPreparedRom(context, withHeaders = true)
-            storageError = false
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            storageError = true
+        // A damaged or inaccessible slot must not hide the other instance.
+        slots = listOf(false, true).associateWith { framework ->
+            try {
+                Result.success(currentPreparedRom(context, withHeaders = true, framework = framework))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (problem: Exception) {
+                Result.failure(problem)
+            }
         }
     }
 
@@ -150,18 +155,19 @@ internal class RomPanelState(
 
     fun extract() {
         val (uri, checked) = selected ?: return
+        val framework = checked.frameworkCandidate
         if (!checked.fullSystemCandidate || checked.manifest.extraction.requiredBytes == null ||
-            prepared != null || storageError) return
+            saved(framework) != null || unavailable(framework)) return
         start(RomAction.EXTRACT) {
-            prepared = prepareRomDocument(context, uri, checked) { phase = it }
+            prepareRomDocument(context, uri, checked) { phase = it }
             clearSelection()
         }
     }
 
     fun audit(saved: PreparedRom) {
-        if (storageError || prepared?.id != saved.id) return
+        if (this.saved(saved.pinnedFramework)?.id != saved.id) return
         start(RomAction.AUDIT) {
-            auditResult = auditPreparedRom(context, saved.id)
+            auditResult = auditPreparedRom(context, saved.id, saved.pinnedFramework)
             status = ""
         }
     }
@@ -169,7 +175,7 @@ internal class RomPanelState(
     fun auditSelection() {
         val (uri, checked) = selected ?: return
         if (!checked.canAuditIndependently || checked.manifest.extraction.auditRequiredBytes() == null ||
-            storageError || !BuildConfig.DEBUG || !BuildConfig.APPOS_RUNTIME) return
+            unavailable(checked.frameworkCandidate) || !BuildConfig.DEBUG || !BuildConfig.APPOS_RUNTIME) return
         start(RomAction.AUDIT) {
             val (verified, result) = auditRomDocument(context, uri, checked) { phase = it }
             selected = uri to verified
@@ -179,11 +185,10 @@ internal class RomPanelState(
     }
 
     fun remove(saved: PreparedRom) {
-        if (pendingRemoval?.id != saved.id || prepared?.id != saved.id) return
+        if (pendingRemoval != saved || this.saved(saved.pinnedFramework)?.id != saved.id) return
         pendingRemoval = null
         start(RomAction.REMOVE) {
-            discardPreparedRom(context, saved.id)
-            prepared = null
+            discardPreparedRom(context, saved.id, saved.pinnedFramework)
             status = context.getString(R.string.rom_removed)
         }
     }
@@ -212,6 +217,7 @@ internal class RomPanelState(
             } catch (problem: Exception) {
                 val reason = when (problem) {
                     is OtaSignatureFailure -> context.getString(R.string.rom_signature_failed)
+                    is FrameworkMismatch -> context.getString(R.string.rom_framework_mismatch)
                     is IllegalArgumentException -> problem.message?.take(160)
                     else -> null
                 }
@@ -225,7 +231,9 @@ internal class RomPanelState(
                     // if the caller never received the result.
                     if (action == RomAction.EXTRACT || action == RomAction.REMOVE) {
                         withContext(NonCancellable) { restore() }
-                        if (action == RomAction.EXTRACT && prepared != null && !storageError) clearSelection()
+                        if (action == RomAction.EXTRACT && report?.let { saved(it.frameworkCandidate) } != null) {
+                            clearSelection()
+                        }
                     }
                 } finally {
                     phase = null
@@ -326,23 +334,26 @@ private fun SystemTile(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun PreparedSystem(state: RomPanelState, current: Boolean, busy: Boolean, onUse: () -> Unit) {
+internal fun PreparedSystem(state: RomPanelState, currentId: String?, busy: Boolean, onUse: (String) -> Unit) {
     if (state.storageError) {
         Text(stringResource(R.string.rom_storage_error), color = MaterialTheme.colorScheme.error)
         OutlinedButton(enabled = !busy, onClick = state::reload) { Text(stringResource(R.string.rom_retry)) }
-        return
     }
-    val saved = state.prepared ?: return
     val context = LocalContext.current
     val type = MaterialTheme.typography
-    key(saved.id) {
+    for (saved in state.prepared) key(saved.id) {
         SystemTile(
-            title = stringResource(if (saved.pinnedDp11) R.string.rom_pinned else R.string.rom_unsupported),
-            subtitle = stringResource(R.string.rom_saved, Formatter.formatFileSize(context, saved.bytes)),
-            icon = R.drawable.ic_storage, current = current, busy = busy,
+            title = stringResource(when {
+                saved.pinnedFramework -> R.string.rom_framework_title
+                saved.pinnedDp11 -> R.string.rom_pinned
+                else -> R.string.rom_unsupported
+            }),
+            subtitle = stringResource(if (saved.pinnedFramework) R.string.rom_framework_saved else R.string.rom_saved,
+                Formatter.formatFileSize(context, saved.bytes)),
+            icon = R.drawable.ic_storage, current = saved.id == currentId, busy = busy,
         ) {
-            if (saved.pinnedDp11 && BuildConfig.APPOS_RUNTIME) {
-                Button(enabled = !busy, onClick = onUse, shapes = ButtonDefaults.shapes()) {
+            if (saved.bootable && BuildConfig.APPOS_RUNTIME) {
+                Button(enabled = !busy, onClick = { onUse(saved.id) }, shapes = ButtonDefaults.shapes()) {
                     Text(stringResource(R.string.rom_switch))
                 }
             }
@@ -429,7 +440,10 @@ internal fun RomPackagePanel(
 internal fun RomRemovalDialog(state: RomPanelState, saved: PreparedRom) {
     AlertDialog(
         onDismissRequest = { state.pendingRemoval = null },
-        title = { Text(stringResource(R.string.rom_remove_title)) },
+        title = {
+            Text(if (saved.pinnedFramework) stringResource(R.string.rom_framework_remove,
+                stringResource(R.string.rom_framework_title)) else stringResource(R.string.rom_remove_title))
+        },
         text = {
             val size = Formatter.formatFileSize(LocalContext.current, saved.bytes)
             Text(stringResource(R.string.rom_remove_body, partitionNames(saved.partitions), size))
@@ -447,7 +461,8 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
     val colors = MaterialTheme.colorScheme
     var expanded by remember(report) { mutableStateOf(false) }
     val scanOnly = !report.fullSystemCandidate && report.canAuditIndependently
-    val title = if (scanOnly) R.string.rom_report_partial else when (report.type) {
+    val framework = report.frameworkCandidate
+    val title = if (framework) R.string.rom_framework_title else if (scanOnly) R.string.rom_report_partial else when (report.type) {
         RomPackageType.FULL_CANDIDATE -> R.string.rom_report_full
         RomPackageType.INCREMENTAL -> R.string.rom_report_incremental
         RomPackageType.PARTIAL -> R.string.rom_report_partial
@@ -465,7 +480,7 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
             Column(Modifier.weight(1f)) {
                 Text(stringResource(title), Modifier.semantics { heading() }, style = type.titleMediumEmphasized)
                 val sdk = report.declaredSdk?.let { stringResource(R.string.rom_report_sdk, it) }
-                val target = listOfNotNull(report.device, sdk).joinToString(" · ")
+                val target = listOfNotNull(report.device.takeUnless { framework }, sdk).joinToString(" · ")
                 if (target.isNotEmpty()) Text(target, style = type.bodyMedium, color = colors.onSurfaceVariant)
             }
             TextButton(onClick = { expanded = !expanded }) {
@@ -478,7 +493,8 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
             style = type.bodySmall, color = colors.onSurfaceVariant)
         if (expanded) RomTechnicalDetails(report)
     }
-    val temporary = (state.prepared != null || scanOnly) && report.canAuditIndependently &&
+    val occupied = state.saved(framework) != null
+    val temporary = (occupied || scanOnly) && report.canAuditIndependently &&
         BuildConfig.DEBUG && BuildConfig.APPOS_RUNTIME
     if (!report.fullSystemCandidate && !(temporary && scanOnly)) return
     val selection = report.manifest.extraction
@@ -490,6 +506,7 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
             supportingContent = {
                 Text(stringResource(when {
                     temporary -> R.string.rom_audit_temporary_help
+                    framework -> R.string.rom_framework_help
                     selection.partitions.size > 1 -> R.string.rom_report_extract_only
                     else -> R.string.rom_report_boot_limit
                 }))
@@ -509,18 +526,18 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
             },
         ) { Text(stringResource(R.string.rom_extract_explain)) }
     }
-    if (required == null || state.storageError) return
+    if (required == null || state.unavailable(framework)) return
     if (temporary) {
         FilledTonalButton(enabled = !busy, onClick = state::auditSelection, shapes = ButtonDefaults.shapes(),
             modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.rom_audit_temporary))
         }
-    } else if (state.prepared != null) {
+    } else if (occupied) {
         Text(stringResource(R.string.rom_remove_first), style = type.bodySmall, color = colors.onSurfaceVariant)
     } else {
         Button(enabled = !busy, onClick = state::extract, shapes = ButtonDefaults.shapes(),
             modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.rom_extract_button))
+            Text(stringResource(if (framework) R.string.rom_framework_save else R.string.rom_extract_button))
         }
     }
 }
@@ -533,7 +550,7 @@ private fun RomTechnicalDetails(report: RomPackageReport) {
     var showAll by remember(report) { mutableStateOf(false) }
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            report.build?.let { RomField(R.string.rom_report_build, it) }
+            if (!report.frameworkCandidate) report.build?.let { RomField(R.string.rom_report_build, it) }
             if (manifest.dynamicPartitions) Text(stringResource(R.string.rom_report_dynamic), style = type.labelLarge)
             Text(stringResource(R.string.rom_report_layout, manifest.partitions.size, size, manifest.blockSize),
                 style = type.bodySmall)
