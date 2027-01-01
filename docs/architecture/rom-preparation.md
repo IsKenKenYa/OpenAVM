@@ -62,7 +62,15 @@ CP2A 的 Tethering APEX 使用 128 字节的套接字存储，DP11 为 192 字�
 
 CP2A 显式指定媒体配置文件名。虚拟 Vendor 在该路径提供[原版 Goldfish 配置](../../scripts/appos/media_profiles_V1_0.xml)，供 Zygote 预加载。仅在 CP2A 的系统初始化阶段，使用 [Android 的投屏开关](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/display/DisplayManagerService.java)取消强制投屏，并[关闭着色器预热](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/SurfaceFlinger.cpp)，避免预热阶段创建不受支持的 YV12 纹理。运行时仍可使用 Vulkan。真实应用的 YV12 显示能力尚未验证。
 
-V2417A 进入开机动画。两秒间隔的连续采样中，SurfaceFlinger 进程保持不变，曾短暂观察到 SystemUI 和引导应用。系统服务随后因缺少蓝牙适配器退出。这一阶段尚未完成桌面或 APK 验收。
+CP2A 的音频服务在启动期间访问蓝牙适配器。缺少蓝牙功能声明时，系统服务曾因此反复退出。可选的 [Goldfish 测试缓存](../../scripts/appos/goldfish-radio-17096306.txt)提供同版蓝牙和 Wi-Fi 服务、依赖、VINTF、init 及功能声明。用本机已解包的 Vendor 生成缓存，按[桌面实验](appos-graphics.md#goldfish-桌面实验)的流程解入调试应用的私有缓存。
+
+```shell
+python3 scripts/appos/goldfish-stage.py "$VENDOR_ROOT" "$LLVM_READELF" --radios
+```
+
+仅 CP2A 加载该缓存。缺少缓存时不声明相应硬件，校验失败则终止本次挂载。网络依然走虚拟以太网，未桥接宿主无线设备。虚拟屏采用 SurfaceFlinger 的 `qemu.sf.lcd_density` 覆盖原系统的固定密度。软件渲染路径避免在 Zygote 里预加载图形连接。
+
+V2417A 的 Vulkan 会话中已观察到两个 HAL 进程、`sys.boot_completed=1` 和系统设置向导。引导页触控、语言选择、息屏后唤醒并上滑恢复画面均已实测。约两分钟的采样中，system_server、SystemUI 和桌面进程出现后各自 PID 保持不变。会话在约 403 秒时手动停止。此时仍存在物理电话与 GNSS 服务报错。设置向导不算桌面验收，未据此判定应用安装、联网或蓝牙配对可用。
 
 ## 检查系统文件
 

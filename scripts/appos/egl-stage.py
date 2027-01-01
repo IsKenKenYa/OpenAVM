@@ -107,9 +107,10 @@ def stage_goldfish(vendor: Path, original: bytes) -> None:
     src = Path(__file__).resolve().parent
     pinned_files = runpy.run_path(str(src / "goldfish-stage.py"))["pinned_files"]
     with (vendor / "goldfish_pins.rs").open("x", encoding="ascii", newline="\n") as output:
-        for vulkan, profile in ((False, "GOLDFISH"), (True, "GOLDFISH_VULKAN")):
+        for profile, flags in (("GOLDFISH", {}), ("GOLDFISH_VULKAN", {"vulkan": True}),
+                               ("GOLDFISH_RADIO", {"radios": True})):
             output.write(f"const {profile}_PINS: Pins = &[\n")
-            for name, (size, digest) in pinned_files(vulkan=vulkan).items():
+            for name, (size, digest) in pinned_files(**flags).items():
                 output.write(f'    ("{name}", {size}, "{digest}"),\n')
             output.write("];\n")
     with (vendor / "goldfish.rc").open("xb") as output:

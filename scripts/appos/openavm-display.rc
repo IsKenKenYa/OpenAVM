@@ -4,3 +4,11 @@
 on early-init
     setprop persist.debug.wfd.enable 0
     setprop service.sf.prime_shader_cache 0
+
+# CP2A defines a read-only physical density. Use SurfaceFlinger's emulator
+# override when the virtual display supplies its own density.
+on early-init && property:ro.boot.qemu.lcd_density=*
+    setprop qemu.sf.lcd_density ${ro.boot.qemu.lcd_density}
+
+on early-init && property:ro.hardware.egl=angle
+    setprop ro.zygote.disable_gl_preload 1

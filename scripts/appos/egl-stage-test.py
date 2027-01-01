@@ -63,8 +63,12 @@ class StageTests(unittest.TestCase):
         self.assertFalse(any(b"pastel" in p or b"angle" in p for p in props))
         pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
         base, candidate = pins.split("const GOLDFISH_VULKAN_PINS: Pins = &[\n")
+        candidate, radios = candidate.split("const GOLDFISH_RADIO_PINS: Pins = &[\n")
         self.assertEqual(base.count('    ("'), 47)
         self.assertEqual(candidate.count('    ("'), 50)
+        self.assertEqual(radios.count('    ("'), 16)
+        self.assertNotIn('android.hardware.wifi-service', base + candidate)
+        self.assertNotIn('vulkan.ranchu.so', radios)
         self.assertNotIn("vulkan.ranchu.so", base)
         self.assertIn("vulkan.ranchu.so", candidate)
         self.assertNotIn(b"ro.hardware.vulkan=ranchu", props)
@@ -97,6 +101,24 @@ class StageTests(unittest.TestCase):
         self.assertEqual(goldfish["source"]("vulkan.ranchu.so"), "lib64/hw/vulkan.ranchu.so")
         with self.assertRaisesRegex(ValueError, "manifest"):
             read("goldfish-vulkan-17096306.txt", goldfish["PINS"])
+
+    def test_radio_hal_bundle_is_separate_from_graphics(self):
+        goldfish = runpy.run_path(str(HERE / "goldfish-stage.py"))
+        pins = goldfish["pinned_files"](radios=True)
+        self.assertEqual(len(pins), 16)
+        for group, folder in (
+            ("RADIOS", "bin/hw"),
+            ("RADIO_FEATURES", "etc/permissions"),
+            ("RADIO_CONFIG", "etc/vintf/manifest"),
+            ("RADIO_INIT", "etc/init"),
+        ):
+            for name in goldfish[group]:
+                self.assertIn(name, pins)
+                self.assertEqual(goldfish["source"](name), f"{folder}/{name}")
+        self.assertIn("NOTICE.xml.gz", pins)
+        self.assertNotIn("android.hardware.wifi.direct.xml", pins)
+        with self.assertRaisesRegex(ValueError, "separate profiles"):
+            goldfish["pinned_files"](radios=True, vulkan=True)
 
     def test_primary_display_uses_the_negotiated_hwc_rate(self):
         egl.stage(self.root)

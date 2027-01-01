@@ -343,6 +343,41 @@ fn stage_audio(dir: &str, shared_ready: bool) -> Result<Bundle, i32> {
     Ok(executables)
 }
 
+const BLUETOOTH: &str = "android.hardware.bluetooth-service.default";
+const WIFI: &str = "android.hardware.wifi-service";
+
+// CP2A's framework expects both managers during system_server startup. Publish
+// the AOSP feature declarations only with their matching, pinned Guest HALs.
+fn stage_radios(dir: &str, audio_ready: bool) -> Result<Bundle, i32> {
+    let Some(files) = read_bundle("cache/openavm-goldfish-17096306-radios", GOLDFISH_RADIO_PINS)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut executables = Vec::new();
+    for (name, data) in files {
+        match name {
+            "NOTICE.xml.gz" => (),
+            BLUETOOTH | WIFI => executables.push((name, data)),
+            "android.hardware.bluetooth.xml" | "android.hardware.wifi.xml" => {
+                put(dir, &format!("etc/permissions/{name}"), &data)?;
+            }
+            "bluetooth-service-default.xml" | "android.hardware.wifi-service.xml" => {
+                put(dir, &format!("etc/vintf/manifest/{name}"), &data)?;
+            }
+            n if n.ends_with(".rc") => put(dir, &format!("etc/init/{n}"), &data)?,
+            // Cuttlefish Audio already provides the required libxml2 ABI.
+            "libxml2.so" if audio_ready => (),
+            n if n.ends_with(".so") => put(dir, &format!("lib64/{n}"), &data)?,
+            _ => return Err(libc::EINVAL),
+        }
+    }
+    if executables.len() != 2 {
+        return Err(libc::EINVAL);
+    }
+    eprintln!("appos-kernel: Guest Goldfish radio services 17096306 verified");
+    Ok(executables)
+}
+
 #[derive(Default)]
 pub(super) struct Services {
     goldfish_allocator: Option<Vec<u8>>,
@@ -351,6 +386,7 @@ pub(super) struct Services {
     health: Option<Vec<u8>>,
     power: Option<Vec<u8>>,
     audio: Bundle,
+    radios: Bundle,
 }
 
 // The Ranchu services and mapper must use the same gralloc handles as the
@@ -465,6 +501,9 @@ pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     )?;
     services.audio = stage_audio(dir, services.composer.is_some() && services.power.is_some())?;
     services.health = stage_companion(dir, "health", HEALTH, "com.google.cf.health", HEALTH_PINS)?;
+    if storage.framework_image() {
+        services.radios = stage_radios(dir, !services.audio.is_empty())?;
+    }
     Ok(services)
 }
 
@@ -522,6 +561,14 @@ pub(super) fn mount_bin(
     }
     for (name, bytes) in services.audio {
         executable(&hw, name, &bytes, "hal_audio_default_exec")?;
+    }
+    for (name, bytes) in services.radios {
+        let label = match name {
+            BLUETOOTH => "hal_bluetooth_default_exec",
+            WIFI => "hal_wifi_default_exec",
+            _ => return Err(libc::EINVAL),
+        };
+        executable(&hw, name, &bytes, label)?;
     }
     let spec = MountSpec {
         dev,
