@@ -52,6 +52,12 @@ V2417A 真机通过 SAF 提取 12,857,094,144 字节，核验原 DP11 回执未�
 
 要构建 CP2A 调试引擎，先按 README 准备 DP11 入口，再对已核验的 CP2A 系统库目录运行 `bash scripts/build-keymint-probe.sh --framework "$CP2A_SYSTEM/lib64"`。脚本核对软件实现、V5 AIDL、libbinder_ndk 和 libc++ 的摘要，复用[同一服务入口](../../scripts/userspace/keymint-probe.cpp)生成另一份可执行文件。构建引擎时核对两个入口的摘要，启动时按实例目录和构建号选择。无 CP2A 入口时仍可使用 DP11。平台库始终来自运行中的镜像。
 
+### 网络启动
+
+CP2A 的 Tethering APEX 使用 128 字节的套接字存储，DP11 为 192 字节。用镜像内的 bpftool 检查 BTF，再由[已有适配器](../../scripts/appos/openavm_sockops.rs)核对程序摘要、映射类型、键值长度和重定位。复用 AppOS 的 Guest 映射以及 uBPF 解释器，执行镜像自己的权限表选择和套接字检查，不向宿主内核加载 BPF。
+
+[离线用例](../../scripts/appos/ubpf-socket-test.c)支持传入 `--framework` 和已校验的 CP2A `netd@funcs.o`，覆盖新旧权限表、TCP 选项和创建者记录。两种 DP11 程序仍沿用原测试入口。V2417A 上 CP2A 的 `netd1shot` 自检以 0 退出，之后启动 SurfaceFlinger 及 Zygote。此结果尚未验证应用实际联网。
+
 ## 检查系统文件
 
 在含原生引擎的 Debug 包中，展开已保存的卡刷包并点「检查文件」。[PartitionAudit](../../host-app/app/src/main/java/org/openavm/storage/PartitionAudit.kt) 同样负责新包的临时检查。它调用 AppOS 的 ext4、EROFS 和 APEX 解包器，检查普通文件时将无需再读的内容解码到空输出流，保留系统属性、策略、清单和 APEX 等检查输入。临时结果不会生成可安装索引。详见[分区适配](../../scripts/appos/openavm_partitions.rs)和[流式读取补丁](../../scripts/appos/partition-stream.patch)。

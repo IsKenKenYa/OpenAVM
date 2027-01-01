@@ -53,8 +53,79 @@ static void check(uint8_t *create, uint32_t create_len, uint8_t *get, uint32_t g
     puts("netd: creation, metadata, read-clear, short reads, missing storage, UID policy passed");
 }
 
+static int32_t record_creator(const void *ctx, uint64_t cookie, uint64_t first, uint64_t second) {
+    assert(cookie == 111 && first == 0x200000000ULL && !second);
+    return *(const int32_t *)ctx;
+}
+
+// Optional CP2A netd@funcs.o from the verified Tethering APEX. The executable
+// receives these programs only at test time, just as the Guest does at boot.
+static void check_framework(const char *path) {
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    uint8_t create[1200], get[640], set[536];
+    assert(fseek(file, 0x24298, SEEK_SET) == 0 && fread(create, 1, sizeof(create), file) == sizeof(create));
+    assert(fseek(file, 0x253d0, SEEK_SET) == 0 && fread(get, 1, sizeof(get), file) == sizeof(get));
+    assert(fseek(file, 0x258e8, SEEK_SET) == 0 && fread(set, 1, sizeof(set), file) == sizeof(set));
+    fclose(file);
+    int32_t status = 0;
+    struct create_maps maps = {{42, 43, 44, 45, 46, 47, 48, 49}, -1, 0, -1, 0, &status, record_creator};
+    const unsigned offsets[] = {7, 32, 48, 72, 80, 90, 105, 140};
+    for (unsigned i = 0; i < 8; ++i) relocate(create, offsets[i], maps.ids[i]);
+    relocate(get, 2, 42);
+    relocate(get, 28, 50);
+    relocate(set, 3, 42);
+    relocate(set, 28, 50);
+    struct inputs in = {5, 0x200000003ULL, 0, 111, 42, 48, 10, 2, 17, 1, 50, 2, 7, &maps};
+    uint64_t storage[24] = {0}, output = 111;
+    uint8_t denied[1024] = {4};
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == 0);
+    assert(storage[0] == in.cookie);
+    maps.legacy = 4;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == 0);
+    maps.legacy = 0;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == EPERM);
+    maps.migration = 1;
+    maps.legacy = 4;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, denied, storage, NULL, 0) == EPERM);
+    in.gid_uid = 110001;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == 0);
+    maps.legacy = 0;
+    maps.migration = 0;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == EPERM);
+    in.gid_uid = 0;
+    maps.legacy = -1;
+    in.extra = NULL;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == EINVAL);
+    storage[2] = 123;
+    assert(openavm_ubpf_socket(get, sizeof(get), &in, NULL, storage, &output, 7) == EINVAL);
+    assert(openavm_ubpf_socket(get, sizeof(get), &in, NULL, storage, &output, 8) == 0);
+    assert(output == 123 && storage[2] == 0);
+    in.type = 1;
+    in.protocol = in.level = 6;
+    in.extra = &maps;
+    maps.scope = 1;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == 0);
+    assert(storage[16] == 0x200000000ULL && !maps.lost);
+    status = -1;
+    assert(openavm_ubpf_socket(create, sizeof(create), &in, NULL, storage, NULL, 0) == 0);
+    assert(maps.lost == 1);
+    in.extra = NULL;
+    assert(openavm_ubpf_socket(get, sizeof(get), &in, NULL, storage, &output, 1) == 0 && output == 1);
+    output = 0;
+    assert(openavm_ubpf_socket(set, sizeof(set), &in, NULL, storage, &output, 1) == 0);
+    assert(openavm_ubpf_socket(get, sizeof(get), &in, NULL, storage, &output, 1) == 0 && output == 0);
+    in.netd_pid++;
+    assert(openavm_ubpf_socket(set, sizeof(set), &in, NULL, storage, &output, 1) == EPERM);
+    puts("CP2A netd: UID permissions, socket metadata, counters and TCP options passed");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
+    if (!strcmp(argv[1], "--framework")) {
+        check_framework(argv[2]);
+        return 0;
+    }
     FILE *file = fopen(argv[1], "rb");
     assert(file);
     uint8_t create[576], get[864], set[1632];

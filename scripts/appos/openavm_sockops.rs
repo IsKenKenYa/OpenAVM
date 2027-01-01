@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Single Guest cgroup, pinned Android 17 netd objects. No Guest JIT code is executed.
 use super::{
-    Prog, Table, BPF_CGROUP_GETSOCKOPT, BPF_CGROUP_INET_SOCK_CREATE, BPF_MAP_TYPE_SK_STORAGE,
+    Map, Prog, Table, BPF_CGROUP_GETSOCKOPT, BPF_CGROUP_INET_SOCK_CREATE, BPF_MAP_TYPE_ARRAY,
+    BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_SK_STORAGE,
 };
 use crate::{
     channel::Call,
@@ -23,6 +24,66 @@ const SET: &str = "41e8940556ff82b9d39dcc2219d29a6f582bf0cd35ee98139d1b965f26830
 const CREATE_FUNCS: &str = "9697e53d1af47cda011d3a875487438558ad64f83bcb7629799d21ecbaf688a5";
 const GET_FUNCS: &str = "43fafcd41badedb0dfb840426710752a8923e2054ceb816681d44ab5dee4f159";
 const SET_FUNCS: &str = "68f043df6d4314605d0e8ebe23b629aee7f2082d5b715484b68ce9643b65fa5f";
+// CP2A ships identical socket sections in the inline and local-call objects.
+// Use the Guest's own programs and BTF map layouts. No bytecode is bundled.
+const CREATE_CP2A: &str = "d7271558b08df713e33281fca21e850e32cea382f055071abdaf4a24cbb7476c";
+const GET_CP2A: &str = "532e5309be7d5787a3ea2fa4ae31e60a87751513aefc1cf7fc8a5ff70de3c73e";
+const SET_CP2A: &str = "ddababedff4257a06b444f6add805324cd0624c1c83ad1d422e0af9e792dced2";
+
+// Keep the callback and map pointer outside the interpreter's addressable
+// frame. Only the fixed 8-byte key and 16-byte value cross this boundary.
+#[repr(C)]
+struct CreateMaps {
+    ids: [u32; 8],
+    scope: i32,
+    migration: i32,
+    legacy: i32,
+    lost: u64,
+    creator: *const std::ffi::c_void,
+    record: unsafe extern "C" fn(*const std::ffi::c_void, u64, u64, u64) -> i32,
+}
+
+unsafe extern "C" fn record_creator(
+    ctx: *const std::ffi::c_void,
+    cookie: u64,
+    first: u64,
+    second: u64,
+) -> i32 {
+    // SAFETY: Hook::run holds the program's Arc<Map> for this synchronous call.
+    let creator = unsafe { &*ctx.cast::<Map>() };
+    let mut entry = [0; 16];
+    entry[..8].copy_from_slice(&first.to_ne_bytes());
+    entry[8..].copy_from_slice(&second.to_ne_bytes());
+    creator
+        .update(&cookie.to_ne_bytes(), &entry, 0)
+        .map_or_else(|e| -e, |()| 0)
+}
+
+fn byte_entry(map: &Map, key: u32) -> Result<i32, i32> {
+    match map.lookup(&key.to_ne_bytes(), 0) {
+        Ok(bytes) if bytes.len() == 1 => Ok(i32::from(bytes[0])),
+        Err(libc::ENOENT) => Ok(-1),
+        Err(e) => Err(e),
+        _ => Err(libc::EIO),
+    }
+}
+
+impl CreateMaps {
+    fn snapshot(maps: &[Arc<Map>], uid: u32) -> Result<Self, i32> {
+        let [_, scope, _, creator, _, migration, _, legacy] = maps else {
+            return Err(libc::EOPNOTSUPP);
+        };
+        Ok(Self {
+            ids: std::array::from_fn(|i| maps[i].id),
+            scope: byte_entry(scope, uid)?,
+            migration: byte_entry(migration, 0)?,
+            legacy: byte_entry(legacy, uid % 100_000)?,
+            lost: 0,
+            creator: Arc::as_ptr(creator).cast(),
+            record: record_creator,
+        })
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Storage {
@@ -46,6 +107,7 @@ struct Inputs {
     pid_map: u32,
     netd_pid: u32,
     state: u32,
+    extra: *mut CreateMaps,
 }
 unsafe extern "C" {
     fn openavm_ubpf_socket(
@@ -65,6 +127,7 @@ pub(crate) struct Hook {
     map: u32,
     create: bool,
     pid_index: usize,
+    framework_create: bool,
 }
 
 impl Table {
@@ -88,6 +151,11 @@ impl Table {
             match (kind, image.translated.len()) {
                 (BPF_CGROUP_INET_SOCK_CREATE, 576) => (&[10, 50], CREATE, &[0], 0),
                 (BPF_CGROUP_INET_SOCK_CREATE, 544) => (&[9, 47], CREATE_FUNCS, &[0], 0),
+                (BPF_CGROUP_INET_SOCK_CREATE, 1200) => {
+                    (&[7, 32, 48, 72, 80, 90, 105, 140], CREATE_CP2A, &[0], 0)
+                }
+                (BPF_CGROUP_GETSOCKOPT, 640) => (&[2, 28], GET_CP2A, &[0], 1),
+                (super::BPF_CGROUP_SETSOCKOPT, 536) => (&[3, 28], SET_CP2A, &[0], 1),
                 (BPF_CGROUP_GETSOCKOPT, 864) => (&[29, 51, 60, 95], GET, &[1, 2, 3], 0),
                 (BPF_CGROUP_GETSOCKOPT, 752) => (&[26, 44, 52, 82], GET_FUNCS, &[1, 2, 3], 0),
                 (super::BPF_CGROUP_SETSOCKOPT, 1632) => {
@@ -101,9 +169,34 @@ impl Table {
         if image.maps.len() != offsets.len() {
             return Err(libc::EOPNOTSUPP);
         }
+        let framework_create = digest == CREATE_CP2A;
+        if framework_create {
+            let layout = [
+                (BPF_MAP_TYPE_SK_STORAGE, 4, 128),
+                (BPF_MAP_TYPE_HASH, 4, 1),
+                (BPF_MAP_TYPE_SK_STORAGE, 4, 8),
+                (BPF_MAP_TYPE_HASH, 8, 16),
+                (BPF_MAP_TYPE_ARRAY, 4, 8),
+                (BPF_MAP_TYPE_ARRAY, 4, 1),
+                (BPF_MAP_TYPE_HASH, 4, 1024),
+                (BPF_MAP_TYPE_HASH, 4, 1),
+            ];
+            for (i, (map, expected)) in image.maps.iter().zip(layout).enumerate() {
+                if (map.def.map_type, map.def.key_size, map.def.value_size) != expected
+                    || image.maps[..i].iter().any(|other| other.id == map.id)
+                {
+                    return Err(libc::EOPNOTSUPP);
+                }
+            }
+        }
         let storage = &image.maps[storage_slots[0]];
+        let size = if matches!(digest, CREATE_CP2A | GET_CP2A | SET_CP2A) {
+            128
+        } else {
+            192
+        };
         if storage.def.map_type != BPF_MAP_TYPE_SK_STORAGE
-            || storage.def.value_size != 192
+            || storage.def.value_size != size
             || storage.def.key_size != 4
             || storage.def.max_entries != 0
         {
@@ -126,6 +219,7 @@ impl Table {
             map: storage.id,
             create: kind == BPF_CGROUP_INET_SOCK_CREATE,
             pid_index,
+            framework_create,
         }))
     }
 }
@@ -157,6 +251,7 @@ impl Hook {
             level: level as u32,
             pid_map: 0,
             netd_pid: 0,
+            extra: std::ptr::null_mut(),
             state: match rec.state {
                 State::Fresh | State::Bound => 7,
                 State::Listening => 10,
@@ -171,6 +266,7 @@ impl Hook {
             data: [0; 24],
         };
         let mut permissions = None;
+        let mut extra = None;
         let (storage, out) = if self.create {
             let socket = fd.ok_or(libc::EBADF)?;
             let mut size = 8u32;
@@ -187,7 +283,12 @@ impl Hook {
             if r != 0 || size != 8 {
                 return Err(libc::EIO);
             }
-            let map = &image.maps[1];
+            let map = if self.framework_create {
+                input.extra = extra.insert(CreateMaps::snapshot(&image.maps, cred.uid)?);
+                &image.maps[6]
+            } else {
+                &image.maps[1]
+            };
             if map.def.key_size != 4 || map.def.value_size != 1024 {
                 return Err(libc::EOPNOTSUPP);
             }
@@ -220,7 +321,8 @@ impl Hook {
             (data, &mut output as *mut u64)
         };
         // SAFETY: the checked program and optional 1024-byte permission entry are
-        // immutable for this call. Storage and output are disjoint exclusive buffers.
+        // immutable for this call. Storage, extra and output are disjoint
+        // exclusive buffers. The interpreter cannot address map references.
         let rc = unsafe {
             openavm_ubpf_socket(
                 image.translated.as_ptr(),
@@ -234,6 +336,12 @@ impl Hook {
                 len,
             )
         };
+        if let Some(extra) = extra.filter(|snapshot| snapshot.lost != 0) {
+            let stats = &image.maps[4];
+            let key = 0u32.to_ne_bytes();
+            let now = u64::from_ne_bytes(stats.lookup(&key, 0)?.try_into().map_err(|_| libc::EIO)?);
+            stats.update(&key, &now.wrapping_add(extra.lost).to_ne_bytes(), 0)?;
+        }
         if rc != 0 {
             return Err(rc);
         }
