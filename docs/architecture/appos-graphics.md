@@ -113,6 +113,14 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 开启 GPU 桌面后可勾选「优先使用 Vulkan」。宿主 [gfxstream](../../scripts/appos/gfx-vulkan.patch) 检查首个图形队列族、版本及外部共享能力。只有宿主已初始化且整组缓存通过校验，Guest 才选择 `vulkan.ranchu`。该配置的 SurfaceFlinger 使用线程化 SkiaVk RenderEngine，GLES 配置保留线程化 SkiaGL。未开启、组件不全或协商失败时沿用 GLES。会话中途驱动崩溃需停止后重新启动。
 
+**动态壁纸与 YV12**　原版 [Goldfish 分配器](https://android.googlesource.com/device/generic/goldfish/+/296e55aa0244e8929e393e00e34471fef2a5d662/hals/gralloc/allocator.cpp)对多平面返回零行跨度。按 [YV12 布局](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/android17-release/graphics/common/aidl/android/hardware/graphics/common/PixelFormat.aidl)，可由 CPU 访问的 YV12 窗口须返回亮度平面实际行跨度。Mapper 5 使用同一个值。宽 1200 时，亮度每行 1200 字节，两色度行各 608 字节。修复转绿不需要替换系统壁纸或重新编码资源。
+
+[Surface::lock](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/libs/gui/Surface.cpp#2700) 会同时申请读写。只在整帧 YV12 写锁且分配用途限于 CPU、纹理采样与合成读取时，保留共享平面，省掉旧纹理回读。仍等待 acquire fence，执行缓存同步和解锁上传。局部访问、只读锁、主动重读、其他格式及可能由设备写入的分配仍走上游路径。
+
+在已经选好 ARM64 Goldfish 产品的 Android 17 源码环境中，对上述固定提交的 `hals/gralloc` 目录应用[补丁](../../scripts/appos/ranchu-yv12.patch)（`patch --fuzz=0 -p1`），用其 [Android.bp](https://android.googlesource.com/device/generic/goldfish/+/296e55aa0244e8929e393e00e34471fef2a5d662/hals/gralloc/Android.bp) 增量构建 `m android.hardware.graphics.allocator-service.ranchu mapper.ranchu`。将 `OPENAVM_RANCHU_GRALLOC` 设为此构建的 `$ANDROID_PRODUCT_OUT/vendor` 后构建 AppOS 运行时。该输入须来自自己信任的构建，脚本会核对文件类型、16 KiB 对齐、入口和依赖，记录两份摘要。只对 CP2A 的 Ranchu 显示生效。省略此输入将沿用原缓存，可能出现绿色画面。
+
+回归需从冷启动录到动态锁屏，再解锁、展开两个面板、唤醒和重开应用。按每个阶段分别看 `read_pixels`、`display_reads`、`gl_read_bytes` 和跨 API 复制。640 × 1376 的桌面不等于 1200 × 2608 的视频，只统计桌面大小的回读会漏报视频传输。
+
 **Zygote 与系统效果**　常规 Ranchu Vulkan 实例沿用 Goldfish 的预加载策略。CP2A 在同一个入口初始化 HWUI 的模糊着色器，跳过整个入口会导致桌面或设置进程缺少效果对象。若此时加载 Vulkan，进程专属的 Goldfish 连接会触发 Zygote 的文件描述符检查。[系统侧 init 配置](../../scripts/appos/openavm-display.rc)让 Zygote 走 [EGL 预加载](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/libs/hwui/apex/jni_runtime.cpp)，等 [SystemServer](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/java/com/android/server/SystemServer.java) 发布启动计数再让应用使用 SkiaVk。保留原系统的背景模糊设置和文件描述符检查。回归时分别在桌面与浅色设置页展开左右面板，检查背景随内容变化、文字对比度和进程连续性。另查驱动映射、Vulkan 提交和实际呈现时间。
 
 选择「记住图形设置」后，普通启动和启动并安装均在首帧提交且用户停止或切到后台结束会话时保存选择。只记住 GPU 桌面、手机分辨率选项和 Vulkan 偏好，尺寸与驱动能力在下次启动时重新检查。启动前先移除上次记录，进程崩溃或启动失败后需手动重试。关闭记忆、关闭 GPU 桌面或替换 GSI 会清除对应选择。诊断不会写入 GPU 偏好。

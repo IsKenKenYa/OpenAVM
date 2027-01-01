@@ -1,0 +1,6 @@
+AOSP Goldfish graphics allocator and mapper (hals/gralloc)
+https://android.googlesource.com/device/generic/goldfish/+/296e55aa0244e8929e393e00e34471fef2a5d662/hals/gralloc/
+Copyright (C) 2024 The Android Open Source Project
+Copyright (C) 2020 The Android Open Source Project (NativeHandle)
+Modified by OpenAVM for YV12 window stride, mapper metadata and CPU producer synchronization.
+See scripts/appos/ranchu-yv12.patch in the corresponding OpenAVM source.

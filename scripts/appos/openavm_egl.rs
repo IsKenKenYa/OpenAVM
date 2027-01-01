@@ -429,13 +429,25 @@ fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
         None => read_bundle("cache/openavm-goldfish-17096306", GOLDFISH_PINS)?.ok_or(libc::ENOENT)?,
     };
     stage_dir(dir, "lib64/egl", "vendor_hal_file")?;
+    // Both HALs must agree on the native window stride. Select only after
+    // validating the entire stock bundle, including its original HALs.
+    let gralloc = if framework_image { FRAMEWORK_GRALLOC } else { None };
+    if framework_image && gralloc.is_none() {
+        eprintln!("appos-kernel: using stock Ranchu gralloc without YV12 stride support");
+    }
     let mut services = Services::default();
     for (name, data) in files {
         match name {
-            GOLDFISH_ALLOCATOR => services.goldfish_allocator = Some(data),
+            GOLDFISH_ALLOCATOR => {
+                let bytes = gralloc.map_or(data, |(allocator, _)| allocator.to_vec());
+                services.goldfish_allocator = Some(bytes);
+            }
             GOLDFISH_COMPOSER => services.composer = Some(data),
             "NOTICE.xml.gz" => (),
-            "mapper.ranchu.so" => put(dir, "lib64/hw/mapper.ranchu.so", &data)?,
+            "mapper.ranchu.so" => {
+                let bytes = gralloc.map_or(data.as_slice(), |(_, mapper)| mapper);
+                put(dir, "lib64/hw/mapper.ranchu.so", bytes)?;
+            }
             "vulkan.ranchu.so" => put(dir, "lib64/hw/vulkan.ranchu.so", &data)?,
             "allocator.xml" | "mapper.ranchu.xml" | "hwc3.xml" => {
                 put(dir, &format!("etc/vintf/manifest/{name}"), &data)?;

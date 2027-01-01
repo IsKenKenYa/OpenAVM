@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("egl_stage", HERE / "egl-stage.py")
@@ -97,6 +98,9 @@ class StageTests(unittest.TestCase):
         self.assertIn(b"ro.hardware.egl=emulation", props)
         self.assertFalse(any(b"pastel" in p or b"angle" in p for p in props))
         pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
+        self.assertIn("FRAMEWORK_GRALLOC: Option<(&[u8], &[u8])> = None;", pins)
+        self.assertFalse((self.root / "allocator.ranchu").exists())
+        self.assertFalse((self.root / "mapper.ranchu.so").exists())
         base, candidate = pins.split("const GOLDFISH_VULKAN_PINS: Pins = &[\n")
         candidate, radios = candidate.split("const GOLDFISH_RADIO_PINS: Pins = &[\n")
         self.assertEqual(base.count('    ("'), 47)
@@ -136,6 +140,33 @@ class StageTests(unittest.TestCase):
         self.assertEqual(goldfish["source"]("vulkan.ranchu.so"), "lib64/hw/vulkan.ranchu.so")
         with self.assertRaisesRegex(ValueError, "manifest"):
             read("goldfish-vulkan-17096306.txt", goldfish["PINS"])
+
+    def test_ranchu_requires_a_complete_compatible_pair(self):
+        root = self.root / "out"
+        allocator = root / "bin/hw/android.hardware.graphics.allocator-service.ranchu"
+        mapper = root / "lib64/hw/mapper.ranchu.so"
+        for path in allocator, mapper:
+            path.parent.mkdir(parents=True)
+        allocator.write_bytes(b"service")
+        header = "Machine: AArch64\n  LOAD 0x0 0x4000\n(NEEDED) [libOpenglSystemCommon.so]\n"
+        service = header + "UND AServiceManager_addService\n"
+        library = header + "15 AIMapper_loadIMapper@@LIBIMAPPER\n"
+        with patch("subprocess.check_output", return_value=service), self.assertRaises(FileNotFoundError):
+            egl.stage_goldfish(self.root, self.original, root)
+        mapper.write_bytes(b"mapper")
+        for invalid in (service, library.replace("0x4000", "0x1000"),
+                        library.replace("AArch64", "ARM"), library + "(NEEDED) [libunknown.so]"):
+            with patch("subprocess.check_output", side_effect=[service, invalid]), self.assertRaises(ValueError):
+                egl.stage_goldfish(self.root, self.original, root)
+            self.assertFalse((self.root / "allocator.ranchu").exists())
+            self.assertFalse((self.root / "goldfish_pins.rs").exists())
+        with patch("subprocess.check_output", side_effect=[service, library]):
+            egl.stage(self.root, ranchu=root)
+        pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
+        for staged, source in (("allocator.ranchu", allocator), ("mapper.ranchu.so", mapper)):
+            self.assertIn(f'include_bytes!("{staged}")', pins)
+            self.assertEqual((self.root / staged).read_bytes(), source.read_bytes())
+        self.assertNotIn(str(root), pins)
 
     def test_radio_hal_bundle_is_separate_from_graphics(self):
         goldfish = runpy.run_path(str(HERE / "goldfish-stage.py"))

@@ -1,0 +1,50 @@
+--- a/allocator.cpp
++++ b/allocator.cpp
+@@ -475,3 +475,5 @@
+             req.needImageAllocation = true;
+-            req.stride0 = (req.planeSize == 1) ?
++            // YV12 defines its public pixel stride as the aligned luma row.
++            // ANativeWindow clients use it to locate the two chroma planes.
++            req.stride0 = (req.planeSize == 1 || req.format == PixelFormat::YV12) ?
+                               (req.plane[0].strideInBytes /
+--- a/mapper.cpp
++++ b/mapper.cpp
+@@ -528,3 +528,15 @@
+         if (cb->hostHandle) {
+-            const AIMapper_Error e = readFromHost(*cb);
++            // Surface::lock requests both CPU read and write. When only the CPU
++            // can produce this YV12 frame, the shared planes are authoritative.
++            // The host copy is a sampled texture, not a second producer.
++            constexpr uint64_t cpuOrSample = kCPU_READ_MASK | kCPU_WRITE_MASK |
++                static_cast<uint64_t>(BufferUsage::GPU_TEXTURE) |
++                static_cast<uint64_t>(BufferUsage::COMPOSER_OVERLAY);
++            const bool full = !accessRegion.left && !accessRegion.top &&
++                ((!accessRegion.right && !accessRegion.bottom) ||
++                 (accessRegion.right == metadata.width && accessRegion.bottom == metadata.height));
++            const bool useSharedYv12 = getPixelFormat(*cb) == PixelFormat::YV12 &&
++                (cpuUsage & kCPU_WRITE_MASK) &&
++                !(cb->usage & ~cpuOrSample) && full;
++            const AIMapper_Error e = readFromHost(*cb, useSharedYv12);
+             if (e != AIMAPPER_ERROR_NONE) {
+@@ -600,3 +612,3 @@
+
+-    AIMapper_Error readFromHost(const cb_handle_t& cb) const {
++    AIMapper_Error readFromHost(const cb_handle_t& cb, bool useSharedYv12 = false) const {
+         const CbExternalMetadata& metadata = getExternalMetadata(cb);
+@@ -610,2 +622,6 @@
+                              "NO_RESOURCES", metadata.bufferID, res);
++        }
++
++        if (useSharedYv12) {
++            return AIMAPPER_ERROR_NONE;
+         }
+@@ -882,7 +898,4 @@
+         case StandardMetadataType::STRIDE: {
+-                const uint32_t value = (metadata.planeLayoutSize == 1) ?
+-                    (metadata.planeLayout[0].strideInBytes /
+-                     metadata.planeLayout[0].sampleIncrementInBytes) : 0;
+-
+-                putMetadataHeader(writer, standardMetadataType).write(value);
++                // Mapper 5 must report the allocator's AllocationResult.stride.
++                putMetadataHeader(writer, standardMetadataType).write(cb.stride);
+             }

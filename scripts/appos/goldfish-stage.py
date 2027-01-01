@@ -12,6 +12,7 @@ import hashlib
 import io
 import re
 import runpy
+import stat
 import subprocess
 import sys
 import tarfile
@@ -58,6 +59,36 @@ def source(name: str) -> str:
     raise ValueError(f"unexpected Goldfish input: {name}")
 
 
+def elf_dependencies(path: Path, readelf: str, symbol: str = "") -> set[str]:
+    elf = subprocess.check_output([readelf, "-W", "-h", "-d", "-l", "--dyn-syms", str(path)], text=True)
+    loads = re.findall(r"^\s*LOAD\s+.*\s(0x[0-9a-fA-F]+)\s*$", elf, re.MULTILINE)
+    if not re.search(r"Machine:\s+AArch64", elf) or not loads or any(int(a, 16) < 16384 for a in loads):
+        raise ValueError(f"unexpected ARM64 ELF or LOAD alignment: {path.name}")
+    if symbol and not re.search(rf"\b{re.escape(symbol)}\b", elf):
+        raise ValueError(f"missing {symbol}: {path.name}")
+    return set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf))
+
+
+def gralloc_pair(root: Path, readelf: str) -> tuple[bytes, bytes]:
+    """Trusted local builds of both patched HALs. Never mix in a stock half."""
+    base = pinned_files()
+    pair = []
+    for name, symbol in (("android.hardware.graphics.allocator-service.ranchu", "AServiceManager_addService"),
+                         ("mapper.ranchu.so", "AIMapper_loadIMapper")):
+        path = root / source(name)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 2**20:
+            raise ValueError(f"expected bounded regular file: {name}")
+        deps = elf_dependencies(path, readelf, symbol)
+        if deps - SYSTEM - base.keys() or "libOpenglSystemCommon.so" not in deps:
+            raise ValueError(f"unexpected Ranchu dependencies: {name}")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() == base[name][1]:
+            raise ValueError(f"unmodified Goldfish binary: {name}")
+        pair.append(data)
+    return pair[0], pair[1]
+
+
 def closure(root: Path, readelf: str, *, vulkan: bool = False, radios: bool = False) -> set[str]:
     # EGL loads both interfaces via dlopen. The mapper is selected by suffix.
     pending = set(RADIOS) if radios else SERVICES | EGL | {"mapper.ranchu.so"}
@@ -67,12 +98,8 @@ def closure(root: Path, readelf: str, *, vulkan: bool = False, radios: bool = Fa
     while pending:
         name = pending.pop()
         path = root / source(name)
-        elf = subprocess.check_output([readelf, "-W", "-h", "-d", "-l", str(path)], text=True)
-        loads = re.findall(r"^\s*LOAD\s+.*\s(0x[0-9a-fA-F]+)\s*$", elf, re.MULTILINE)
-        if not re.search(r"Machine:\s+AArch64", elf) or not loads or any(int(a, 16) < 16384 for a in loads):
-            raise ValueError(f"unexpected ARM64 ELF or LOAD alignment: {name}")
         seen.add(name)
-        pending.update(set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf)) - SYSTEM - seen)
+        pending.update(elf_dependencies(path, readelf) - SYSTEM - seen)
     return seen
 
 

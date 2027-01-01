@@ -44,6 +44,10 @@ bash "$ROOT/scripts/appos/build-ubpf.sh" "$OPENAVM_UBPF_BUILD" "$notices"
 cp "$ROOT/scripts/appos/fstab.ranchu" "$ROOT/scripts/appos/init.ranchu.rc" "$vendor/etc/"
 tr -d '\r' < "$ROOT/scripts/appos/build.prop" > "$vendor/build.prop"
 "${OPENAVM_PYTHON:-python3}" "$ROOT/scripts/appos/egl-stage.py" "$vendor"
+if [[ -n ${OPENAVM_RANCHU_GRALLOC:-} ]]; then
+    cat "$ROOT/scripts/appos/ranchu-gralloc.NOTICE" "$ROOT/LICENSES/Apache-2.0.txt" \
+        > "$notices/ranchu-gralloc-Apache-2.0.txt"
+fi
 "${OPENAVM_PYTHON:-python3}" "$ROOT/scripts/appos/drm-abi.py" "$APPOS_CLANG" "$src/ukernel/service/src/drm_abi.rs"
 # OpenAVM's existing Guest service entry point only. All platform libraries
 # including AOSP's SOFTWARE factory come from the approved GSI at runtime.
