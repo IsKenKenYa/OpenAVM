@@ -44,6 +44,14 @@ V2417A 上用 ART 在临时目录交替测试串行 A 和双路 B。取同一组
 
 [原生入口](../../scripts/appos/openavm_gsi.rs)只接受上述固定组合。卡刷包需匹配本次提取标识及全部分区记录。每次启动都复核镜像和存储对象，核对索引及 APEX 清单。任一步失败即停止，不回退到另一份镜像。各实例共用宿主应用 UID 和前台预览通道，宿主串行运行，不能作为强隔离边界。移除分区只释放提取文件，保留独立实例和应用数据，可在存储统计中查看。
 
+### 可选的厂商服务
+
+CP2A 样本的原始 ODM 声明了 `IMTService/default`，设置向导依赖的设备状态组件会等待此服务。实验性虚拟 Vendor 只在六个分区和客户端 APK 均与已核验的输入相符、独立服务通过长度与摘要检查时发布对应 VINTF 声明和 init 服务。没有缓存时不声明该服务，向导仍可能卡住。缓存损坏时拒绝加载。DP11 不加载此服务。
+
+在本机取[指定上游版本](../../THIRD_PARTY.md#可选的-guest-imtservice-兼容服务)的原始 `tools/mtdstub/mtdstub.c`，设置 `ANDROID_NDK_HOME`，运行 `bash scripts/appos/build-mtd-provider.sh /path/to/mtdstub.c /path/to/output`。输出目录须已存在且不含同名文件。仅在 Debug 应用的私有目录 `cache/openavm-mtd-4687ee7-16k/` 中放置生成的 `mtdstub`，不上传源文件或其他文件。
+
+服务以 Guest 的 `nobody` 身份和独立 SELinux 域运行。CP2A 使用策略摘要区分缓存，旧策略留作回滚。验证时分开记录服务注册、向导完成、原版 HOME 进程和桌面操作。缺少物理 TEE，尚未验证账号、设备查找或激活功能。
+
 ### CP2A 的 ART 选择
 
 仅为固定的 `CP2A.260605.016` 样本启用。六份 EROFS 镜像均须匹配[固定摘要](../../scripts/appos/openavm_source.rs)。运行时使用 system、system_ext、product 和 mi_ext，配合虚拟 Vendor。原 vendor 和 odm 保留供核验，不加载手机专用硬件驱动。

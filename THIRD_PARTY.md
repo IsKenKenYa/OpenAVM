@@ -93,6 +93,12 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 同版归档中的 `VENDOR/apex/com.android.hardware.power.apex`，SHA-256 `b5eb882064108f1b2713a16492ee8bb8f50906b8d00b4d0c80b3d0cefd433234`。[AOSP Power AIDL 示例](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/power/aidl/default/)的 V7 服务及其直接模块为 Apache-2.0，复用已有的五个 Vendor 库。另取 `android.hardware.common.fmq-V1-ndk.so`、`android.hardware.power-V7-ndk.so` 和 `libfmq.so`。服务、三库、RC、XML 和聚合 NOTICE 的长度与 SHA-256 见[本机构建清单](scripts/appos/companion-17174557.txt)。仅在 Guest 启动 RC 的首项 `vendor.power-default`，不引入 PowerStats。示例实现仅用于启动兼容性验证，不能用来证明硬件调度或能耗。以上七项保留在 APK 和仓库之外，发布前仍需核实静态依赖的再分发条件。
 
+### 可选的 Guest IMTService 兼容服务
+
+[tb710fu-hyperos 的 mtdstub](https://github.com/lich-wang/tb710fu-hyperos/tree/4687ee7a89f3916006b81f879f4c30aca9ec5dcd/tools/mtdstub) 固定在提交 `4687ee7a89f3916006b81f879f4c30aca9ec5dcd`，上游附 [GNU GPL v2](https://github.com/lich-wang/tb710fu-hyperos/blob/4687ee7a89f3916006b81f879f4c30aca9ec5dcd/LICENSE)。上游源码与可执行文件均不随仓库或 APK 分发。它在 Guest 作为独立进程运行，经 Binder 报告无对应硬件数据，不提供真实设备身份。
+
+[本地构建脚本](scripts/appos/build-mtd-provider.sh) 核验原始 C 文件的 SHA-256，沿用上游 NDK 30.0.16248370 和 ARM64 API 34，链接页对齐改为 16 KiB，移除构建机器相关的 ELF 注释并核验最终摘要。[接入条件与限制](docs/architecture/rom-preparation.md#可选的厂商服务)。
+
 ### Cuttlefish Audio 服务（可选本机测试）
 
 取自 [Cuttlefish 17174557](https://ci.android.com/builds/submitted/17174557/aosp_cf_arm64_only_phone-userdebug/latest/view/aosp_cf_arm64_only_phone-target_files-17174557.zip) 的 `VENDOR/apex/com.android.hardware.audio.apex`（68,755,456 字节，SHA-256 `c85e7b480ee64f5c72e4249f55c54860e6f01e40a9c44729f0ee0e3d643d4337`）与同版 `VENDOR/etc`。按[本机清单](scripts/appos/audio-17174557.txt)验证 2 个 [AOSP AIDL 服务](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/audio/aidl/default/Android.bp)、28 个库、原始 RC、2 份 VINTF、7 份音频策略和效果配置，以及原始 APEX `NOTICE.html.gz` 和 Vendor `NOTICE.xml.gz`。现有图形、Composer 和 Power 输入另提供 9 个逐字节相同的库。仅在 Guest 只读 Vendor 中重定位两条启动路径。未引入音效插件、模型或旧版音频服务。

@@ -44,8 +44,8 @@ const DP11: Profile = Profile {
 };
 
 const CP2A: Profile = Profile {
-    size: 1_172_152,
-    sha256: "8b1c3cc59a32be73751d82639244e36a01ae52693e10c9612ee3c631eab2ef55",
+    size: 1_173_233,
+    sha256: "c6c87777f3f5eb88ea195458acc1ffc7fe55e8cf938f2b3641863ff48733f631",
     plat_cil: "8be91bf28cbefad3fc4bf556f5baa6de3d027a8cd86247b9317411b056b1e6df",
     mappings: [
         (
@@ -277,7 +277,7 @@ mod tests {
         }
         let guest = Path::new("/private/no_backup/appos-framework");
         let pin = profile(guest, cp)?;
-        assert_eq!(pin.size, 1_172_152);
+        assert_eq!(pin.size, 1_173_233);
         assert_eq!(pin.mappings[1].0, "system_ext");
         assert_eq!(pin.mappings[2].0, "product");
         assert_ne!(pin.plat_cil, DP11.plat_cil);

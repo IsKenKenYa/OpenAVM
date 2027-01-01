@@ -63,9 +63,10 @@ class NativePolicyTest {
             val guest = guest(name)
             val data = guest.resolve("rw/data")
             assertTrue(data.mkdirs())
-            val cache = guest.resolve("rw/openavm-v33.policy")
-            val expected = if (name == "appos-framework") 1_172_152 else 889_797
-            for (size in listOf(889_797, 1_172_152)) {
+            val framework = name == "appos-framework"
+            val cache = guest.resolve(if (framework) "rw/openavm-v33-c6c87777.policy" else "rw/openavm-v33.policy")
+            val expected = if (framework) 1_173_233 else 889_797
+            for (size in listOf(889_797, 1_172_152, 1_173_233)) {
                 cache.writeBytes(ByteArray(size))
                 val failure = assertThrows(IllegalStateException::class.java) {
                     runBlocking { NativePolicy.prepare(guest) { throw AssertionError("must not compile") } }
@@ -83,6 +84,8 @@ class NativePolicyTest {
         val guest = guest("appos-framework")
         val data = guest.resolve("rw/data")
         assertTrue(data.mkdirs())
+        val old = guest.resolve("rw/openavm-v33.policy")
+        old.writeText("previous")
         val failure = assertThrows(IllegalStateException::class.java) {
             runBlocking {
                 NativePolicy.prepare(guest) { args ->
@@ -99,7 +102,8 @@ class NativePolicyTest {
         }
         assertEquals("原生 Guest 策略文件类型或长度不符", failure.message)
         assertTrue(data.listFiles()!!.isEmpty())
-        assertFalse(guest.resolve("rw/openavm-v33.policy").exists())
+        assertEquals("previous", old.readText())
+        assertFalse(guest.resolve("rw/openavm-v33-c6c87777.policy").exists())
     }
 
     @Test fun refusesUnknownAndMisplacedGuestsBeforeCompilation() {

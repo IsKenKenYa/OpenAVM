@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Exercise egl-stage.py against the same local assets used by the Debug build."""
 import gzip
+import hashlib
 import importlib.util
 import runpy
 import shutil
@@ -42,6 +43,17 @@ class StageTests(unittest.TestCase):
         self.assertIn(b"Apache License", notice)
         with self.assertRaises(FileExistsError):
             stage_media(self.root, notices)
+
+    def test_optional_provider_policy_matches_the_compiled_input(self):
+        stage = runpy.run_path(str(HERE / "stage-vendor.py"))["stage_components"]
+        (self.root / "etc").mkdir()
+        stage(self.root)
+        cil = (self.root / "optional.cil").read_bytes()
+        self.assertEqual(hashlib.sha256(cil).hexdigest(),
+                         "fe93095e9dfeea36882093db738d853f93922823f79f1612af881e5f433f0aea")
+        self.assertNotIn(b"untrusted_app", cil)
+        self.assertNotIn(b"permissive", cil)
+        self.assertFalse((self.root / "mtdstub").exists())
 
     def test_framework_component_defaults_only_target_missing_vendor_hardware(self):
         stage = runpy.run_path(str(HERE / "stage-vendor.py"))["stage_components"]

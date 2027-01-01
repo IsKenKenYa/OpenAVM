@@ -152,7 +152,7 @@ internal object AppOsRuntime {
     }
 
     private const val RECEIPT = "appos-kernel: selinux: verified v33 MLS bytes=889797 allow=1 deny=1"
-    private const val FRAMEWORK_RECEIPT = "appos-kernel: selinux: verified v33 MLS bytes=1172152 allow=1 deny=1"
+    private const val FRAMEWORK_RECEIPT = "appos-kernel: selinux: verified v33 MLS bytes=1173233 allow=1 deny=1"
     private const val STAMP = """\[[ ]*[0-9]{1,7}\.[0-9]{6}] """
     private val loading = Regex(STAMP + "init: Loading SELinux policy")
     private val second = Regex(STAMP + "init: init second stage started!")

@@ -1,22 +1,16 @@
 --- a/ukernel/service/src/openavm_vendor.rs
 +++ b/ukernel/service/src/openavm_vendor.rs
-@@ -205,4 +205,16 @@
+@@ -205,5 +205,10 @@
          }
+-        self.stage_vendor_policy(dir, false)?;
 +        let desktop = boot.then(gralloc::goldfish_nonce).flatten();
 +        let goldfish = desktop.is_some();
++        self.stage_vendor_policy(dir, goldfish)?;
          for &(name, bytes) in FILES {
--            put(dir, name, bytes)?;
 +            if goldfish && name == "build.prop" {
 +                continue; // stage_goldfish publishes the verified profile.
-+            } else if goldfish && name == "etc/selinux/vendor_service_contexts" {
-+                // Match Goldfish's native mapper declaration with its existing AOSP service type.
-+                // Without it servicemanager denies isDeclared("mapper/ranchu") before dlopen.
-+                let mut contexts = bytes.to_vec();
-+                contexts.extend_from_slice(b"\nmapper/ranchu u:object_r:hal_graphics_mapper_service:s0\n");
-+                put(dir, name, &contexts)?;
-+            } else {
-+                put(dir, name, bytes)?;
 +            }
+             put(dir, name, bytes)?;
          }
 @@ -216,7 +228,13 @@
              }

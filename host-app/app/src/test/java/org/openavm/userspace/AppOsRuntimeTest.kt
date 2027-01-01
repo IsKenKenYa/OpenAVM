@@ -239,10 +239,12 @@ class AppOsRuntimeTest {
         assertFalse(AppOsRuntime.checkedStore(output(receipt)))
         assertFalse(AppOsRuntime.checkedStore(output(receipt.replace("39", "44")), source))
         val log = "[    0.402000] init: Loading SELinux policy\n" +
-            "appos-kernel: selinux: verified v33 MLS bytes=1172152 allow=1 deny=1"
+            "appos-kernel: selinux: verified v33 MLS bytes=1173233 allow=1 deny=1"
         assertEquals(AppOsRuntime.BootStep.POLICY, AppOsRuntime.bootStep(log, source))
         assertEquals(AppOsRuntime.BootStep.NO_REPORT, AppOsRuntime.bootStep(log))
-        assertEquals(AppOsRuntime.BootStep.NO_REPORT, AppOsRuntime.bootStep(log.replace("1172152", "889797"), source))
+        for (other in listOf("889797", "1172152")) {
+            assertEquals(AppOsRuntime.BootStep.NO_REPORT, AppOsRuntime.bootStep(log.replace("1173233", other), source))
+        }
     }
 
     @Test fun requiresExecAndARealTrapFromThisLoader() {

@@ -19,7 +19,7 @@ internal object NativePolicy {
 
     private class Pin(val size: Int, val sha256: String)
     private val dp11 = Pin(889_797, "16bf6d878ddb15a939f6de4e9d641c4fdf353b16441f9d783677f60803ebae6e")
-    private val cp2a = Pin(1_172_152, "8b1c3cc59a32be73751d82639244e36a01ae52693e10c9612ee3c631eab2ef55")
+    private val cp2a = Pin(1_173_233, "c6c87777f3f5eb88ea195458acc1ffc7fe55e8cf938f2b3641863ff48733f631")
 
     private fun Pin.verified(path: Path): ByteArray {
         check(Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == size.toLong()) {
@@ -54,7 +54,9 @@ internal object NativePolicy {
             }) { "原生 Guest 数据目录无效" }
         }
         checkDirs()
-        val target = rw.toPath().resolve("openavm-v33.policy")
+        // Keep the old cache available for rollback. Never accept it for a new Vendor policy.
+        val suffix = if (pin === dp11) "" else "-${pin.sha256.take(8)}"
+        val target = rw.toPath().resolve("openavm-v33$suffix.policy")
         if (Files.exists(target, NOFOLLOW_LINKS)) {
             pin.verified(target)
             return false

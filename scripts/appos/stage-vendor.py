@@ -102,6 +102,8 @@ def stage_components(vendor: Path) -> None:
     name = "openavm-components.xml"
     with (vendor / "etc" / name).open("xb") as out:
         out.write(Path(__file__).with_name(name).read_bytes())
+    with (vendor / "optional.cil").open("xb") as out:
+        out.write(Path(__file__).with_name("optional.cil").read_bytes().replace(b"\r\n", b"\n"))
 
 
 def stage(vendor: Path, notices: Path) -> None:

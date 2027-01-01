@@ -56,8 +56,6 @@ const FILES: &[(&str, &[u8])] = &[
     policy!("vendor_mac_permissions.xml"),
     policy!("vendor_property_contexts"),
     policy!("vendor_seapp_contexts"),
-    policy!("vendor_sepolicy.cil"),
-    policy!("vendor_service_contexts"),
     policy!("vendor_tee_service_contexts"),
     policy!("vndservice_contexts"),
 ];
@@ -129,7 +127,11 @@ impl Storage {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join("openavm-v33.policy"))
+            .open(root.join(if self.framework_image() {
+                format!("openavm-v33-{}.policy", &selected.sha256[..8])
+            } else {
+                "openavm-v33.policy".to_owned()
+            }))
             .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
         let meta = file.metadata().map_err(|_| libc::EIO)?;
         if !meta.is_file() || meta.nlink() != 1 || meta.len() != selected.size as u64 {
@@ -157,6 +159,29 @@ impl Storage {
             put(dir, &format!("{base}.{suffix}"), &digest)?;
         }
         Ok(())
+    }
+
+    // Both @image (secilc) and boot must see the same restricted Vendor policy.
+    fn stage_vendor_policy(&self, dir: &str, goldfish: bool) -> Result<(), i32> {
+        let (policy_path, policy) = policy!("vendor_sepolicy.cil");
+        let (contexts_path, base) = policy!("vendor_service_contexts");
+        let mut contexts = base.to_vec();
+        if self.framework_image() {
+            let mut cil = policy.to_vec();
+            cil.push(b'\n');
+            cil.extend_from_slice(include_bytes!("openavm_vendor/optional.cil"));
+            put(dir, policy_path, &cil)?;
+            contexts.extend_from_slice(
+                b"\nvendor.xiaomi.hardware.aidl.mtdservice.IMTService/default u:object_r:hal_openavm_optional_service:s0\n",
+            );
+        } else {
+            put(dir, policy_path, policy)?;
+        }
+        if goldfish {
+            // servicemanager checks isDeclared before the mapper is loaded.
+            contexts.extend_from_slice(b"\nmapper/ranchu u:object_r:hal_graphics_mapper_service:s0\n");
+        }
+        put(dir, contexts_path, &contexts)
     }
 
     pub(super) fn mount_openavm_vendor(
@@ -189,6 +214,7 @@ impl Storage {
             meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
             label(&path, "vendor_configs_file")?;
         }
+        self.stage_vendor_policy(dir, false)?;
         for &(name, bytes) in FILES {
             put(dir, name, bytes)?;
         }

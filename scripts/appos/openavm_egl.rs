@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pinned Cuttlefish 17174557 and Goldfish 17096306 graphics and Vendor services.
-//! No host DRM node, placeholder device, or synthetic Binder service.
+//! Services run in the Guest. No host DRM node or host vendor service is exposed.
 use super::*;
 include!("composer_pins.rs");
 include!("goldfish_pins.rs");
@@ -387,6 +387,7 @@ pub(super) struct Services {
     power: Option<Vec<u8>>,
     audio: Bundle,
     radios: Bundle,
+    mtd: Option<Vec<u8>>,
 }
 
 // The Ranchu services and mapper must use the same gralloc handles as the
@@ -484,6 +485,55 @@ fn stage_cuttlefish(storage: &Storage, dir: &str) -> Result<Services, i32> {
     })
 }
 
+// The verified partition receipt covers the source ODM VINTF declaration.
+// Limit the optional provider to the matching client in the projected store.
+// The original ODM executable and the host's credentials are never used.
+fn stage_mtd(storage: &Storage, dir: &str) -> Result<Option<Vec<u8>>, i32> {
+    const CLIENT: &str = "/product/priv-app/MIUIFindDeviceCN/MIUIFindDeviceCN.apk";
+    const PINS: Pins = &[(
+        "mtdstub",
+        7040,
+        "c4b710a22b0e5eef40ba0cb52592fd5dcea3a7986dd5fe6b84cafec208b15440",
+    )];
+    let Some(client) = storage.store().and_then(|store| store.entry(CLIENT)) else {
+        return Ok(None);
+    };
+    if client.kind != crate::apexstore::Kind::File
+        || client.payload
+        || client.target != "51648ff817c50f1c3be3e8c2fde306f0744558d78138c09413e88d17fd2bfbdf"
+    {
+        return Ok(None);
+    }
+    let Some(mut files) = read_bundle("cache/openavm-mtd-4687ee7-16k", PINS)? else {
+        eprintln!("appos-kernel: optional IMTService provider absent");
+        return Ok(None);
+    };
+    let (_, executable) = files.pop().ok_or(libc::ENOENT)?;
+    put(
+        dir,
+        "etc/vintf/manifest/openavm-mtd.xml",
+        br#"<manifest version="9.0" type="device">
+    <hal format="aidl">
+        <name>vendor.xiaomi.hardware.aidl.mtdservice</name>
+        <version>1</version>
+        <fqname>IMTService/default</fqname>
+    </hal>
+</manifest>
+"#,
+    )?;
+    put(
+        dir,
+        "etc/init/openavm-mtd.rc",
+        b"service openavm-mtd /vendor/bin/hw/mtdstub
+    class hal
+    user nobody
+    group nobody
+    interface aidl vendor.xiaomi.hardware.aidl.mtdservice.IMTService/default
+",
+    )?;
+    Ok(Some(executable))
+}
+
 pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     stage_dir(dir, "bin", "vendor_file")?;
     stage_dir(dir, "etc/vintf/manifest", "vendor_configs_file")?;
@@ -503,6 +553,7 @@ pub(super) fn stage(storage: &Storage, dir: &str) -> Result<Services, i32> {
     services.health = stage_companion(dir, "health", HEALTH, "com.google.cf.health", HEALTH_PINS)?;
     if storage.framework_image() {
         services.radios = stage_radios(dir, !services.audio.is_empty())?;
+        services.mtd = stage_mtd(storage, dir)?;
     }
     Ok(services)
 }
@@ -547,6 +598,9 @@ pub(super) fn mount_bin(
         ),
     };
     executable(&hw, allocator, bytes, "hal_graphics_allocator_default_exec")?;
+    if let Some(bytes) = services.mtd.as_deref() {
+        executable(&hw, "mtdstub", bytes, "hal_openavm_optional_exec")?;
+    }
     if let Some(bytes) = services.composer.as_deref() {
         executable(&hw, composer, bytes, "hal_graphics_composer_default_exec")?;
     }
