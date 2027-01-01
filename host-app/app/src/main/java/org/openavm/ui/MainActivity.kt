@@ -229,7 +229,6 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         mutableStateOf(if (activeSession == null) GuestGpuSettings.read(savedGpu, destination) else null)
     }
     var rememberGpu by remember(destination, revision, activeSession, restoring) { mutableStateOf(gpu != null) }
-    val nativeGpu = gpu?.physical == true
     var networkPrefs by remember { mutableStateOf<SharedPreferences?>(null) }
     val networkChoices = remember { mutableStateMapOf<String, Boolean>() }
     val internet = GuestNetworkSettings.read(networkChoices, destination)
@@ -303,14 +302,20 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         rememberGpu = enabled
         if (!enabled) forgetGpu(destination)
     }
-    val screen = if (fitScreen) previewScreen(startFullscreen) else AppOsScreen.LEGACY
+    // The launch switches are consumed before the first frame. Keep showing the mode
+    // handed to the renderer until the session ends, including while importing an APK.
+    val screen = activeSession?.screen ?: if (fitScreen) previewScreen(startFullscreen) else AppOsScreen.LEGACY
     val rate = frameCap.windowRate(peakHz)
     val hz = if (frameCap.fps > 0) frameCap.fps else if (rate > 0f) kotlin.math.round(rate).toInt().coerceIn(10, 240) else 60
     val phone = mode?.let {
         AppOsGpuDisplay.physical(it.physicalWidth, it.physicalHeight, configuration.densityDpi, display.rotation, hz)
     }
     val window = LocalWindowInfo.current.containerSize
-    val desktop = when {
+    val runningDesktop = activeSession?.desktop
+    val nativeGpu = runningDesktop?.let {
+        phone != null && it.width == phone.width && it.height == phone.height
+    } ?: (gpu?.physical == true)
+    val desktop = runningDesktop ?: when {
         gpu == null -> null
         nativeGpu && phone != null -> phone
         startFullscreen && fitScreen -> AppOsGpuDisplay.fitted(screen, hz).fitWindow(window.width, window.height)
@@ -363,7 +368,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         guestCheck = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 if (native) {
-                    val session = AppOsSession()
+                    val session = AppOsSession(screen, gpuMode)
                     activeSession = session
                     if (gpuMode != null) {
                         gpu = null
@@ -383,9 +388,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                     AppOsRuntime.run(
                         context.applicationContext, source,
                         session = session,
-                        screen = screen,
                         frameCap = frameCap,
-                        desktop = gpuMode,
                         trimCached = trim,
                         network = internet.enabled,
                         regionalProbe = internet.useRegionalProbe,

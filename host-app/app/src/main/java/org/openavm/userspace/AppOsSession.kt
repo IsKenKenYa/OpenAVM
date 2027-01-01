@@ -4,7 +4,10 @@ package org.openavm.userspace
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** The UI owns a single foreground boot. Only a complete live frame lifts the diagnostic limit. */
-internal class AppOsSession {
+internal class AppOsSession(
+    val screen: AppOsScreen = AppOsScreen.LEGACY,
+    val desktop: AppOsGpuDisplay? = null,
+) {
     internal enum class End(val message: String) {
         USER("已按请求停止虚拟机"),
         THERMAL("设备温度过高，已停止虚拟机"),

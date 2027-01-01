@@ -452,10 +452,8 @@ internal object AppOsRuntime {
         source: AppOsSource,
         onFrame: ((String, Bitmap?) -> Unit)? = null,
         onInput: ((AppOsInput?) -> Unit)? = null,
-        session: AppOsSession = AppOsSession(),
-        screen: AppOsScreen = AppOsScreen.LEGACY,
+        session: AppOsSession,
         frameCap: AppOsFrameCap = AppOsFrameCap.DEFAULT,
-        desktop: AppOsGpuDisplay? = null,
         trimCached: Boolean = false,
         network: Boolean = false,
         regionalProbe: Boolean = false,
@@ -466,6 +464,8 @@ internal object AppOsRuntime {
     ) = exclusiveSession {
         check(BuildConfig.APPOS_RUNTIME && context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
         val id = UUID.randomUUID().toString()
+        val screen = session.screen
+        val desktop = session.desktop
         require(apk == null || (onFrame != null && apk.source == source && !trimCached))
         require(!(trimCached || network) || onFrame != null)
         require(!regionalProbe || network)
