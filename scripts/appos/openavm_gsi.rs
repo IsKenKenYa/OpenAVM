@@ -285,12 +285,12 @@ pub fn run() -> Result<()> {
     let _lock = install::lock(&layout)?;
     let framework = guest == source::FRAMEWORK;
     let inventory = if framework { &FRAMEWORK } else { &DP11 };
+    let mut receipt = String::new();
     let mut images = None;
     if let Some(id) = prepared {
         let dir = path
             .parent()
             .ok_or_else(|| bad("invalid preparation directory"))?;
-        let mut receipt = String::new();
         regular(&dir.join("verified.txt"), 2048)?
             .take(2049)
             .read_to_string(&mut receipt)?;
@@ -300,7 +300,7 @@ pub fn run() -> Result<()> {
             {
                 return Err(bad("unexpected framework receipt"));
             }
-            images = Some(verified_inputs(dir, partitions::receipt(&receipt, &id)?)?);
+            images = Some((dir, partitions::receipt(&receipt, &id)?));
         } else if !source::matches_receipt(&receipt, &id, IMAGE_BYTES, IMAGE)
             || fs::read_dir(dir)?.count() != 2
         {
@@ -326,14 +326,21 @@ pub fn run() -> Result<()> {
     if pointer && (!stored || layout.current()?.as_deref() != Some(STORE)) {
         return Err(bad("unexpected AppOS store pointer"));
     }
-    let inputs = match images {
-        Some(inputs) => inputs,
-        None => vec![("system", verified_partition(&path, IMAGE_BYTES, IMAGE)?)],
+    let inputs = || match images {
+        Some((dir, parts)) => verified_inputs(dir, parts),
+        None => Ok(vec![(
+            "system",
+            verified_partition(&path, IMAGE_BYTES, IMAGE)?,
+        )]),
     };
     let dest = layout.store(STORE);
     if stored {
-        verify(&dest, true, inventory)?;
+        // Independent, read-only trees under the same AppOS install lock.
+        // Recheck every source and blob before publishing the store pointer.
+        let parallel = framework && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+        verify_reuse(parallel, inputs, || verify(&dest, true, inventory))?;
     } else {
+        let inputs = inputs()?;
         fs::create_dir(&dest)?;
         let prepare = || -> Result<()> {
             if framework {
@@ -370,4 +377,50 @@ pub fn run() -> Result<()> {
         u8::from(!stored)
     );
     Ok(())
+}
+
+fn verify_reuse<T>(
+    parallel: bool,
+    inputs: impl FnOnce() -> Result<T>,
+    store: impl Fn() -> Result<()> + Sync,
+) -> Result<()> {
+    use std::thread;
+    thread::scope(|scope| {
+        let worker = if parallel {
+            thread::Builder::new()
+                .spawn_scoped(scope, &store)
+                .inspect_err(|e| eprintln!("appos-unpack: using serial verification: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let checked = inputs();
+        let Some(worker) = worker else {
+            // Single CPU or no spare thread under the Android process budget.
+            checked?;
+            return store();
+        };
+        let blobs = worker
+            .join()
+            .map_err(|_| bad("store verification failed"))?;
+        checked?;
+        blobs
+    })
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    #[test]
+    fn both_inventories_are_required_on_reuse() -> Result<()> {
+        for parallel in [false, true] {
+            verify_reuse(parallel, || Ok(()), || Ok(()))?;
+            let fail = || -> Result<()> { Err(bad("invalid input")) };
+            assert!(verify_reuse(parallel, fail, || Ok(())).is_err());
+            assert!(verify_reuse(parallel, || Ok(()), fail).is_err());
+            assert!(verify_reuse(parallel, fail, fail).is_err());
+        }
+        Ok(())
+    }
 }
