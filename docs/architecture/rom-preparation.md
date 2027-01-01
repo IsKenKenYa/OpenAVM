@@ -78,6 +78,12 @@ python3 scripts/appos/goldfish-stage.py "$VENDOR_ROOT" "$LLVM_READELF" --radios
 
 V2417A 的 Vulkan 会话中已观察到两个 HAL 进程、`sys.boot_completed=1` 和系统设置向导。引导页触控、语言选择、息屏后唤醒并上滑恢复画面均已实测。约两分钟的采样中，system_server、SystemUI 和桌面进程出现后各自 PID 保持不变。会话在约 403 秒时手动停止。此时仍存在物理电话与 GNSS 服务报错。设置向导不算桌面验收，未据此判定应用安装、联网或蓝牙配对可用。
 
+### 没有蜂窝调制解调器或厂商定位接口的实例
+
+在 CP2A 上通过虚拟 Vendor 的 [组件配置](../../scripts/appos/openavm-components.xml)设置调制解调器、IMS 和专用 GNSS 组件的默认状态。使用 Android 17 [SystemConfig](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/SystemConfig.java) 和 [ScanPackageUtils](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/pm/ScanPackageUtils.java) 已有的 `component-override`。原分区、应用包和用户数据保留，平台定位提供程序不受该配置影响。DP11 不加载此文件。
+
+V2417A 复测未再记录上述物理组件的启动异常。已使用宿主的文件选择器安装网络测试 APK，Guest 包管理器可查、摘要匹配，重启后仍在。设置向导查询设备状态时曾发生无响应，厂商温控程序也曾异常退出。包安装成功不能证明已进入桌面或能够访问网络。
+
 ## 检查系统文件
 
 在含原生引擎的 Debug 包中，展开已保存的卡刷包并点「检查文件」。[PartitionAudit](../../host-app/app/src/main/java/org/openavm/storage/PartitionAudit.kt) 同样负责新包的临时检查。它调用 AppOS 的 ext4、EROFS 和 APEX 解包器，检查普通文件时将无需再读的内容解码到空输出流，保留系统属性、策略、清单和 APEX 等检查输入。临时结果不会生成可安装索引。详见[分区适配](../../scripts/appos/openavm_partitions.rs)和[流式读取补丁](../../scripts/appos/partition-stream.patch)。

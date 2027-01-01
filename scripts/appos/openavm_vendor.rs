@@ -203,6 +203,13 @@ impl Storage {
                 "etc/media_profiles_vendor.xml",
                 include_bytes!("openavm_vendor/etc/media_profiles_V1_0.xml"),
             )?;
+            // Let Android's SystemConfig configure only the hardware-specific
+            // components. Keep the source packages and user state untouched.
+            put(
+                dir,
+                "etc/permissions/openavm-components.xml",
+                include_bytes!("openavm_vendor/etc/openavm-components.xml"),
+            )?;
         } else {
             put(dir, "etc/fstab.ranchu", fstab.as_bytes())?;
         }

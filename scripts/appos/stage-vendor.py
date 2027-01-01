@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Stage Cuttlefish Guest policy and the AOSP emulator's media profiles."""
+"""Stage Cuttlefish Guest policy, AOSP media profiles and CP2A configuration."""
 
 import gzip
 import hashlib
@@ -98,6 +98,12 @@ def stage_media(vendor: Path, notices: Path) -> None:
         out.write((Path(__file__).resolve().parents[2] / "LICENSES/Apache-2.0.txt").read_bytes())
 
 
+def stage_components(vendor: Path) -> None:
+    name = "openavm-components.xml"
+    with (vendor / "etc" / name).open("xb") as out:
+        out.write(Path(__file__).with_name(name).read_bytes())
+
+
 def stage(vendor: Path, notices: Path) -> None:
     if vendor.is_symlink() or notices.is_symlink() or notices.resolve().is_relative_to(vendor.resolve()):
         raise ValueError("expected separate Vendor and notice directories")
@@ -111,6 +117,7 @@ def stage(vendor: Path, notices: Path) -> None:
     dest = vendor / "etc/selinux"
     dest.mkdir(parents=True)
     stage_media(vendor, notices)
+    stage_components(vendor)
     for name, data in files.items():
         with (dest / name).open("xb") as out:
             out.write(data)

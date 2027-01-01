@@ -43,6 +43,29 @@ class StageTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             stage_media(self.root, notices)
 
+    def test_framework_component_defaults_only_target_missing_vendor_hardware(self):
+        stage = runpy.run_path(str(HERE / "stage-vendor.py"))["stage_components"]
+        (self.root / "etc").mkdir()
+        stage(self.root)
+        config = ET.parse(self.root / "etc/openavm-components.xml").getroot()
+        self.assertEqual(config.tag, "permissions")
+        expected = {
+            "com.qualcomm.qcrilmsgtunnel": 2,
+            "org.codeaurora.ims": 2,
+            "com.qualcomm.location": 4,
+        }
+        self.assertEqual(len(config), len(expected))
+        for package in config:
+            self.assertEqual(package.tag, "component-override")
+            self.assertEqual(len(package), expected[package.attrib["package"]])
+            self.assertEqual(len(package), len({c.attrib["class"] for c in package}))
+            for component in package:
+                self.assertEqual(component.tag, "component")
+                self.assertTrue(component.attrib["class"].startswith("."))
+                self.assertEqual(component.attrib["enabled"], "false")
+        with self.assertRaises(FileExistsError):
+            stage(self.root)
+
     def test_exact_driver_set_and_no_overwrite(self):
         egl.stage(self.root)
         self.assertEqual(self.prop.read_bytes(), self.original + b"ro.hardware.vulkan=pastel\n")
