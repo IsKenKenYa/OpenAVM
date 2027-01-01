@@ -3,6 +3,15 @@
 @@ -68,1 +68,1 @@
 -const OWNED: [&str; 4] = ["/dev/block", "/dev/binderfs", "/sys/block", crate::battery::CLASS];
 +const OWNED: [&str; 5] = ["/dev/block", "/dev/binderfs", "/sys/block", crate::battery::CLASS, crate::netns::netclass::CLASS];
+@@ -73,1 +73,1 @@
+-const IMAGE_OWNED: [&str; 3] = [SELINUX_MNT, "/proc/device-tree", "/sys/firmware/devicetree"];
++const IMAGE_OWNED: [&str; 4] = [SELINUX_MNT, "/proc/device-tree", "/sys/firmware/devicetree", "/sys/class/thermal"];
+@@ -491,1 +491,5 @@
++        if st.image {
++            // A Guest with no thermal zones must still be able to enumerate the class.
++            self.sys_dir(st, "/sys/class/thermal".into(), None, &mut nodes);
++        }
+         self.sys_dir(st, "/sys/block/zram0".into(), None, &mut nodes);
 --- a/ukernel/service/src/battery.rs
 +++ b/ukernel/service/src/battery.rs
 @@ -220,1 +220,1 @@
