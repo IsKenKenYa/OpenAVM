@@ -155,7 +155,7 @@
 -    }
 +    /// The adapter is process-local and immutable. A failed load never
 +    /// publishes the policy, the status page update or a transaction handle.
-+    fn load(&self, policy: Vec<u8>) -> i64 {
++    fn load(&self, policy: Vec<u8>, call: &Call) -> i64 {
 +        let Some(cil) = self.cil.get().and_then(|source| source()) else {
 +            eprintln!("appos-kernel: selinux: missing platform CIL");
 +            return err(libc::ENOENT);
@@ -167,7 +167,7 @@
 +            return err(libc::EBUSY);
 +        }
 +        let Some(dir) = st.dir.as_ref() else { return err(libc::ENODEV) };
-+        let verified = match trusted::Policy::load(&policy, &classes) {
++        let verified = match trusted::Policy::load(&policy, &classes, &cil, &call.inst().storage) {
 +            Ok(value) => value,
 +            Err(errno) => {
 +                eprintln!("appos-kernel: selinux: policy validation failed errno={errno}");
@@ -249,7 +249,7 @@
 +            return err(libc::EACCES);
 +        }
 +        match self.kind {
-+            Kind::Load if usize::try_from(result).ok() == Some(data.len()) => self.se.load(data),
++            Kind::Load if usize::try_from(result).ok() == Some(data.len()) => self.se.load(data, call),
 +            Kind::Load => err(libc::EINVAL),
 +            Kind::Enforce => match sepolicy::parse_int(&data) {
 +                Ok(1) if self.se.loaded() => result,

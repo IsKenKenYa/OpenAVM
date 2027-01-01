@@ -11,9 +11,11 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+const KEYMINT: &str = "/system/bin/openavm-keymint";
+const CP2A_KEYMINT: &[u8] = include_bytes!("openavm_vendor/openavm-keymint-cp2a");
 const FILES: &[(&str, &[u8], u32, &str)] = &[
     (
-        "/system/bin/openavm-keymint",
+        KEYMINT,
         include_bytes!("openavm_vendor/openavm-keymint"),
         0o755,
         "hal_keymint_system_exec",
@@ -80,11 +82,24 @@ fn publish(base: &Path, bytes: &[u8]) -> io::Result<String> {
 }
 
 impl Store {
-    pub(crate) fn add_openavm_files(&mut self) -> io::Result<()> {
+    pub(crate) fn add_openavm_files(&mut self, framework: bool) -> io::Result<()> {
+        // The device interface is v5 on both builds, but the provider links
+        // against a different NDK AIDL SONAME on each. Never mix the two.
+        if framework && CP2A_KEYMINT.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "CP2A KeyMint unavailable",
+            ));
+        }
         let base = self.dir.join("extra");
         directory(&base)?;
         let mut ino = self.entries.values().map(|e| e.ino).max().unwrap_or(1);
         for (path, bytes, mode, label) in FILES.iter().copied() {
+            let bytes = if framework && path == KEYMINT {
+                CP2A_KEYMINT
+            } else {
+                bytes
+            };
             let (parent, _) = path.rsplit_once('/').ok_or(io::ErrorKind::InvalidInput)?;
             if self.entries.contains_key(path)
                 || !self
@@ -147,7 +162,7 @@ mod tests {
 
         fn load(&self) -> io::Result<Store> {
             let mut store = Store::load(&self.0)?;
-            store.add_openavm_files()?;
+            store.add_openavm_files(false)?;
             Ok(store)
         }
     }
@@ -156,6 +171,24 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn framework_keymint_is_never_substituted_by_the_gsi_binary() -> io::Result<()> {
+        let fixture = Fixture::new("framework")?;
+        let mut store = Store::load(&fixture.0)?;
+        let result = store.add_openavm_files(true);
+        if CP2A_KEYMINT.is_empty() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+            assert!(store.extra.is_empty());
+            return Ok(());
+        }
+        result?;
+        let digest = format!("{:x}", Sha256::digest(CP2A_KEYMINT));
+        assert_eq!(store.entry(KEYMINT).unwrap().target, digest);
+        assert_ne!(CP2A_KEYMINT, FILES[0].1);
+        assert_eq!(store.extra.len(), FILES.len());
+        Ok(())
     }
 
     #[test]
@@ -222,7 +255,7 @@ mod tests {
             let original = store.entry("/").unwrap().clone();
             store.entries.insert(path.into(), original.clone());
             assert_eq!(
-                store.add_openavm_files().unwrap_err().kind(),
+                store.add_openavm_files(false).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert_eq!(store.entry(path), Some(&original));
@@ -239,7 +272,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                store.add_openavm_files().unwrap_err().kind(),
+                store.add_openavm_files(false).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
         }

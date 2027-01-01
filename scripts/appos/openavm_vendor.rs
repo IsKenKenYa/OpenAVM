@@ -46,10 +46,6 @@ const FILES: &[(&str, &[u8])] = &[
 </compatibility-matrix>
 "#,
     ),
-    (
-        "etc/fstab.ranchu",
-        include_bytes!("openavm_vendor/etc/fstab.ranchu"),
-    ),
     policy!("genfs_labels_version.txt"),
     policy!("plat_pub_versioned.cil"),
     policy!("plat_sepolicy_vers.txt"),
@@ -104,9 +100,28 @@ fn put(dir: &str, name: &str, bytes: &[u8]) -> Result<(), i32> {
 }
 
 impl Storage {
-    // Match AOSP init's split-policy format. The policy and all three input
-    // digests are bound to the same GSI. No kernel policy comes from the host.
+    // Both the virtual vendor and the SELinux load gate use this instance's
+    // verified layout. A mismatch must never fall back to the other policy.
+    pub(crate) fn openavm_policy(
+        &self,
+    ) -> Result<&'static crate::selinuxfs::trusted::Profile, i32> {
+        let layout = self
+            .layout_facts
+            .as_deref()
+            .filter(|layout| layout.api == 37 && layout.ramdisk.format == "absent")
+            .ok_or(libc::EACCES)?;
+        crate::selinuxfs::trusted::profile(&self.guest_dir, &layout.build_id)
+    }
+
+    pub(super) fn framework_image(&self) -> bool {
+        self.guest_dir.ends_with("no_backup/appos-framework")
+            && self.layout_facts.as_ref().is_some_and(|layout| layout.build_id == "CP2A.260605.016")
+    }
+
+    // Match AOSP init's split-policy format. image_file looks up an exact
+    // store entry, without resolving guest symlinks or searching partitions.
     fn precompiled_policy(&self, dir: &str) -> Result<(), i32> {
+        let selected = self.openavm_policy()?;
         let root = self.guest_dir().join("rw");
         if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
             return Err(libc::EINVAL);
@@ -117,35 +132,21 @@ impl Storage {
             .open(root.join("openavm-v33.policy"))
             .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
         let meta = file.metadata().map_err(|_| libc::EIO)?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() != 889_797 {
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() != selected.size as u64 {
             return Err(libc::EINVAL);
         }
-        let mut bytes = Vec::with_capacity(889_797);
-        file.take(889_798)
+        let mut bytes = Vec::with_capacity(selected.size);
+        file.take(selected.size as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| libc::EIO)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != crate::selinuxfs::trusted::EXPECTED_SHA256 {
+        if bytes.len() != selected.size
+            || format!("{:x}", Sha256::digest(&bytes)) != selected.sha256
+        {
             return Err(libc::EACCES);
         }
         let base = "etc/selinux/precompiled_sepolicy";
         put(dir, base, &bytes)?;
-        for (partition, name, expected) in [
-            (
-                "system",
-                "plat",
-                "67e2af5d546572d1bd095b0c53f4103f09ae0892632bd648d8ae62089799368d",
-            ),
-            (
-                "system/system_ext",
-                "system_ext",
-                "2bcd11bf8ab2d6419c2898be7e5d3e51c18955326f562b7bf8cb42d4cc69727a",
-            ),
-            (
-                "system/product",
-                "product",
-                "2bcd11bf8ab2d6419c2898be7e5d3e51c18955326f562b7bf8cb42d4cc69727a",
-            ),
-        ] {
+        for (partition, name, expected) in selected.mappings {
             let suffix = format!("{name}_sepolicy_and_mapping.sha256");
             let digest = self
                 .image_file(&format!("/{partition}/etc/selinux/{suffix}"))
@@ -190,6 +191,13 @@ impl Storage {
         }
         for &(name, bytes) in FILES {
             put(dir, name, bytes)?;
+        }
+        let fstab = include_str!("openavm_vendor/etc/fstab.ranchu");
+        if self.framework_image() {
+            let erofs = fstab.replacen("/system ext4 ", "/system erofs ", 1);
+            put(dir, "etc/fstab.ranchu", erofs.as_bytes())?;
+        } else {
+            put(dir, "etc/fstab.ranchu", fstab.as_bytes())?;
         }
         if boot {
             // The pinned GSI ships CompanionDeviceManager, Launcher3QuickStep

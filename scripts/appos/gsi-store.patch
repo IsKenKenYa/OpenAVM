@@ -12,16 +12,19 @@
          Some("extract") => {
 --- a/unpack/src/facts.rs
 +++ b/unpack/src/facts.rs
-@@ -18,1 +18,5 @@
+@@ -18,1 +18,7 @@
 +// Exact canonical LayoutFacts for the pinned raw Android 17 system.img.
 +// Only these bytes may omit kernel facts and the first-stage ramdisk.
 +pub const OPENAVM_LAYOUT: &str =
 +    "51fcddbfe2b1b4e515c941668a8cc257796a98f5a93b692a50d1fb0a6c4560c8";
++pub const OPENAVM_FRAMEWORK_LAYOUT: &str =
++    "c7964d426cc2944de158e4d8d8dbb80191711eb4e53d3acca8a69003761068f0";
  pub const MAX_BYTES: usize = 256 * 1024;
-@@ -180,1 +184,3 @@
+@@ -180,1 +186,4 @@
 -        validate_root(value)
 +        use sha2::{Digest, Sha256};
-+        let raw_gsi = crate::store::hex(&Sha256::digest(text.as_bytes())) == OPENAVM_LAYOUT;
++        let hash = crate::store::hex(&Sha256::digest(text.as_bytes()));
++        let raw_gsi = matches!(hash.as_str(), OPENAVM_LAYOUT | OPENAVM_FRAMEWORK_LAYOUT);
 +        validate_root(value, raw_gsi)
 @@ -990,1 +996,1 @@
 -fn validate_root(val: Json) -> Result<LayoutFacts> {

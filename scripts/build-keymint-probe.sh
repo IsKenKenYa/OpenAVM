@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# The normal build only publishes the pinned GSI probe. --check-abi is
-# offline, never runs the result and never changes APK inputs.
+# Keep the optional framework executable separate from the GSI probe.
+# --check-abi is offline and never changes APK or engine inputs.
 set -euo pipefail
 source "$(dirname "$0")/android-arm64-env.sh"
 export LC_ALL=C
 check=0
+framework=0
 if [[ ${1-} == --check-abi ]]; then check=1; shift; fi
-[[ $# == 1 && -d $1 ]] || { echo "usage: $0 [--check-abi] <Guest system/lib64>" >&2; exit 2; }
+if [[ ${1-} == --framework ]]; then framework=1; shift; fi
+[[ $# == 1 && -d $1 && $((check + framework)) -le 1 ]] ||
+  { echo "usage: $0 [--check-abi|--framework] <Guest system/lib64>" >&2; exit 2; }
 libs=$(cd -- "$1" && pwd -P)
 aidl=android.hardware.security.keymint-V6-ndk.so
-if ((check)); then
+if ((check || framework)); then
   # The generated library's version and the reported Binder interface
   # version need not match. Follow the software provider's actual NEEDED.
   provider="$libs/libkeymint_fake_latest.so"
@@ -28,6 +31,19 @@ if ((check)); then
       END { if (!arm || !dso || !name) exit 1 }' ||
       { echo "Expected an ARM64 shared library with SONAME $lib" >&2; exit 1; }
   done
+  if ((framework)); then
+    [[ $aidl == android.hardware.security.keymint-V5-ndk.so ]] ||
+      { echo "CP2A needs KeyMint V5" >&2; exit 1; }
+    (
+      cd "$libs"
+      sha256sum -c - <<'SHA'
+cd2841c0767dc073a096178e6a2204dfd9d155a2d169a8aecf0adfae4faa0af2  libkeymint_fake_latest.so
+70d889b2c93f7e3918e14e51fca2c7f75db5a984d9485600bd4aa6ac7d548eb2  android.hardware.security.keymint-V5-ndk.so
+deec4072c13cfcb6421dce9edc9e19496a9fd937447e939976fdfd9edc45ecfe  libbinder_ndk.so
+cb118e98c74d3454858921123b9b51ba13df9cad7dfa141dd892c453661a4d78  libc++.so
+SHA
+    )
+  fi
 else
   (
     cd "$libs"
@@ -63,6 +79,11 @@ awk -v aidl="[$aidl]" '
      END { if (!loads || deps != 5 || !seen[aidl]) exit 1 }' "$work/elf.txt"
 if ((check)); then
   echo "Link check only ($aidl): $probe"
+  exit 0
+fi
+if ((framework)); then
+  cp "$probe" "$ROOT/target/arm-runner/openavm-keymint-cp2a"
+  echo "CP2A software KeyMint: $probe"
   exit 0
 fi
 dest="$ROOT/host-app/app/src/debug/assets/probes"

@@ -50,6 +50,14 @@ tr -d '\r' < "$ROOT/scripts/appos/build.prop" > "$vendor/build.prop"
 probe="$ROOT/host-app/app/src/debug/assets/probes/openavm-keymint-probe"
 echo "1f25e8f0e047c0147067d33fa2ce5f233343a0b66ca413732a8ea2cc344556ed  $probe" | "${hash[@]}" -c -
 cp "$probe" "$vendor/openavm-keymint"
+framework_probe="$ROOT/target/arm-runner/openavm-keymint-cp2a"
+if [[ -f $framework_probe ]]; then
+    echo "396842f7bcd087bc95eb1c802f59511de11b1eff49f87f1a2901c58d7c2193f6  $framework_probe" | "${hash[@]}" -c -
+    cp "$framework_probe" "$vendor/openavm-keymint-cp2a"
+else
+    echo "CP2A unavailable. Use scripts/build-keymint-probe.sh --framework to include its KeyMint executable." >&2
+    : > "$vendor/openavm-keymint-cp2a"
+fi
 cp "$ROOT/scripts/appos/openavm-keymint."{rc,xml} "$vendor/"
 # Reuse the same pinned Starnix sources and licenses as the interpreter.
 OPENAVM_POLICY_OFFLINE=1 bash "$ROOT/scripts/userspace/policy/build.sh" --static

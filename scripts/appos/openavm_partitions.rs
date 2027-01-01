@@ -21,6 +21,17 @@ use std::{
 pub const NAMES: [&str; 6] = ["system", "system_ext", "product", "vendor", "odm", "mi_ext"];
 pub const MAX_OUTPUT: u64 = 16 << 30;
 pub const MAX_INPUT: u64 = 32 << 30;
+pub const FRAMEWORK_BUILD: &str = "CP2A.260605.016";
+const PRIMARY_ART: &str = "/system/apex/com.android.art.capex";
+const COMPAT_ART: &str = "/system_ext/apex/com.android.art.compatible.apex";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Audit,
+    #[cfg(not(target_os = "android"))]
+    Inventory,
+    Framework,
+}
 // The audit decodes these bytes to a bounded sink, separate from the limit
 // on real disk writes. The normal extraction and boot stores are unchanged.
 const MAX_STREAMED: u64 = 32 << 30;
@@ -222,13 +233,102 @@ fn system_version(store: &Store) -> Result<(String, u32)> {
     Ok((build, api))
 }
 
-/// Caller exclusively owns the empty working directory. The store is useful
-/// for offline inspection but is not a verified boot layout.
+// The pinned framework contains two implementations with the same linker
+// exports, init services and classpath. Select the API 37 implementation
+// before scan_extra and payload expansion so apexd sees exactly that set.
+// The original partitions and the diagnostic inventory always retain both.
+fn select_framework_art(store: &mut Store) -> Result<()> {
+    for (path, origin, hash) in [
+        (
+            PRIMARY_ART,
+            "system",
+            "675a6b7cbd53d34ff29378a5a8067b9cc35719bfd99a8daff6c2e9780ac4870b",
+        ),
+        (
+            COMPAT_ART,
+            "system_ext",
+            "4cd5973a1ded1bf71fe70ea5481827f60ae754a8cd1eb55904c7f45f0ca01edc",
+        ),
+    ] {
+        if !store
+            .entries
+            .get(path)
+            .is_some_and(|e| e.t == 'f' && e.o == origin && e.h.as_deref() == Some(hash))
+        {
+            return Err(bad("unexpected framework ART pair"));
+        }
+    }
+    store.entries.remove(COMPAT_ART);
+    Ok(())
+}
+
+/// Only system backs the raw disk. The other framework partitions are already
+/// projected into the index at their final paths. Vendor is the virtual device.
+fn framework_layout(
+    store: &Store,
+    dir: &Path,
+    bytes: u64,
+    expanded: Vec<facts::ApexFact>,
+    extra_apex: Vec<facts::ExtraApexFact>,
+) -> Result<()> {
+    let apex: Vec<_> = expanded
+        .into_iter()
+        .filter(|m| m.file.starts_with("/system/apex/"))
+        .collect();
+    if (apex.len(), extra_apex.len()) != (36, 3)
+        || !apex
+            .iter()
+            .any(|m| m.file == PRIMARY_ART && m.name == "com.android.art" && m.version == 370399999)
+    {
+        return Err(bad("unexpected framework APEX set"));
+    }
+    let sectors = bytes / 512;
+    let layout = facts::LayoutFacts {
+        format: facts::LAYOUT_FORMAT,
+        build_id: store.header.build.clone(),
+        api: 37,
+        disks: facts::DisksFacts {
+            system: facts::DiskFacts {
+                sectors,
+                gpt: vec![],
+            },
+            vendor: None,
+            metadata: None,
+        },
+        partitions: vec![facts::PartitionFacts {
+            name: "system".into(),
+            start: 0,
+            sectors,
+            fstype: "erofs".into(),
+        }],
+        mounts: vec![],
+        apex,
+        extra_apex,
+        vbmeta: None,
+        kernel_release: String::new(),
+        kernel_banner: String::new(),
+        kernel_config_release: String::new(),
+        kernel_cmdline: None,
+        ramdisk: facts::RamdiskFacts {
+            format: "absent".into(),
+            entries: 0,
+        },
+    };
+    store.write_index(Path::new("ramdisk.jsonl"), &Default::default())?;
+    #[cfg(target_os = "android")]
+    layout.write(dir)?;
+    #[cfg(not(target_os = "android"))]
+    fs::write(dir.join("layout.json"), layout.to_json())?;
+    Ok(())
+}
+
+/// Caller exclusively owns the empty working directory. Publication requires
+/// separate verification against independently generated inventory digests.
 pub fn assemble(
     mut images: Vec<(&str, File)>,
     dir: &Path,
     budget: u64,
-    audit_only: bool,
+    mode: Mode,
 ) -> Result<Summary> {
     if images.is_empty()
         || images.len() > NAMES.len()
@@ -254,6 +354,13 @@ pub fn assemble(
         }
         total += meta.len();
     }
+    let system_bytes = images[0].1.metadata()?.len();
+    if mode == Mode::Framework {
+        if images.len() != NAMES.len() {
+            return Err(bad("incomplete framework partition set"));
+        }
+        images.retain(|(name, _)| !matches!(*name, "vendor" | "odm"));
+    }
     let partitions = images.len();
     let mut store = Store::new(
         dir,
@@ -263,7 +370,7 @@ pub fn assemble(
         },
     )?;
     store.limit_output(budget);
-    if audit_only {
+    if mode == Mode::Audit {
         store.audit_files(MAX_STREAMED);
     }
     let mut erofs = 0;
@@ -292,6 +399,12 @@ pub fn assemble(
     }
     let (build, api) = system_version(&store)?;
     store.header.build = build;
+    if mode == Mode::Framework {
+        if api != 37 || store.header.build != FRAMEWORK_BUILD || erofs != partitions {
+            return Err(bad("unexpected framework build"));
+        }
+        select_framework_art(&mut store)?;
+    }
     let extra = apex::scan_extra(&store)?;
     let pending = pending_hal(&extra)?;
     let expanded = apex::extract_selected(&mut store, |path| {
@@ -305,7 +418,14 @@ pub fn assemble(
         return Err(bad("duplicate APEX name across partitions"));
     }
     let overlapping_libs = framework_overlaps(&store, &expanded)?;
-    if !audit_only {
+    let apex = expanded.len();
+    if mode == Mode::Framework {
+        if !pending.is_empty() || overlapping_libs != Some(0) || apex != 39 {
+            return Err(bad("inconsistent framework library providers"));
+        }
+        framework_layout(&store, dir, system_bytes, expanded, extra.clone())?;
+    }
+    if mode != Mode::Audit {
         store.finish()?;
     }
     let has_file = |path: &str| {
@@ -318,7 +438,7 @@ pub fn assemble(
         partitions,
         erofs,
         entries: store.entries.len(),
-        apex: expanded.len(),
+        apex,
         pending: pending.len(),
         overlapping_libs,
         api,
@@ -331,6 +451,36 @@ pub fn assemble(
 mod tests {
     use super::*;
     use appos_unpack::store::Entry;
+
+    #[test]
+    fn select_art_only_after_verifying_both_sources() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("openavm-art-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut store = Store::new(
+            &dir,
+            Header {
+                format: STORE_FORMAT,
+                build: FRAMEWORK_BUILD.into(),
+            },
+        )?;
+        let mut primary = Entry::new(PRIMARY_ART.into(), 0o100644, 0, 0, 1, "system")?;
+        primary.h = Some("675a6b7cbd53d34ff29378a5a8067b9cc35719bfd99a8daff6c2e9780ac4870b".into());
+        store.entries.insert(PRIMARY_ART.into(), primary);
+        let compat = Entry::new(COMPAT_ART.into(), 0o100644, 0, 0, 1, "system_ext")?;
+        store.entries.insert(COMPAT_ART.into(), compat);
+        assert!(select_framework_art(&mut store).is_err());
+        assert_eq!(store.entries.len(), 2);
+        store
+            .entries
+            .get_mut(COMPAT_ART)
+            .ok_or_else(|| bad("compat entry"))?
+            .h = Some("4cd5973a1ded1bf71fe70ea5481827f60ae754a8cd1eb55904c7f45f0ca01edc".into());
+        select_framework_art(&mut store)?;
+        assert!(store.entries.contains_key(PRIMARY_ART));
+        assert!(!store.entries.contains_key(COMPAT_ART));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn count_distinct_framework_exports_by_module() -> Result<()> {

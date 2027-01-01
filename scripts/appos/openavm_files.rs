@@ -48,10 +48,14 @@ fn volume(base: &Path, slot: &str, prepared: Option<&str>) -> io::Result<Files> 
             .nth(2)
             .and_then(|s| s.rsplit(' ').next())
             .ok_or_else(invalid)?;
-        if digest.len() != 64
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-            || !source::matches_receipt(&text, id, bytes, digest)
-        {
+        let matches = if slot == source::FRAMEWORK {
+            bytes == 977_903_616 && source::matches_framework(&text, id)
+        } else {
+            digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && source::matches_receipt(&text, id, bytes, digest)
+        };
+        if !matches {
             return Err(invalid());
         }
     }

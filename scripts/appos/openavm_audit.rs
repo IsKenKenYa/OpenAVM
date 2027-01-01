@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Private Android entry point, separate from install and both boot slots.
 #[path = "openavm_partitions.rs"]
-mod partitions;
+pub(crate) mod partitions;
 
 use crate::openavm_gsi::{regular, source, verified_partition};
 use appos_unpack::{bad, Result};
@@ -31,17 +31,34 @@ fn scan(dir: &Path, work: &Path) -> Result<partitions::Summary> {
     if fs::read_dir(dir)?.count() != parts.len() + 1 {
         return Err(bad("unexpected files"));
     }
-    let mut inputs = Vec::new();
-    for (name, bytes, digest) in parts {
-        let file = verified_partition(&dir.join(format!("{name}.img")), bytes, digest)?;
-        inputs.push((name, file));
-    }
-    partitions::assemble(inputs, work, limit, true)
+    partitions::assemble(
+        verified_inputs(dir, parts)?,
+        work,
+        limit,
+        partitions::Mode::Audit,
+    )
+}
+
+pub(crate) fn verified_inputs(
+    dir: &Path,
+    parts: Vec<(&'static str, u64, &str)>,
+) -> Result<Vec<(&'static str, File)>> {
+    parts
+        .into_iter()
+        .map(|(name, bytes, digest)| {
+            let file = verified_partition(&dir.join(format!("{name}.img")), bytes, digest)?;
+            Ok((name, file))
+        })
+        .collect()
 }
 
 pub fn run() -> Result<()> {
     let base = env::current_dir()?.canonicalize()?;
-    let root = base.join("no_backup/ota-images");
+    let root = match env::var_os("OPENAVM_AUDIT_FRAMEWORK").as_deref() {
+        Some(v) if v == "1" => base.join("no_backup/ota-framework"),
+        None => base.join("no_backup/ota-images"),
+        _ => return Err(bad("unexpected audit slot")),
+    };
     if base.file_name() != Some("org.openavm".as_ref()) || root.canonicalize()? != root {
         return Err(bad("unexpected app root"));
     }

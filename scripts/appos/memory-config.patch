@@ -1,6 +1,6 @@
 --- a/ukernel/service/src/procfs.rs
 +++ b/ukernel/service/src/procfs.rs
-@@ -257,1 +257,40 @@
+@@ -257,1 +257,41 @@
 +// The raw GSI carries no kernel. Both verified host builds use 4 KiB pages
 +// and VMAP_STACK. Keep each exact kernel release paired with its own model.
 +#[cfg(target_os = "android")]
@@ -9,7 +9,8 @@
 +    unsafe extern "C" {
 +        fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> i32;
 +    }
-+    if header.trim() != r#"{"format":3,"build":"DP11.261030.003"}"# {
++    if !matches!(header.trim(), r#"{"format":3,"build":"DP11.261030.003"}"#
++        | r#"{"format":3,"build":"CP2A.260605.016"}"#) {
 +        return None;
 +    }
 +    let mut model = [0 as libc::c_char; 92];

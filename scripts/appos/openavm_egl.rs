@@ -11,7 +11,6 @@ const GOLDFISH_COMPOSER: &str = "android.hardware.graphics.composer3-service.ran
 const GOLDFISH_HOST: &str = "openavm.desktop.";
 const PROBE_HOST: &str = "openavm.gfxprobe.";
 const V2: &str = "android.hardware.graphics.allocator-V2-ndk.so";
-const V2_HASH: &str = "8292932c31f78c1a65603bf48927a7453b69f4e39d76cb57c74a4fbab4291c0e";
 
 macro_rules! lib {
     ($name:literal) => {
@@ -430,7 +429,12 @@ fn stage_cuttlefish(storage: &Storage, dir: &str) -> Result<Services, i32> {
     let v2 = storage
         .image_file(&format!("/system/lib64/{V2}"))
         .ok_or(libc::ENOENT)?;
-    if v2.len() != 69_152 || format!("{:x}", Sha256::digest(&v2)) != V2_HASH {
+    let (size, hash) = if storage.framework_image() {
+        (86_016, "df38c25684242f4478c50898a184361835e6e27659e87aacc80caf05d504ce77")
+    } else {
+        (69_152, "8292932c31f78c1a65603bf48927a7453b69f4e39d76cb57c74a4fbab4291c0e")
+    };
+    if v2.len() != size || format!("{:x}", Sha256::digest(&v2)) != hash {
         return Err(libc::EACCES);
     }
     put(dir, &format!("lib64/{V2}"), &v2)?;

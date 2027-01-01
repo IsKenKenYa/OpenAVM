@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Offline host probe for separate partition images. No installer or Guest.
 set -euo pipefail
-[[ ( $# == 2 || ( $# == 3 && "${3-}" == --audit ) ) && -n "$1" && -n "$2" ]] ||
-  { echo "usage: $0 <image-directory> <output-directory> [--audit]" >&2; exit 2; }
+[[ ( $# == 2 || ( $# == 3 && ( "${3-}" == --audit || "${3-}" == --framework ) ) ) && -n "$1" && -n "$2" ]] ||
+  { echo "usage: $0 <image-directory> <output-directory> [--audit|--framework]" >&2; exit 2; }
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 images=$1
 output=$2

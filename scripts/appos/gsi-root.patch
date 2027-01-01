@@ -11,12 +11,16 @@
              if !valid_name(&part.name) {
 --- a/service/src/storage.rs
 +++ b/service/src/storage.rs
-@@ -1974,2 +1974,8 @@
+@@ -1974,2 +1974,12 @@
 -            if let Some(root_idx) = self.firststage_layout.root_index() {
-+            if self.layout_facts.as_ref().is_some_and(|facts| facts.ramdisk.format == "absent") {
++            if let Some(facts) = self.layout_facts.as_ref().filter(|facts| facts.ramdisk.format == "absent") {
 +                let Some(root) = self.firststage_layout.disks.iter().find(|disk| disk.name == "vda") else {
 +                    return stage_failed("missing raw GSI disk");
 +                };
++                let Some(system) = facts.partitions.iter().find(|part| part.name == "system") else {
++                    return stage_failed("missing raw system filesystem");
++                };
++                seed.fstype = system.fstype.clone();
 +                seed.dev = root.dev;
 +                seed.source = "/dev/block/vda".into();
 +            } else if let Some(root_idx) = self.firststage_layout.root_index() {

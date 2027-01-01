@@ -8,11 +8,76 @@ use super::{sepolicy, ClassTable, Txn};
 use openavm_policy::ffi::*;
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, CStr, CString};
+use std::path::Path;
 
-// DP11.261030.003 secilc -m -M true -G -c 33, including neverallow
-// checks, the 202604 mappings and the restricted 17174557 vendor inputs.
-pub(crate) const EXPECTED_SHA256: &str =
-    "16bf6d878ddb15a939f6de4e9d641c4fdf353b16441f9d783677f60803ebae6e";
+// secilc -m -M true -G -c 33 with neverallow, the platform's own 202604
+// mappings and the same restricted Cuttlefish 17174557 vendor inputs.
+pub(crate) struct Profile {
+    pub(crate) size: usize,
+    pub(crate) sha256: &'static str,
+    plat_cil: &'static str,
+    // Store directory, split-policy prefix, SHA-256 of the digest file.
+    pub(crate) mappings: [(&'static str, &'static str, &'static str); 3],
+}
+
+const DP11: Profile = Profile {
+    size: 889_797,
+    sha256: "16bf6d878ddb15a939f6de4e9d641c4fdf353b16441f9d783677f60803ebae6e",
+    plat_cil: "dd966c565fc854e58bd8f70b47e06cb0cb2aedbf7457b07255dfa3719ca64d1e",
+    mappings: [
+        (
+            "system",
+            "plat",
+            "67e2af5d546572d1bd095b0c53f4103f09ae0892632bd648d8ae62089799368d",
+        ),
+        (
+            "system/system_ext",
+            "system_ext",
+            "2bcd11bf8ab2d6419c2898be7e5d3e51c18955326f562b7bf8cb42d4cc69727a",
+        ),
+        (
+            "system/product",
+            "product",
+            "2bcd11bf8ab2d6419c2898be7e5d3e51c18955326f562b7bf8cb42d4cc69727a",
+        ),
+    ],
+};
+
+const CP2A: Profile = Profile {
+    size: 1_172_152,
+    sha256: "8b1c3cc59a32be73751d82639244e36a01ae52693e10c9612ee3c631eab2ef55",
+    plat_cil: "8be91bf28cbefad3fc4bf556f5baa6de3d027a8cd86247b9317411b056b1e6df",
+    mappings: [
+        (
+            "system",
+            "plat",
+            "9024741580ae907533924cad7da5f0929534e3286a0387bef1e0d9a8061fc81d",
+        ),
+        (
+            "system_ext",
+            "system_ext",
+            "b28fc2241c9e377d15cf982c05b6e0928593dce19fb85742dcabb3591ea8412e",
+        ),
+        (
+            "product",
+            "product",
+            "3d01473f29991f5010d47e7f02dd239cb061885ef00873adbd9d48942e56ceb9",
+        ),
+    ],
+};
+
+pub(crate) fn profile(guest: &Path, build: &str) -> Result<&'static Profile, i32> {
+    match build {
+        "DP11.261030.003"
+            if guest.ends_with("no_backup/appos-guest")
+                || guest.ends_with("no_backup/appos-ota") =>
+        {
+            Ok(&DP11)
+        }
+        "CP2A.260605.016" if guest.ends_with("no_backup/appos-framework") => Ok(&CP2A),
+        _ => Err(libc::EACCES),
+    }
+}
 
 pub(super) struct Policy(());
 
@@ -68,8 +133,18 @@ fn check_classes(classes: &ClassTable) -> Result<(), i32> {
 }
 
 impl Policy {
-    pub(super) fn load(bytes: &[u8], classes: &ClassTable) -> Result<Self, i32> {
-        Self::check(bytes, classes, EXPECTED_SHA256)
+    pub(super) fn load(
+        bytes: &[u8],
+        classes: &ClassTable,
+        cil: &[u8],
+        storage: &crate::storage::Storage,
+    ) -> Result<Self, i32> {
+        let selected = storage.openavm_policy()?;
+        if bytes.len() != selected.size || format!("{:x}", Sha256::digest(cil)) != selected.plat_cil
+        {
+            return Err(libc::EACCES);
+        }
+        Self::check(bytes, classes, selected.sha256)
     }
 
     fn check(bytes: &[u8], classes: &ClassTable, pinned: &str) -> Result<Self, i32> {
@@ -187,6 +262,38 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_verified_build_is_bound_to_its_guest_directory() -> Result<(), i32> {
+        let dp = "DP11.261030.003";
+        let cp = "CP2A.260605.016";
+        for root in ["no_backup/appos-guest", "no_backup/appos-ota"] {
+            let guest = Path::new("/private").join(root);
+            let pin = profile(&guest, dp)?;
+            assert_eq!(pin.size, 889_797);
+            assert_eq!(pin.mappings[1].0, "system/system_ext");
+            assert_eq!(pin.mappings[2].0, "system/product");
+            assert!(matches!(profile(&guest, cp), Err(libc::EACCES)));
+        }
+        let guest = Path::new("/private/no_backup/appos-framework");
+        let pin = profile(guest, cp)?;
+        assert_eq!(pin.size, 1_172_152);
+        assert_eq!(pin.mappings[1].0, "system_ext");
+        assert_eq!(pin.mappings[2].0, "product");
+        assert_ne!(pin.plat_cil, DP11.plat_cil);
+        assert_ne!(pin.sha256, DP11.sha256);
+        for (mapping, other) in pin.mappings.iter().zip(DP11.mappings) {
+            assert_eq!(mapping.1, other.1);
+            assert_ne!(mapping.2, other.2);
+        }
+        for build in [dp, "", "CP2A.260605.016.1"] {
+            assert!(matches!(profile(guest, build), Err(libc::EACCES)));
+        }
+        for root in ["files/appos-framework", "no_backup/appos-framework-old"] {
+            assert!(matches!(profile(Path::new(root), cp), Err(libc::EACCES)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn secure_exec_checks_transitions_and_fails_closed() {

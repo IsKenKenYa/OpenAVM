@@ -24,7 +24,7 @@
 -            .get_or_init(|| match Store::load(dir) {
 +            .get_or_init(|| match Store::load(dir).and_then(|mut store| {
 +                if self.layout_facts.as_ref().is_some_and(|facts| facts.ramdisk.format == "absent") {
-+                    store.add_openavm_files()?;
++                    store.add_openavm_files(self.framework_image())?;
 +                }
 +                Ok(store)
 +            }) {
