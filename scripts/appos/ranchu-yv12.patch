@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2024 The Android Open Source Project
+# OpenAVM changes to device/generic/goldfish 296e55aa, applied under hals/gralloc.
 --- a/allocator.cpp
 +++ b/allocator.cpp
 @@ -475,3 +475,5 @@

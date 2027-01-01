@@ -18,11 +18,10 @@ class AppOsGraphicsService : Service() {
         @Synchronized
         override fun start(
             window: Surface, width: Int, height: Int, hz: Int, density: Int, vulkan: Boolean,
-            immediate: Boolean,
         ): String = try {
             require(window.isValid && width > 0 && height > 0 && density > 0 && hz in 10..240)
             val asg = vulkan && requestAsg(BuildConfig.GFX_ASG, Build.MODEL, Build.DEVICE, Build.SOC_MODEL)
-            val name = desktopHost(hz, vulkan, UUID.randomUUID(), asg, immediate)
+            val name = desktopHost(hz, vulkan, UUID.randomUUID(), asg)
             System.loadLibrary("apposgfx")
             check(Main.gfxStart(window, width, height, density, name) == 0)
             name

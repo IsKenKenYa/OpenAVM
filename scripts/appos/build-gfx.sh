@@ -51,6 +51,7 @@ patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-android-target.patc
 patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-vulkan.patch"
 patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-asg.patch"
 patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-vk-fence.patch"
+patch -d gfx -p1 --batch --fuzz=0 < "$ROOT/scripts/appos/gfx-vk-pipeline.patch"
 
 # The Android Java shell requires SDK 36.1. Reuse only the upstream tool
 # helpers here, using OpenAVM's NDK and an existing CMake/Ninja installation.
@@ -183,6 +184,7 @@ with (assets / 'appos-graphics.txt').open('w', encoding='utf-8', newline='\n') a
     print('Changes cover composition, frame timing, address-space DMA and display diagnostics.', file=out)
     print('OpenAVM added entry/appos_gfx_reply.h for optional direct graphics replies (Apache-2.0).', file=out)
     print('OpenAVM adapted AppOS entry/appos_gfx.cpp and gfxstream host/ring_stream.cpp for Goldfish ASG.', file=out)
+    print('Vulkan decoder pipeline ordering and ARM64 wait backport: https://github.com/google/gfxstream/commit/480420d4e57b0b59299ffdd922506e6f22a7cb0e (Apache-2.0).', file=out)
     print('ASG notification and bounded spin backport: https://github.com/google/gfxstream/commit/44d82925976e11fb21dd9402773836eafc05c47d (Apache-2.0).', file=out)
     print('OpenAVM adapted gfxstream host/vulkan/{vk_decoder_global_state,device_op_tracker}.cpp for fence reset, acquire and abort (Apache-2.0).', file=out)
     print('https://github.com/google/gfxstream/commit/ec470966ea713d7cffdf8d418412c51610c6c08e', file=out)

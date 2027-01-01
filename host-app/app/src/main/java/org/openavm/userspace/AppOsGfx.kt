@@ -40,17 +40,14 @@ internal fun requestAsg(mode: String, model: String, device: String, soc: String
     mode == "true" || (mode == "auto" && isV2417A(model, device, soc))
 
 // AppOS permits 64 characters for this private socket. Keep the full nonce.
-internal fun desktopHost(
-    hz: Int, vulkan: Boolean, nonce: UUID, asg: Boolean = false, immediate: Boolean = false,
-): String {
+internal fun desktopHost(hz: Int, vulkan: Boolean, nonce: UUID, asg: Boolean = false): String {
     require(hz in 10..240)
     val mode = when {
         !vulkan -> ""
         asg -> "vk.asg."
         else -> "vk."
     }
-    val submit = if (vulkan && immediate) "imm." else ""
-    return "openavm.desktop.$hz.$mode$submit" + nonce.toString().replace("-", "")
+    return "openavm.desktop.$hz.$mode" + nonce.toString().replace("-", "")
 }
 
 // The renderer owns this nonce. Pass it to the installer without creating a bitmap preview.
@@ -166,7 +163,7 @@ internal suspend fun <T : Any> StateFlow<T?>.followAppOsWindows(
 /** Bind input and window geometry. No bitmap or pixel data crosses the control interface. */
 internal suspend fun <T> withAppOsGfx(
     context: Context, builder: ProcessBuilder, id: String, screen: AppOsScreen, desktop: AppOsGpuDisplay,
-    session: AppOsSession, immediate: Boolean, bind: (AppOsInput?) -> Unit,
+    session: AppOsSession, bind: (AppOsInput?) -> Unit,
     summary: (String, Boolean) -> Unit, boot: suspend (String) -> T,
 ): T = coroutineScope {
     val input = AppOsInput(id, screen, direct = true)
@@ -191,10 +188,7 @@ internal suspend fun <T> withAppOsGfx(
             val tryVulkan = desktop.vulkan && Files.isDirectory(
                 context.cacheDir.resolve("openavm-goldfish-17096306-vulkan").toPath(), NOFOLLOW_LINKS,
             )
-            renderer.start(
-                window.surface, desktop.width, desktop.height, desktop.hz, desktop.density,
-                tryVulkan, tryVulkan && immediate,
-            )
+            renderer.start(window.surface, desktop.width, desktop.height, desktop.hz, desktop.density, tryVulkan)
         } catch (failure: IllegalStateException) {
             throw IllegalStateException(unavailable, failure)
         }

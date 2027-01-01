@@ -186,7 +186,7 @@
  }
 
 -gfxstream::host::FeatureSet makeFeatures() {
-+gfxstream::host::FeatureSet makeFeatures(bool vulkan, bool immediate) {
++gfxstream::host::FeatureSet makeFeatures(bool vulkan) {
      gfxstream::host::FeatureSet f;
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, EglOnEgl, true);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, GlesDynamicVersion, true);
@@ -203,11 +203,11 @@
 +    // layer name becomes "", which Android treats as a non-existent layer.
 +    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanNullOptionalStrings, vulkan);
 +    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanUseDedicatedAhbMemoryType, vulkan);
-+    // CP2A's Impeller workers can starve each other on the per-process sequence
-+    // counter. Negotiate gfxstream's immediate encoder and decoder together.
++    // Pair the batch encoder with the host decoder's per-process sequencing.
++    // The pipeline backport lets independent compiler threads make progress.
 +    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanIgnoredHandles, vulkan);
-+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanQueueSubmitWithCommands, vulkan && !immediate);
-+    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanBatchedDescriptorSetUpdate, vulkan && !immediate);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanQueueSubmitWithCommands, vulkan);
++    GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanBatchedDescriptorSetUpdate, vulkan);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, VulkanAllocateHostVisibleAsUdmabuf, false);
      GFXSTREAM_SET_BOOL_FEATURE_ON_CONDITION(&f, ExternalBlob, false);
      return f;
@@ -218,7 +218,7 @@
 -    auto features = makeFeatures();
 +    const bool ranchu = s.name.rfind("openavm.desktop.", 0) == 0;
 +    const bool requestVk = ranchu && s.name.find(".vk.") != std::string::npos;
-+    auto features = makeFeatures(requestVk && s.dlVulkan, s.name.find(".imm.") != std::string::npos);
++    auto features = makeFeatures(requestVk && s.dlVulkan);
      s.vulkanFeature = features.Vulkan.enabled();
      s.udmabufFeature = features.VulkanAllocateHostVisibleAsUdmabuf.enabled();
      s.lib = gfxstream::initLibrary();

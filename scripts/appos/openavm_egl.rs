@@ -130,12 +130,7 @@ fn gfx_host_nonce<S: AsRef<str>>(args: impl IntoIterator<Item = S>, prefix: &str
             if !matches!(hz.parse::<u32>(), Ok(10..=240)) {
                 return None;
             }
-            nonce = if let Some(vk) = id.strip_prefix("vk.") {
-                let command = vk.strip_prefix("asg.").unwrap_or(vk);
-                command.strip_prefix("imm.").unwrap_or(command)
-            } else {
-                id
-            };
+            nonce = id.strip_prefix("vk.asg.").or_else(|| id.strip_prefix("vk.")).unwrap_or(id);
         }
         if found.is_some() || nonce.len() != 32 ||
             !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -195,15 +190,13 @@ fn gfx_modes_need_one_dedicated_host() {
     let vulkan = desktop.replace("144.", "144.vk.");
     assert!(gfx_host_requested([&vulkan], GOLDFISH_HOST));
     let asg = vulkan.replace(".vk.", ".vk.asg.");
-    let immediate = vulkan.replace(".vk.", ".vk.imm.");
-    let asg_immediate = asg.replace(".asg.", ".asg.imm.");
-    for name in [desktop, &vulkan, &asg, &immediate, &asg_immediate] {
+    for name in [desktop, &vulkan, &asg] {
         assert_eq!(gfx_host_nonce([name], GOLDFISH_HOST).as_deref(),
             Some("1234567890abcdef1234567890abcdef"));
     }
     assert!(gfx_host_requested([&asg], GOLDFISH_HOST));
     assert!(!gfx_host_requested([&asg, &vulkan], GOLDFISH_HOST));
-    for mode in [".asg.", ".asg.vk.", ".vk.asg.asg.", ".imm.", ".vk.imm.asg.", ".vk.imm.imm."] {
+    for mode in [".asg.", ".asg.vk.", ".vk.asg.asg.", ".vk.imm.", ".vk.asg.imm."] {
         assert!(!gfx_host_requested([vulkan.replace(".vk.", mode)], GOLDFISH_HOST));
     }
     assert!(!gfx_host_requested([&vulkan], PROBE_HOST));

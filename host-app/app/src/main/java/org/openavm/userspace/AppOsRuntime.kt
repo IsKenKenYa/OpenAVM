@@ -580,12 +580,11 @@ internal object AppOsRuntime {
                         }).also { initReturned = true }
                     }
                     if (desktop != null) {
-                        // CP2A can spin waiting for a sequence number with batched Vulkan commands.
                         withAppOsGfx(context, builder, id, screen, desktop, session,
-                            immediate = source.isFramework, bind = requireNotNull(onInput), summary = { report, posted ->
+                            requireNotNull(onInput), { report, posted ->
                                 gfxSummary = report
                                 gpuPosted = posted
-                            }, boot = ::runInit)
+                            }, ::runInit)
                     } else {
                         withAppOsPreview(context, id, preview?.let { display ->
                             { run, bitmap ->

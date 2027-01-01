@@ -181,6 +181,8 @@ OpenAVM 自有代码采用 [AGPL-3.0-only](LICENSE)。所用上游组件及其�
 
 [Android 共享合成目标](scripts/appos/gfx-android-target.patch)在上述 Apache-2.0 源码上接入 Android NDK 的 `AHardwareBuffer` 和 EGL 客户端缓冲，保留 gfxstream 原有的纹理导入与窗口呈现。依赖手机提供的 `libnativewindow.so` 和 `libEGL.so`。AppOS 的检查脚本只为此模块增加 `libEGL.so`，其余依赖检查保留。
 
+[Vulkan 管线并发补丁](scripts/appos/gfx-vk-pipeline.patch)移植自 Apache-2.0 的 [google/gfxstream 480420d4](https://github.com/google/gfxstream/commit/480420d4e57b0b59299ffdd922506e6f22a7cb0e)。仅采用 `host/vulkan/vk_decoder.cpp` 的六段改动，调整至固定版本 `b09afb62` 的上下文。保留图形及计算管线的快照顺序、ARM64 等待逻辑和上游归属声明。未引入该提交的测试用构造函数。
+
 [可选 ASG 传输](scripts/appos/gfx-asg.patch)复用上述 Apache-2.0 版本的 [gfxstream RingStream](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/ring_stream.cpp)、Renderer 和 [AppOS 的地址空间设备](scripts/appos/goldfish-asg.patch)。空闲等待与通知处理从 [44d82925](https://github.com/google/gfxstream/commit/44d82925976e11fb21dd9402773836eafc05c47d) 移植，保留本版快照和关闭接口。[并发回归](scripts/appos/asg-stream-test.cpp)沿用该提交中 Android Open Source Project 的测试与授权声明，使用 NDK GoogleTest，仅作开发验证。
 
 [Vulkan 同步适配](scripts/appos/gfx-vk-fence.patch)基于同一份 gfxstream，按 [ec470966](https://github.com/google/gfxstream/commit/ec470966ea713d7cffdf8d418412c51610c6c08e) 和 [d4f45500](https://github.com/google/gfxstream/commit/d4f45500fefe615337de38b97993232d10687855) 移植重置等待退避和图像获取后的 fence 唤醒，保留同步返回路径并处理分配失败。两项上游修改均为 Apache-2.0。[独立回归](scripts/appos/gfx-vk-fence-test.cpp)包含上游 DeviceOpTracker 测试入口，开发时链接 [GoogleMock 1.15.2](https://github.com/google/googletest/tree/b514bdc898e2951020cbdca1304b75f5950d1f59/googlemock)（[BSD-3-Clause](https://github.com/google/googletest/blob/b514bdc898e2951020cbdca1304b75f5950d1f59/LICENSE)），测试二进制不随应用分发。

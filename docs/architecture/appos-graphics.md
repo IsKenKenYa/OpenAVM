@@ -59,7 +59,9 @@ Android 17 的 [DisplayModeDirector](https://android.googlesource.com/platform/f
 
 **桌面图形协商**　Ranchu 桌面选择 gfxstream 的 `GOLDFISH_GRALLOC`，与 Guest 分配器的 YV12 平面步长一致。Cuttlefish 探针继续用 `MINIGBM`。分配器匹配只能修正传输布局，解码出的内容仍需单独验证。
 
-CP2A 桌面在多线程创建 Vulkan 管线时曾长时间等待，切换到 pipe 也能复现。此配置在会话名的 `vk.` 或 `vk.asg.` 后附加 `imm.`，协商 gfxstream 已有的逐条提交路径，同时关闭 `VulkanQueueSubmitWithCommands` 和依赖它的 `VulkanBatchedDescriptorSetUpdate`。传输方式、共享显存和呈现时机独立选择。`imm.` 不改变交换链的呈现模式。其他镜像保留原来的批处理，GLES 不使用该标记。
+CP2A 桌面的多个线程并发创建 Vulkan 管线时，原先的解码器会让同一进程的其他命令等到驱动编译完成。换成 pipe 仍可复现。[移植上游修复](../../scripts/appos/gfx-vk-pipeline.patch)后，在输入句柄解码完成并且快照关闭时，先推进进程序号，再调用驱动创建图形或计算管线。快照开启时仍按原顺序执行。ARM64 等待循环复用上游的让步和短暂休眠。保留进程退出检查、同步栅栏和错误路径。
+
+Ranchu Vulkan 恢复 gfxstream 的命令缓冲和描述符批处理，ASG 与 pipe 共用该协商，GLES 回退不受影响。回归时覆盖多次冷启动、动态壁纸与模糊、应用切换、长列表滚动和 Vulkan 场景，检查 system_server、SystemUI、桌面进程是否重启，分别统计稳态与全程回读。
 
 **共享命令缓冲（ASG，实验）**　在带图形引擎的 Debug 构建中，勾选「优先使用 Vulkan」后，默认仅在已验证的 V2417A（PD2417、MT6989）请求 ASG。其他设备和 GLES 继续用 pipe。显式传 `-PopenavmGfxAsg=true` 或 `false` 可对照两种传输，默认值为 `auto`。启用仍需 4 KiB 页、宿主声明 ASG 与 Vulkan 均可用、Guest 驱动校验完整。缺少任一条件就不启用 ASG。已经建立的连接若断开，需重启会话。
 

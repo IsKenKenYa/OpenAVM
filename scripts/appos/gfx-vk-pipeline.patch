@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2018 The Android Open Source Project
+# Copyright (C) 2018 Google Inc.
+# Decoder hunks from google/gfxstream 480420d4e57b0b59299ffdd922506e6f22a7cb0e.
+# OpenAVM rebases them on b09afb62 with the process resource guard in gfx-vulkan.patch.
+--- a/.deps/gfxstream/host/vulkan/vk_decoder.cpp
++++ b/.deps/gfxstream/host/vulkan/vk_decoder.cpp
+@@ -173,4 +173,5 @@
+             if (seqnoPtr && !m_forSnapshotLoad) {
+                 {
++                    uint32_t spinCount = 0;
+                     while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
+                         if (shouldExit.load(std::memory_order_relaxed) ||
+@@ -186,5 +187,10 @@
+ #elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
+                         __asm__ __volatile__("pause;");
++#elif (defined(__GNUC__) && defined(__aarch64__))
++                        __asm__ __volatile__("yield" ::: "memory");
+ #endif
++                        if (++spinCount > 1000) {
++                            gfxstream::base::sleepToUs(gfxstream::base::getHighResTimeUs() + 100);
++                        }
+                     }
+                     m_prevSeqno = seqno;
+@@ -5701,4 +5707,6 @@
+                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
+                 }
++                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 VkResult vkCreateComputePipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 if (CC_LIKELY(vk)) {
+@@ -5732,5 +5740,5 @@
+                 }
+                 vkReadStream->clearPool();
+-                if (m_queueSubmitWithCommandsEnabled)
++                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
+                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 break;
+@@ -7223,4 +7231,6 @@
+                         (unsigned long long)pAllocator, (unsigned long long)pPipelines);
+                 }
++                if (m_queueSubmitWithCommandsEnabled && !m_snapshotsEnabled)
++                    seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 VkResult vkCreateGraphicsPipelines_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 if (CC_LIKELY(vk)) {
+@@ -7255,5 +7265,5 @@
+                 }
+                 vkReadStream->clearPool();
+-                if (m_queueSubmitWithCommandsEnabled)
++                if (m_queueSubmitWithCommandsEnabled && m_snapshotsEnabled)
+                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
+                 break;
