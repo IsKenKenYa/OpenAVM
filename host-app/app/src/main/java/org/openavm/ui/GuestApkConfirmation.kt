@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,9 +52,10 @@ import org.openavm.userspace.GuestApk
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun GuestApkConfirmation(
-    apk: GuestApk, source: AppOsSource, online: Boolean, onConfirm: () -> Unit, onDismiss: () -> Unit,
+    apk: GuestApk, source: AppOsSource, online: Boolean, onConfirm: (Boolean) -> Unit, onDismiss: () -> Unit,
 ) {
     val targetMatches = apk.source == source
+    var openAfterInstall by rememberSaveable(apk.token) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     AlertDialog(
@@ -84,6 +87,18 @@ internal fun GuestApkConfirmation(
                 }
                 if (!targetMatches) {
                     Text(stringResource(R.string.flow_apk_target), color = colors.error, style = type.bodyMedium)
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                            value = openAfterInstall, role = Role.Checkbox,
+                            onValueChange = { openAfterInstall = it },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Checkbox(checked = openAfterInstall, onCheckedChange = null)
+                        Text(stringResource(R.string.apk_open_after_install), style = type.bodyLarge)
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(painterResource(R.drawable.ic_info), null, Modifier.size(18.dp))
@@ -92,7 +107,7 @@ internal fun GuestApkConfirmation(
             }
         },
         confirmButton = {
-            Button(onClick = onConfirm, enabled = targetMatches, shapes = ButtonDefaults.shapes()) {
+            Button(onClick = { onConfirm(openAfterInstall) }, enabled = targetMatches, shapes = ButtonDefaults.shapes()) {
                 Text(stringResource(R.string.flow_apk_confirm))
             }
         },

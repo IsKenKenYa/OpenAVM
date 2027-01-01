@@ -20,6 +20,8 @@ import org.openavm.R
 internal enum class GuestInstallStatus(val label: String) {
     PENDING("等待虚拟机安装"),
     COMMAND_OK("安装命令成功 · 上滑找应用"),
+    OPEN_REQUESTED("已安装 · 请求打开应用"),
+    OPEN_FAILED("已安装 · 无法打开应用"),
     REJECTED("虚拟机拒绝安装"),
     UNCONFIRMED("未确认安装结果"),
     VERIFIED("已核对虚拟机包记录和 APK 内容"),
@@ -29,13 +31,17 @@ internal enum class GuestInstallStatus(val label: String) {
 internal fun guestInstallTicket(apk: GuestApk): ByteArray {
     guestApkFileName(apk.token)
     require(apk.size in 1..APK_LIMIT && apk.sha256.matches(Regex("[0-9a-f]{64}")))
-    return "${apk.token} ${apk.size} ${apk.sha256}".toByteArray(Charsets.US_ASCII)
+    val action = if (apk.openAfterInstall) {
+        require(apk.packageName.length <= 223 && apkName.matches(apk.packageName))
+        " open=${apk.packageName}"
+    } else ""
+    return "${apk.token} ${apk.size} ${apk.sha256}$action".toByteArray(Charsets.US_ASCII)
 }
 
 internal fun guestInstallVerdict(receipt: Int?, verified: () -> Boolean): GuestInstallStatus =
     when (receipt) {
         '0'.code -> GuestInstallStatus.REJECTED
-        '1'.code -> if (verified()) GuestInstallStatus.VERIFIED else GuestInstallStatus.MISMATCH
+        '1'.code, 'N'.code -> if (verified()) GuestInstallStatus.VERIFIED else GuestInstallStatus.MISMATCH
         else -> GuestInstallStatus.UNCONFIRMED
     }
 
@@ -87,7 +93,9 @@ internal suspend fun <T> withGuestInstall(
                 while (true) {
                     delay(500)
                     val state = when (readReceipt(result.path)) {
-                        '1'.code -> GuestInstallStatus.COMMAND_OK
+                        '1'.code -> if (apk.openAfterInstall) GuestInstallStatus.OPEN_REQUESTED
+                            else GuestInstallStatus.COMMAND_OK
+                        'N'.code -> GuestInstallStatus.OPEN_FAILED
                         '0'.code -> GuestInstallStatus.REJECTED
                         else -> continue
                     }

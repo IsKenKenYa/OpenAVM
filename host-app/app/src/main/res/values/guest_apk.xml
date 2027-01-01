@@ -8,6 +8,9 @@
     <string name="apk_same_version">Reinstall version code %1$s</string>
     <string name="apk_downgrade">Downgrade from version code %1$s. Android may block this.</string>
     <string name="apk_source_warning">VM isolation is experimental. Only install APKs you trust.</string>
+    <string name="apk_open_after_install">Open after installation</string>
+    <string name="start_open_requested">Installed · Launch requested</string>
+    <string name="start_open_failed">Installed · Couldn’t open app</string>
     <string name="apk_show_digest">View SHA-256</string>
     <string name="apk_hide_digest">Hide SHA-256</string>
     <string name="apk_copy_digest">Copy SHA-256</string>

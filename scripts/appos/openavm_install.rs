@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 const INSTALLED: &str = "/dev/openavm-install-ok";
 const REJECTED: &str = "/dev/openavm-install-error";
+const NO_LAUNCH: &str = "/dev/openavm-install-no-launch";
 
 fn errno(e: io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EIO)
@@ -104,7 +105,7 @@ struct Session {
 
 struct Endpoint {
     session: Arc<Session>,
-    success: bool,
+    receipt: u8,
 }
 
 impl Node for Endpoint {
@@ -114,7 +115,7 @@ impl Node for Endpoint {
     fn open_by(&self, call: &Call, flags: u32) -> Result<Arc<dyn File>, i64> {
         let cred = crate::identity::caller(call);
         let pid = call.proc().host_pid;
-        let mut cmd = [0; 512];
+        let mut cmd = [0; request::CMDLINE_MAX];
         let session = &self.session;
         if Instant::now() > session.deadline
             || flags as i32 & libc::O_ACCMODE != libc::O_RDONLY
@@ -137,9 +138,12 @@ impl Node for Endpoint {
             .take()
             .ok_or(-i64::from(libc::EALREADY))?;
         drop(staged);
-        file.write_all(if self.success { b"1" } else { b"0" })
+        file.write_all(&[self.receipt])
             .map_err(|e| -i64::from(errno(e)))?;
-        eprintln!("appos-kernel: install command success={}", self.success);
+        eprintln!(
+            "appos-kernel: install command success={}",
+            self.receipt != b'0'
+        );
         Ok(Arc::new(Receipt))
     }
 }
@@ -151,7 +155,7 @@ pub(super) fn stage(storage: &Storage, dir: &str, id: &str) -> Result<(), i32> {
     // id is the validated nonce of the claimed preview or active desktop renderer.
     let prefix = format!("cache/openavm-install-{id}");
     let ticket = format!("{prefix}.request");
-    let (file, stat) = match open_private(&ticket, 112) {
+    let (file, stat) = match open_private(&ticket, request::MAX_TICKET) {
         Err(libc::ENOENT) => return Ok(()),
         other => other?,
     };
@@ -165,15 +169,22 @@ pub(super) fn stage(storage: &Storage, dir: &str, id: &str) -> Result<(), i32> {
         return Err(libc::ETIMEDOUT);
     }
     let mut text = String::new();
-    file.take(113).read_to_string(&mut text).map_err(errno)?;
+    file.take(request::MAX_TICKET + 1)
+        .read_to_string(&mut text)
+        .map_err(errno)?;
     let apk = request::parse(&text).ok_or(libc::EINVAL)?;
     let staged = stage_file(dir, &apk)?;
-    let command = request::install_command(apk.size);
+    let command = apk.command();
+    put(
+        dir,
+        "etc/openavm-install.sh",
+        include_bytes!("openavm-install.sh"),
+    )?;
     let rc = format!(
         r#"on property:sys.boot_completed=1
     start openavm-install
 
-service openavm-install /system/bin/sh -c "{command}"
+service openavm-install {command}
     class late_start
     user shell
     group shell
@@ -191,12 +202,13 @@ service openavm-install /system/bin/sh -c "{command}"
         .map_err(errno)?;
     let session = Arc::new(Session {
         output: Mutex::new(Some((output, staged))),
-        command: format!("/system/bin/sh\0-c\0{command}\0").into_bytes(),
+        command: request::cmdline(&command),
         deadline: Instant::now() + Duration::from_secs(120),
     });
-    for (path, success, minor, ino) in [
-        (INSTALLED, true, 20, 0x3d020),
-        (REJECTED, false, 21, 0x3d021),
+    for (path, receipt, minor, ino) in [
+        (INSTALLED, b'1', 20, 0x3d020),
+        (REJECTED, b'0', 21, 0x3d021),
+        (NO_LAUNCH, b'N', 23, 0x3d023),
     ] {
         let attrs = NodeAttrs {
             path: path.into(),
@@ -212,7 +224,7 @@ service openavm-install /system/bin/sh -c "{command}"
         };
         let endpoint = Endpoint {
             session: session.clone(),
-            success,
+            receipt,
         };
         storage
             .vfs

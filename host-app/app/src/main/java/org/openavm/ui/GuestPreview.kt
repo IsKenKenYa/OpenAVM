@@ -86,6 +86,8 @@ internal val GuestInstallStatus.labelRes: Int
     get() = when (this) {
         GuestInstallStatus.PENDING -> R.string.start_pending
         GuestInstallStatus.COMMAND_OK -> R.string.start_command_ok
+        GuestInstallStatus.OPEN_REQUESTED -> R.string.start_open_requested
+        GuestInstallStatus.OPEN_FAILED -> R.string.start_open_failed
         GuestInstallStatus.REJECTED -> R.string.start_rejected
         GuestInstallStatus.UNCONFIRMED -> R.string.start_unconfirmed
         GuestInstallStatus.VERIFIED -> R.string.start_verified

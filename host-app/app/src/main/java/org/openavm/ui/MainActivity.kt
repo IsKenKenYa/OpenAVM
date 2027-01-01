@@ -489,7 +489,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             apk,
             source = source,
             online = internet.enabled,
-            onConfirm = { if (pendingApk === apk) startUserspace(false, false, native = true, apk = apk) },
+            onConfirm = { open ->
+                if (pendingApk === apk) {
+                    startUserspace(false, false, native = true, apk = apk.copy(openAfterInstall = open))
+                }
+            },
             onDismiss = {
                 if (pendingApk === apk) {
                     pendingApk = null

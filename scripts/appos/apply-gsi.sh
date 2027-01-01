@@ -36,7 +36,7 @@ cp "$here/openavm_shared.rs" "$here/openavm_ring.rs" "$here/openavm_ring_layout.
 cp "$here/legacy_packet.rs" service/src/
 cp "$here/openavm_preview.rs" "$here/openavm_preview_frame.rs" service/src/
 cp "$here/openavm_stream.rs" "$here/openavm_stream_frame.rs" service/src/
-cp "$here/openavm_install.rs" "$here/openavm_install_request.rs" service/src/
+cp "$here/openavm_install.rs" "$here/openavm_install_request.rs" "$here/openavm-install.sh" service/src/
 cp "$here/openavm_dns.rs" "$here/openavm_outbound.rs" "$here/openavm_ethernet.rs" service/src/
 cd ..
 patch --batch --forward --fuzz=0 -p1 < "$here/apex-erofs.patch"

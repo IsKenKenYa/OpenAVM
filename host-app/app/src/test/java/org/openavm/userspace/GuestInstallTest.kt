@@ -14,6 +14,20 @@ class GuestInstallTest {
         assertEquals(107, data.size)
     }
 
+    @Test fun openingIsOptInAndOnlyAcceptsTheParsedPackageId() {
+        val launch = apk.copy(openAfterInstall = true, label = "ignored; other")
+        assertEquals(
+            "${apk.token} ${apk.size} ${apk.sha256} open=org.example.test",
+            guestInstallTicket(launch).toString(Charsets.US_ASCII),
+        )
+        assertEquals(336, guestInstallTicket(launch.copy(packageName = "a." + "z".repeat(221))).size)
+        for (bad in listOf("a.b;z", "a.b\n", "a.b -g", "android", "a..z", "a." + "x".repeat(222))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                guestInstallTicket(launch.copy(packageName = bad))
+            }
+        }
+    }
+
     @Test fun largerStandalonePackagesUseTheSameTicketFormat() {
         for (size in listOf(134_217_729L, 184L * 1024 * 1024)) {
             val ticket = guestInstallTicket(apk.copy(size = size))
@@ -35,6 +49,8 @@ class GuestInstallTest {
         assertEquals(GuestInstallStatus.REJECTED, guestInstallVerdict('0'.code) { error("unexpected lookup") })
         assertEquals(GuestInstallStatus.MISMATCH, guestInstallVerdict('1'.code) { false })
         assertEquals(GuestInstallStatus.VERIFIED, guestInstallVerdict('1'.code) { true })
+        assertEquals(GuestInstallStatus.VERIFIED, guestInstallVerdict('N'.code) { true })
+        assertEquals(GuestInstallStatus.MISMATCH, guestInstallVerdict('N'.code) { false })
     }
 
     @Test fun diagnosticRecordsAreAllowlisted() {

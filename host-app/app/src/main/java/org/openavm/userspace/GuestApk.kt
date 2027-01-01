@@ -38,6 +38,7 @@ internal data class GuestApk(
     val label: String? = null,
     val versionName: String? = null,
     val installedVersion: Long? = null,
+    val openAfterInstall: Boolean = false,
 ) {
     enum class Change { UPDATE, SAME_VERSION, DOWNGRADE }
 
