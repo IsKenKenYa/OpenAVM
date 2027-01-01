@@ -4,6 +4,7 @@
 
 | 项目与参考版本 | 可复用的现有实现 | OpenAVM 的使用位置或缺口 |
 | --- | --- | --- |
+| [Droidmony](https://github.com/NarYuki/Droidmony/tree/a371f18a4c318de610bb22c81bf3ab854189c50e) · `a371f18` | [宿主套接字和网络接口](https://github.com/NarYuki/Droidmony/blob/a371f18a4c318de610bb22c81bf3ab854189c50e/runtime/net.cc)、[共享缓冲和释放栅栏](https://github.com/NarYuki/Droidmony/blob/a371f18a4c318de610bb22c81bf3ab854189c50e/native/screen.cc) | HarmonyOS 的 ARM64 运行时，供设计对照。Android 继续使用 AppOS 的网络转发和 gfxstream 显示，未引入额外运行时。 |
 | Google gfxstream · `f2a035a` | Guest EGL、GLES 编码和宿主 stream renderer | [现有构建](appos-graphics.md)用的是另一固定版本 `b09afb6`。Goldfish 实验桌面支持 GLES 和可选 Ranchu Vulkan。两条路径均输出到宿主 SurfaceView。 |
 | rutabaga_gfx · `481477d` | Kumquat 的资源与 fence 传递、Broccolini 的渲染进程隔离 | 优先验证同一缓冲区能否在 ARM64 Android 两端导入、等栅栏和释放。只有传输链和 Guest 驱动一起可用，才有条件替换整帧复制。 |
 | AEmulator · `3b97ed5` | `native/glbridge` 与 `native/gralloc5` | 比较 GLES 与分配器接口。默认整帧回读仍可能受内存带宽限制，不能用其接口存在证明 Vulkan 或高刷。 |

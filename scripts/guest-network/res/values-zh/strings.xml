@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="title">虚拟机网络</string>
+    <string name="targets">检查 example.com，并通过 TCP 和 UDP 向 223.5.5.5:53 查询 www.example.com。</string>
+    <string name="run_checks">开始检查</string>
+    <string name="network">Android 默认网络</string>
+    <string name="dns">DNS A 记录 · 跳过虚拟机缓存</string>
+    <string name="https">HTTPS 与网页标题</string>
+    <string name="tcp">TCP 53 · 直连 DNS</string>
+    <string name="udp">UDP 53 · 直连 DNS</string>
+    <string name="not_run">未检查</string>
+    <string name="checking">正在检查…</string>
+    <string name="no_service">网络服务不可用</string>
+    <string name="no_network">没有可用的默认网络</string>
+    <string name="select_timeout">选择网络超时</string>
+    <string name="timeout">%1$d 秒后超时</string>
+    <string name="cancelled">已取消</string>
+    <string name="no_capabilities">无法获取网络能力</string>
+    <string name="network_result">互联网能力 %1$b · 系统验证 %2$b\nDNS 服务器数量 %3$s</string>
+    <string name="resolver_error">解析错误 %1$d · %2$s</string>
+    <string name="unmatched">未收到匹配的 DNS 回复</string>
+    <string name="dns_reply">收到 DNS 回复 · RCODE %1$d</string>
+    <string name="connected">已连接 · %1$s</string>
+    <string name="title_unchecked">HTTP %1$d · 未检查标题</string>
+    <string name="title_matched">HTTP 200 · 标题匹配</string>
+    <string name="title_missing">HTTP 200 · 未找到预期标题</string>
+</resources>

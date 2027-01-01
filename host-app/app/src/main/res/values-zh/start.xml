@@ -31,7 +31,7 @@
     <string name="start_guest_render">虚拟系统渲染</string>
     <string name="start_size_unknown">不可用</string>
     <string name="start_native_gpu">使用手机分辨率</string>
-    <string name="start_network_on">端口 80、443 · 可能消耗流量</string>
+    <string name="start_network_on">允许通过 TCP 和 UDP 访问公网 IPv4，不转发到私有地址。可能产生流量费用。</string>
     <string name="start_network_off">此系统保持离线</string>
     <string name="start_network">虚拟机联网</string>
 

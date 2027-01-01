@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<resources>
+    <string name="title">Guest network</string>
+    <string name="targets">Checks example.com and sends a DNS query for www.example.com to 223.5.5.5:53 over TCP and UDP.</string>
+    <string name="run_checks">Run checks</string>
+    <string name="network">Default network · Android</string>
+    <string name="dns">DNS A · Skip Guest cache</string>
+    <string name="https">HTTPS and page title</string>
+    <string name="tcp">TCP 53 · Direct DNS</string>
+    <string name="udp">UDP 53 · Direct DNS</string>
+    <string name="not_run">Not run</string>
+    <string name="checking">Checking…</string>
+    <string name="no_service">Service unavailable</string>
+    <string name="no_network">No active network</string>
+    <string name="select_timeout">Network selection timeout</string>
+    <string name="timeout">Timeout after %1$d s</string>
+    <string name="cancelled">Cancelled</string>
+    <string name="no_capabilities">No capabilities</string>
+    <string name="network_result">Internet %1$b · Validated %2$b\nDNS servers %3$s</string>
+    <string name="resolver_error">Resolver error %1$d · %2$s</string>
+    <string name="unmatched">No matching DNS reply</string>
+    <string name="dns_reply">DNS reply · RCODE %1$d</string>
+    <string name="connected">Connected · %1$s</string>
+    <string name="title_unchecked">HTTP %1$d · Title not checked</string>
+    <string name="title_matched">HTTP 200 · Title matched</string>
+    <string name="title_missing">HTTP 200 · Title missing</string>
+</resources>

@@ -31,7 +31,7 @@
     <string name="start_guest_render">Guest rendering</string>
     <string name="start_size_unknown">Unavailable</string>
     <string name="start_native_gpu">Use phone resolution</string>
-    <string name="start_network_on">Ports 80, 443 · Data charges may apply</string>
+    <string name="start_network_on">TCP and UDP to public IPv4 addresses. Private addresses are blocked. Data charges may apply.</string>
     <string name="start_network_off">This system stays offline</string>
     <string name="start_network">Internet access</string>
 

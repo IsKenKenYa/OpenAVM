@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicU16, Ordering};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Failure {
     NonPublicIpv4,
-    NonWebTcp,
-    NonDnsUdp,
     NativeIpv6,
     Permission,
     DialRefused,
@@ -20,17 +18,6 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    /// Called only for external TCP/UDP destinations already rejected by the
-    /// open relay's policy. IPv4-mapped peers have already been normalized.
-    pub(crate) fn rejected(v4: Option<SocketAddrV4>, udp: bool) -> Self {
-        match v4 {
-            None => Self::NativeIpv6,
-            Some(_) if udp => Self::NonDnsUdp,
-            Some(dest) if !public(dest) => Self::NonPublicIpv4,
-            Some(_) => Self::NonWebTcp,
-        }
-    }
-
     pub(crate) fn report(self) {
         static SEEN: AtomicU16 = AtomicU16::new(0);
         if let Some(label) = self.first(&SEEN) {
@@ -45,8 +32,6 @@ impl Failure {
         }
         Some(match self {
             Self::NonPublicIpv4 => "ipv4-nonpublic",
-            Self::NonWebTcp => "tcp-nonweb",
-            Self::NonDnsUdp => "udp-nondns",
             Self::NativeIpv6 => "ipv6-native",
             Self::Permission => "permission",
             Self::DialRefused => "dial-refused",
@@ -66,10 +51,19 @@ pub(crate) fn internet(euid: u32, groups: &[u32]) -> bool {
     euid < AID_APP_START || groups.contains(&AID_INET)
 }
 
-/// Only the final numeric IPv4 destination is authoritative, even after DNS
-/// or IPv4-mapped IPv6 normalization. This filters ports, not application data.
-pub(crate) fn web(dest: SocketAddrV4) -> bool {
-    matches!(dest.port(), 80 | 443) && public(dest)
+/// Both transports check the final numeric peer after IPv4-mapped IPv6
+/// normalization. Port zero is only a source lookup, never a relay route.
+pub(crate) fn external(gate: bool, peer: Option<SocketAddrV4>) -> bool {
+    if !gate {
+        return false;
+    }
+    match peer {
+        Some(dest) if dest.port() == 0 => return false,
+        Some(dest) if public(dest) => return true,
+        Some(_) => Failure::NonPublicIpv4.report(),
+        None => Failure::NativeIpv6.report(),
+    }
+    false
 }
 
 /// DnsResolver (including application-side DnsUtils) checks the source
@@ -112,19 +106,8 @@ mod tests {
     fn rejected_peers_use_fixed_once_only_receipts() {
         let seen = AtomicU16::new(0);
         for (reason, label) in [
-            (
-                Failure::rejected(Some(addr([198, 18, 0, 1], 443)), false),
-                "ipv4-nonpublic",
-            ),
-            (
-                Failure::rejected(Some(addr([1, 1, 1, 1], 8443)), false),
-                "tcp-nonweb",
-            ),
-            (
-                Failure::rejected(Some(addr([1, 1, 1, 1], 443)), true),
-                "udp-nondns",
-            ),
-            (Failure::rejected(None, false), "ipv6-native"),
+            (Failure::NonPublicIpv4, "ipv4-nonpublic"),
+            (Failure::NativeIpv6, "ipv6-native"),
             (Failure::Permission, "permission"),
             (Failure::DialRefused, "dial-refused"),
             (Failure::DialTimeout, "dial-timeout"),
@@ -135,7 +118,6 @@ mod tests {
             assert_eq!(reason.first(&seen), None);
             reason.report();
         }
-        assert_eq!(Failure::rejected(None, true), Failure::NativeIpv6);
     }
 
     #[test]
@@ -150,12 +132,15 @@ mod tests {
     }
 
     #[test]
-    fn web_ports_only_even_for_public_resolvers() {
+    fn public_tcp_and_udp_require_an_open_gate_and_nonzero_port() {
         for port in 0..=u16::MAX {
-            assert_eq!(web(addr([1, 1, 1, 1], port)), matches!(port, 80 | 443));
+            let peer = Some(addr([1, 1, 1, 1], port));
+            assert_eq!(external(true, peer), port != 0);
+            assert!(!external(false, peer));
             assert_eq!(source_lookup(addr([8, 8, 8, 8], port), 0, &[]), port == 0);
         }
-        assert!(!web(addr([8, 8, 8, 8], 0)));
+        assert!(!external(true, None));
+        assert!(!external(false, None));
     }
 
     #[test]
@@ -199,8 +184,8 @@ mod tests {
             [240, 0, 0, 1],
             [255, 255, 255, 255],
         ] {
-            for port in [80, 443] {
-                assert!(!web(addr(ip, port)), "{ip:?}:{port}");
+            for port in [1, 53, 80, 443, 8443, u16::MAX] {
+                assert!(!external(true, Some(addr(ip, port))), "{ip:?}:{port}");
             }
         }
     }
@@ -217,7 +202,7 @@ mod tests {
             [198, 20, 0, 1],
             [223, 255, 255, 254],
         ] {
-            assert!(web(addr(ip, 443)), "{ip:?}");
+            assert!(external(true, Some(addr(ip, 443))), "{ip:?}");
         }
     }
 }
