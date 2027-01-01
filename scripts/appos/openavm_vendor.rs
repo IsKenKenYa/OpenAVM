@@ -91,7 +91,7 @@ fn put(dir: &str, name: &str, bytes: &[u8]) -> Result<(), i32> {
     let ty = match name {
         name if name.starts_with("usr/idc/") => "vendor_idc_file",
         "etc/selinux/vendor_service_contexts" => "vendor_service_contexts_file",
-        "overlay/OpenAvmNetwork.apk" | "overlay/OpenAvmSnapshots.apk" => "vendor_overlay_file",
+        "overlay/OpenAvmNetwork.apk" => "vendor_overlay_file",
         _ => "vendor_configs_file",
     };
     label(&path, ty)
@@ -259,15 +259,12 @@ impl Storage {
             // Do not advertise Ethernet on offline boots, even with a saved config.
             let online = std::env::args_os().skip(1).any(|arg| arg == "--outbound-open");
             let regional = online && std::env::var("OPENAVM_REGION_PROBE").as_deref() == Ok("cn");
-            if goldfish || regional {
+            // Keep the ROM's preview scale, pixel format and transition effects.
+            if regional {
                 let path = format!("{dir}/overlay");
                 fs::create_dir(&path).map_err(|_| libc::EIO)?;
                 meta_set(&path, [libc::S_IFDIR | 0o755, 0, 0, 0])?;
                 label(&path, "vendor_overlay_file")?;
-            }
-            if goldfish {
-                put(dir, "overlay/OpenAvmSnapshots.apk",
-                    include_bytes!("openavm_vendor/OpenAvmSnapshots.apk"))?;
             }
             if online {
                 ethernet::provision(&self.guest_dir(), |path, mode| {

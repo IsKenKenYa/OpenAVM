@@ -1,7 +1,0 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<resources>
-    <!-- Scale at capture, before SnapshotPersistQueue requests a software bitmap. -->
-    <item type="dimen" format="float" name="snapshot_high">0.5</item>
-    <item type="dimen" format="float" name="snapshot_low">0.25</item>
-    <bool name="snapshot_rgb565">true</bool>
-</resources>

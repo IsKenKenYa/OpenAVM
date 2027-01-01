@@ -1,8 +1,0 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.openavm.overlay.snapshots" android:versionCode="2">
-    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="37" />
-    <overlay android:targetPackage="android" android:resourcesMap="@xml/overlays"
-        android:isStatic="true" android:priority="1" />
-    <application android:hasCode="false" />
-</manifest>

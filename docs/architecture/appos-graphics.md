@@ -89,7 +89,7 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 | `native_swaps`、`native_swap_fails` | 宿主 `libEGL` 实际执行 `eglSwapBuffers` 的成功和失败次数。进入驱动前拒绝的请求不计入。旧版 `egl_swaps` 在 [gfxstream 包装层](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_imp.cpp#1262)统计，可能漏掉[系统返回的失败](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_os_api_egl.cpp#848)，新版宿主要求使用新版渲染器。首次提交还要核对新会话和渲染器状态。 |
 | `egl_lock_us`、`native_swap_us` | 交换前获取驱动锁和执行系统 EGL 交换的累计耗时，单位为微秒。包括线程被调度出去的时间，后者包含失败调用。按同一时间窗除以总调用数可估计平均耗时，无法据此推算 GPU 执行时间或实际上屏帧率。 |
 
-切换应用时，Android 可能为最近任务保存快照。[任务快照配置](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/TaskSnapshotController.java#92)决定[截取图层](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/AbsAppSnapshotController.java#332)的比例。[持久化](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/SnapshotPersistQueue.java)可能需要先取得软件位图。仅 GPU 会话在临时 Vendor 加入[资源覆盖包](../../scripts/appos/snapshot-overlay/)。高、低分辨率比例从 DP11.261030.003 的 1.0、0.5 改为 0.5、0.25。若配置生效，高分辨率快照在捕获时只保留原像素面积的四分之一，预览细节也会减少。保留 CPU 锁定读取和最近任务功能。需核对资源值、缩略图内容及三项读取计数，不能据此认定旧版两次整帧读取已消失。
+切换应用时，Android 可能为最近任务保存快照。沿用镜像自己的[任务快照配置](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/TaskSnapshotController.java#92)，由系统决定[截取图层](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/AbsAppSnapshotController.java#332)的比例和像素格式。GPU 会话不再覆盖预览质量。[持久化](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/SnapshotPersistQueue.java)可能需要软件位图。分别测量连续动画、冷启动与热切换，检查最近任务内容、恢复后的应用状态、读取字节和耗时。仅凭读取尺寸无法确定调用来源。
 
 ## 构建验证
 
@@ -133,7 +133,7 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 同步文件按 [Mesa 的导出流程](https://android.googlesource.com/platform/external/mesa3d/+/875160ed32cc5bc32777fa04870a0a57ed38c987/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp#6474)区分处理。控制连接在显示参数之后协商 gfxstream 的信号量句柄类型。二值信号量等待 Guest 显式通知，VkFence 和队列提交释放图像各用独立时间线。超时、注册失败、控制连接断开时以错误状态唤醒相应的宿主等待。未验证真实 GPU 丢失后的整机恢复。
 
-半尺寸 RGB565 任务快照在 Vulkan 完成后可用 `AHardwareBuffer_lockPlanes` 读取，按实际行跨度填充 Guest Mapper 提供的目标。后续纯读取可复用同一缓冲，重新获取写权限时失效。暴露给 GL、映射失败或不满足布局要求时继续使用 gfxstream 读取。统计 `ahb_read_bytes/us/fails`、`gl_read_bytes` 与 `display_reads` 时需分开说明。共享映射仍会为 CPU 调用方复制所需字节。
+对于系统选择的 RGB565 缓冲，Vulkan 完成后可用 `AHardwareBuffer_lockPlanes` 读取，按实际行跨度填充 Guest Mapper 提供的目标。后续纯读取可复用同一缓冲，重新获取写权限时失效。暴露给 GL、映射失败或不满足布局要求时继续使用 gfxstream 读取。分开统计 `ahb_read_bytes/us/fails`、`gl_read_bytes` 和 `display_reads`。共享映射仍会为 CPU 调用方复制所需字节。
 
 「手机屏幕」使用当前 Display.Mode 的物理宽高，按屏幕旋转调整轴向。「虚拟系统渲染」显示本次实际选择的 Guest 模式，适配窗口时会预留上下操作栏。启用「使用手机分辨率」后按启动时的宽高和系统配置密度建立图形会话，旋转不重建 Guest 显示模式。触控使用透明 Drawable 提供 FIT_CENTER 变换，GPU 路径无需全尺寸占位 Bitmap。窗口和 SurfaceView 均请求选定的刷新率，实际值由系统决定。参见[实测结果及复测范围](reuse-and-refresh.md#ppg-an00-gpu-桌面)。
 

@@ -38,8 +38,6 @@ export OPENAVM_UBPF_BUILD="$out/ubpf"
 "${OPENAVM_PYTHON:-python3}" "$ROOT/scripts/appos/stage-vendor.py" "$vendor" "$notices"
 bash "$ROOT/scripts/appos/build-overlay.sh" "$SDK" "$out/overlay" \
     "$vendor/OpenAvmNetwork.apk" "$ROOT/scripts/appos/network-overlay"
-bash "$ROOT/scripts/appos/build-overlay.sh" "$SDK" "$out/snapshot-overlay" \
-    "$vendor/OpenAvmSnapshots.apk" "$ROOT/scripts/appos/snapshot-overlay"
 bash "$ROOT/scripts/appos/build-ubpf.sh" "$OPENAVM_UBPF_BUILD" "$notices"
 cp "$ROOT/scripts/appos/fstab.ranchu" "$ROOT/scripts/appos/init.ranchu.rc" "$vendor/etc/"
 tr -d '\r' < "$ROOT/scripts/appos/build.prop" > "$vendor/build.prop"

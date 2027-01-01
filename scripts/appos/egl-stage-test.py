@@ -4,6 +4,7 @@
 import gzip
 import hashlib
 import importlib.util
+import re
 import runpy
 import shutil
 import tempfile
@@ -224,25 +225,16 @@ class StageTests(unittest.TestCase):
                 ("defaultRefreshRate", str(hz)), ("defaultPeakRefreshRate", str(hz)),
             ])
 
-    def test_task_snapshot_overlay_preserves_previews_at_reduced_scale(self):
-        overlay = HERE / "snapshot-overlay"
-        android = "{http://schemas.android.com/apk/res/android}"
-        manifest = ET.parse(overlay / "AndroidManifest.xml")
-        self.assertEqual(manifest.find("overlay").get(android + "targetPackage"), "android")
-        self.assertEqual(manifest.find("application").get(android + "hasCode"), "false")
-        resources = ET.parse(overlay / "res/values/scales.xml").getroot()
-        values = {"@dimen/" + item.get("name"): float(item.text)
-                  for item in resources
-                  if item.get("type") == "dimen" and item.get("format") == "float"}
-        values.update({"@bool/" + item.get("name"): item.text for item in resources.findall("bool")})
-        overrides = {item.get("target"): values[item.get("value")]
-                     for item in ET.parse(overlay / "res/xml/overlays.xml").getroot()}
-        # Android's TaskSnapshotController rejects low >= high during system_server startup.
-        self.assertEqual(overrides, {
-            "dimen/config_highResTaskSnapshotScale": 0.5,
-            "dimen/config_lowResTaskSnapshotScale": 0.25,
-            "bool/config_use16BitTaskSnapshotPixelFormat": "true",
-        })
+    def test_vendor_overlays_leave_task_previews_to_the_rom(self):
+        # Inspect the overlays selected for packaging, not local experiments.
+        build = (HERE.parent / "build-appos-runtime.sh").read_text(encoding="utf-8")
+        overlays = re.findall(r'"\$ROOT/scripts/appos/([\w-]+-overlay)"', build)
+        self.assertIn("network-overlay", overlays)
+        for overlay in overlays:
+            for item in ET.parse(HERE / overlay / "res/xml/overlays.xml").getroot():
+                self.assertNotIn("TaskSnapshot", item.get("target"), overlay)
+        vendor = (HERE / "openavm_vendor.rs").read_text(encoding="utf-8")
+        self.assertNotIn("OpenAvmSnapshots.apk", vendor)
 
     def test_native_composer_pins_are_the_original_private_cache(self):
         raw = egl.COMPOSER.read_text(encoding="utf-8")
