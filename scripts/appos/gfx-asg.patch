@@ -353,20 +353,26 @@
              return;
 --- a/.deps/gfxstream/host/ring_stream.cpp
 +++ b/.deps/gfxstream/host/ring_stream.cpp
-@@ -12,10 +12,26 @@
+@@ -12,10 +12,32 @@
  // See the License for the specific language governing permissions and
  // limitations under the License.
-
+ 
 +// OpenAVM: backport gfxstream 44d82925 (bounded pause and notification handshake).
 +// Interrupt blocked replies and transfers when a Goldfish peer disconnects.
  #include "ring_stream.h"
-
+ 
  #include <assert.h>
  #include <memory.h>
 +
 +#include <algorithm>
 +#include <chrono>
 +#include <cstring>
++
++#if defined(__linux__)
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
 +
 +#ifdef _WIN32
 +#ifndef WIN32_LEAN_AND_MEAN
@@ -377,11 +383,11 @@
 +#endif
 +#include <windows.h>
 +#endif
-
+ 
  #include "gfxstream/host/dma_device.h"
  #include "gfxstream/common/logging.h"
-@@ -123,7 +139,8 @@
-
+@@ -123,7 +145,8 @@
+ 
          // Check if the guest process crashed.
          if (!avail) {
 -            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
@@ -390,17 +396,30 @@
                  return sent;
              } else {
                  ring_buffer_yield();
-@@ -163,11 +180,24 @@
+@@ -143,6 +166,12 @@
+             &mContext.from_host_large_xfer.view,
+             data + sent, todo, 1);
+ 
++#if defined(__linux__)
++        // Wake after publishing each chunk: a reply may exceed the ring.
++        // Shared (not PRIVATE) futex, one consumer per Goldfish ASG stream.
++        syscall(SYS_futex, &mContext.from_host_large_xfer.ring->write_pos,
++                FUTEX_WAKE, 1, nullptr, nullptr, 0);
++#endif
+         sent += todo;
+     }
+ 
+@@ -163,11 +192,24 @@
      uint32_t ringAvailable = 0;
      uint32_t ringLargeXferAvailable = 0;
-
+ 
 -    const uint32_t maxSpins = 30;
 -    uint32_t spins = 0;
 +    constexpr auto kSpinSliceDuration = std::chrono::microseconds(6);
 +    std::chrono::steady_clock::time_point spinStart{};
 +    bool spinning = false;
      bool inLargeXfer = true;
-
+ 
 -    *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
 +    auto cpuPause = []() {
 +#if defined(_WIN32)
@@ -415,25 +434,25 @@
 +    };
 +
 +    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
-
+ 
      while (count < wanted) {
-
-@@ -188,11 +218,10 @@
+ 
+@@ -188,11 +230,10 @@
              break;
          }
-
+ 
 -        *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
 -
          if (mShouldExit) {
              return nullptr;
          }
 +        __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME, __ATOMIC_RELEASE);
-
+ 
          ringAvailable =
              ring_buffer_available_read(mContext.to_host, 0);
-@@ -205,27 +234,28 @@
+@@ -205,27 +246,28 @@
          auto ptrEnd = dst + wanted;
-
+ 
          if (ringAvailable) {
 +            spinning = false;
 +            mUnavailableReadCount = 0;
@@ -472,7 +491,7 @@
              type3Read(ringLargeXferAvailable,
                        &count, &current, ptrEnd);
              inLargeXfer = true;
-@@ -233,6 +263,11 @@
+@@ -233,6 +275,11 @@
                  inLargeXfer = false;
              }
          } else {
@@ -484,10 +503,10 @@
              if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
                  continue;
              }
-@@ -241,12 +276,27 @@
+@@ -241,12 +288,27 @@
                  inLargeXfer = false;
              }
-
+ 
 -            if (++spins < maxSpins) {
 -                ring_buffer_yield();
 +            if (!spinning) {
@@ -514,11 +533,11 @@
 -            }
 +            }
 +            spinning = false;
-
+ 
              if (mShouldExit) {
                  return nullptr;
-@@ -258,18 +308,29 @@
-
+@@ -258,18 +320,29 @@
+ 
              ++mUnavailableReadCount;
              if (mUnavailableReadCount >= kMaxUnavailableReads) {
 -                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
@@ -532,7 +551,7 @@
 +                                     __ATOMIC_RELEASE);
 +                    continue;
 +                }
-
+ 
                  bool sleeping = false;
                  do {
                      const AsgOnUnavailableReadStatus status = mCallbacks.onUnavailableRead();
@@ -550,7 +569,7 @@
                              mShouldExit = true;
                              break;
                          }
-@@ -290,13 +351,18 @@
+@@ -290,13 +363,18 @@
              }
              continue;
          }
@@ -560,20 +579,20 @@
 +            return nullptr;
 +        }
      }
-
+ 
      *inout_len = count;
      ++mXmits;
      mTotalRecv += count;
-
+ 
 -    *(mContext.host_state) = ASG_HOST_STATE_RENDERING;
 +    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_RENDERING, __ATOMIC_RELEASE);
      return (const unsigned char*)buf;
  }
-
-@@ -411,11 +477,13 @@
+ 
+@@ -411,11 +489,13 @@
      // to the next time the guest sets transfer_size
      __atomic_fetch_sub(&mContext.ring_config->transfer_size, actuallyRead, __ATOMIC_RELEASE);
-
+ 
 -    ring_buffer_read_fully_with_abort(
 -            mContext.to_host_large_xfer.ring,
 -            &mContext.to_host_large_xfer.view,
@@ -586,6 +605,6 @@
 +        __atomic_store_n(&mContext.ring_config->in_error, 1, __ATOMIC_RELEASE);
 +        return;
 +    }
-
+ 
      *current += actuallyRead;
      *count += actuallyRead;

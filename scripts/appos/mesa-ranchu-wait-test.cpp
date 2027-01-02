@@ -13,6 +13,11 @@
 #include <utility>
 #include <vector>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "AddressSpaceStream.h"
 
 static bool stub_ping(address_space_handle_t, struct address_space_ping*) { return true; }
@@ -43,13 +48,17 @@ struct Fixture {
     }
     ~Fixture() { delete stream; }
 
-    void hostWrite(const void* p, size_t n) {
+    void hostWrite(const void* p, size_t n, bool notify = true) {
         long r = ring_buffer_view_write(ctx.from_host_large_xfer.ring,
                                         &ctx.from_host_large_xfer.view, p, n, 1);
         if (r != 1) {
             std::fprintf(stderr, "hostWrite failed n=%zu r=%ld\n", n, r);
             std::abort();
         }
+#if defined(__linux__)
+        if (notify && syscall(SYS_futex, &ctx.from_host_large_xfer.ring->write_pos,
+                              FUTEX_WAKE, 1, nullptr, nullptr, 0) < 0) std::abort();
+#endif
     }
 };
 
@@ -207,7 +216,7 @@ int main(int argc, char** argv) {
         return ok ? 1 : 0;
     }
 
-    if (mode == "idle-cpu" || mode == "wake-latency") {
+    if (mode == "idle-cpu" || mode == "wake-latency" || mode == "unnotified") {
         Fixture f;
         char out[8]{};
         auto t0 = std::chrono::steady_clock::now();
@@ -233,10 +242,10 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
         auto tw = std::chrono::steady_clock::now();
-        f.hostWrite("X", 1);
+        f.hostWrite("X", 1, mode != "unnotified");
         auto res = fut.get();
         auto wake = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
-        std::printf("wake-latency wake_ms=%.2f ptr=%d len=%zu\n", wake, (int)std::get<0>(res), std::get<1>(res));
+        std::printf("%s wake_ms=%.2f ptr=%d len=%zu\n", mode.c_str(), wake, (int)std::get<0>(res), std::get<1>(res));
         return (std::get<0>(res) && std::get<1>(res) == 1) ? 0 : 1;
     }
 

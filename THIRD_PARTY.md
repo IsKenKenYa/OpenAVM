@@ -221,6 +221,12 @@ Debug 和 Release 的解释器静态链接只读策略库，Debug 另带命令�
 
 **未集成的候选**　[Wayondroid](https://github.com/yoro1836/wayondroid) 使用 GPL-3.0，目标为定制 Android 13 镜像。[TAWC](https://github.com/wmww/tawc#license) 的 `deps/` 之外代码按 MIT 提供，整包为 GPLv3，原始运行时面向 Linux 程序。[redroid](https://github.com/remote-android/redroid-doc) 的上游部署依赖特权容器。[rsbinder](https://github.com/hiking90/rsbinder) 可用于 RPC，但用户态 broker 仍为实验功能，尚需验证未修改 GSI 的 Binder 兼容性。
 
+### 可选 Mesa Ranchu Vulkan HAL
+
+[回复等待补丁](scripts/appos/mesa-ranchu-wait.patch)基于 [AOSP Mesa 3881e3b5](https://android.googlesource.com/platform/external/mesa3d/+/3881e3b53fbc3c8ffe3cc2e595f89014a8dca17d/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp)，保留 Copyright 2020 Google 和 MIT 许可。宿主在前述 Apache-2.0 的 [gfxstream](scripts/appos/gfx-asg.patch) 上增加共享回复环的唤醒。源码库不分发构建出的 HAL。
+
+启用 `OPENAVM_RANCHU_VULKAN` 的构建需提供随该二进制生成的完整 `NOTICE.txt`。打包后的路径为 `assets/appos/ranchu-vulkan-NOTICE.txt`。按实际链接图核对 Mesa、Android gfxstream、SPIR-V、Khronos、libdrm、minigbm、xxHash、SoftFloat、Zstandard、Android NDK 和 LLVM 运行库等对应许可、署名和例外。动态依赖的 Android 系统库与已核对的 Goldfish 运行库独立提供。详情见[构建与核验](scripts/appos/mesa-ranchu-wait.md)。
+
 ### 可选 DriverLab 离屏测试
 
 独立测试 APK 可额外构建 [DriverLab df958fb5 的 dlbench](https://github.com/The412Banner/DriverLab/tree/df958fb5b722d0e40e7e6d6cb9d4317295f894b6/native/dlbench)。上游仓库采用 [GPL-3.0](https://github.com/The412Banner/DriverLab/blob/df958fb5b722d0e40e7e6d6cb9d4317295f894b6/LICENSE)，`dlbench.c` 标明 MIT。使用原始 C 文件和 13 个着色器，沿用上游构建参数，在 Windows 上改用 NDK 自带的 glslc。仅通过固定参数运行 APK 自带的独立程序，选用系统 Vulkan 驱动。未集成第三方驱动、检查器或驱动加载器。

@@ -160,7 +160,7 @@ def main() -> int:
 
         print("== wait version ==")
         wait_outputs = {}
-        for mode in ("partial", "data-then-error", "idle-cpu", "wake-latency",
+        for mode in ("partial", "data-then-error", "idle-cpu", "wake-latency", "unnotified",
                      "error-block", "exit-block", "error-state", "readfully-error", "readfully-exit",
                      "to-host-exit", "to-host-error", "to-host-large-exit", "to-host-large-error"):
             code, output, timed_out = run_mode(wait_bin, mode, args.timeout)
@@ -178,6 +178,7 @@ def main() -> int:
         check(match is not None, "wait idle-cpu result mismatch")
         wait_cpu = float(match.group(1))
         check("ptr=1 len=1" in wait_outputs["wake-latency"], "wait wake-latency result mismatch")
+        check("ptr=1 len=1" in wait_outputs["unnotified"], "reply from older host was lost")
         check("error-block ptr=0 len=8" in wait_outputs["error-block"], "wait error-block result mismatch")
         check("exit-block ptr=1 len=0" in wait_outputs["exit-block"], "wait exit-block result mismatch")
         check("error-state ptr=0 len=8" in wait_outputs["error-state"], "wait error-state result mismatch")

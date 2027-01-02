@@ -1,5 +1,6 @@
 *.sh text eol=lf
-*.patch text eol=lf
+# A blank context line in a unified diff consists of the required space prefix.
+*.patch text eol=lf whitespace=-blank-at-eol
 scripts/appos/fstab.* text eol=lf
 scripts/appos/*.rc text eol=lf
 scripts/appos/media_profiles_V1_0.xml text eol=lf
