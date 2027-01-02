@@ -109,20 +109,24 @@ def stage_goldfish(vendor: Path, original: bytes, ranchu: Path | None = None,
     src = Path(__file__).resolve().parent
     goldfish = runpy.run_path(str(src / "goldfish-stage.py"))
     asg_driver = "None"
+    mesa_data = None
     if mesa is not None:
-        data = goldfish["mesa_vulkan"](mesa, os.environ.get("APPOS_READELF", "llvm-readelf"))
-        with (vendor / "mesa.ranchu").open("xb") as out:
-            out.write(data)
-        print(f"Mesa Vulkan (ASG) sha256={hashlib.sha256(data).hexdigest()}")
+        mesa_data = goldfish["mesa_vulkan"](mesa, os.environ.get("APPOS_READELF", "llvm-readelf"))
         asg_driver = 'Some(include_bytes!("mesa.ranchu"))'
     pair = "None"
+    ranchu_pair = None
     if ranchu is not None:
-        allocator, mapper = goldfish["gralloc_pair"](ranchu, os.environ.get("APPOS_READELF", "llvm-readelf"))
-        for name, data in (("allocator.ranchu", allocator), ("mapper.ranchu.so", mapper)):
+        ranchu_pair = goldfish["gralloc_pair"](ranchu, os.environ.get("APPOS_READELF", "llvm-readelf"))
+        pair = 'Some((include_bytes!("allocator.ranchu"), include_bytes!("mapper.ranchu.so")))'
+    if mesa_data is not None:
+        with (vendor / "mesa.ranchu").open("xb") as out:
+            out.write(mesa_data)
+        print(f"Mesa Vulkan (ASG) sha256={hashlib.sha256(mesa_data).hexdigest()}")
+    if ranchu_pair is not None:
+        for name, data in (("allocator.ranchu", ranchu_pair[0]), ("mapper.ranchu.so", ranchu_pair[1])):
             with (vendor / name).open("xb") as out:
                 out.write(data)
             print(f"Ranchu {name} sha256={hashlib.sha256(data).hexdigest()}")
-        pair = 'Some((include_bytes!("allocator.ranchu"), include_bytes!("mapper.ranchu.so")))'
     with (vendor / "goldfish_pins.rs").open("x", encoding="ascii", newline="\n") as output:
         output.write(f"const FRAMEWORK_GRALLOC: Option<(&[u8], &[u8])> = {pair};\n")
         output.write(f"const ASG_VULKAN: Option<&[u8]> = {asg_driver};\n")

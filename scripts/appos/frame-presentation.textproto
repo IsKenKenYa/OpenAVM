@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+# Perfetto v59-v60: trace_processor normalizes ftrace/SurfaceFlinger clocks to trace time.
 # Keep traces private. Android frame events can include names of other layers.
 duration_ms: 35000
 buffers { size_kb: 163840 fill_policy: DISCARD }

@@ -28,13 +28,23 @@ Invoke-NetworkBuildTool "$tools\aapt2.exe" @('link','--manifest',"$PSScriptRoot\
     '-I',$platform,'--java',"$out\generated",'-o',"$out\unsigned.apk","$out\res.zip")
 Invoke-NetworkBuildTool javac @('--release','8','-encoding','UTF-8','-classpath',$platform,
     '-d',"$out\classes","$out\generated\org\openavm\guestnetwork\R.java",
-    "$PSScriptRoot\MainActivity.java","$PSScriptRoot\DnsSample.java","$PSScriptRoot\DnsSampleTest.java")
+    "$PSScriptRoot\MainActivity.java","$PSScriptRoot\DnsSample.java","$PSScriptRoot\DnsSampleTest.java",
+    "$PSScriptRoot\LoopbackSample.java","$PSScriptRoot\LoopbackSampleTest.java",
+    "$PSScriptRoot\CancelRegistry.java","$PSScriptRoot\CancelRegistryTest.java",
+    "$PSScriptRoot\WatchedTlsFactory.java")
 Invoke-NetworkBuildTool java @('-cp',"$out\classes",'org.openavm.guestnetwork.DnsSampleTest')
+Invoke-NetworkBuildTool java @('-cp',"$out\classes",'org.openavm.guestnetwork.LoopbackSampleTest')
+Invoke-NetworkBuildTool java @('-cp',"$out\classes",'org.openavm.guestnetwork.CancelRegistryTest')
 Invoke-NetworkBuildTool java @('-cp',"$tools\lib\d8.jar",'com.android.tools.r8.D8',
     '--min-api','34','--lib',$platform,'--output',$out,
     "$out\classes\org\openavm\guestnetwork\DnsSample.class",
+    "$out\classes\org\openavm\guestnetwork\CancelRegistry.class",
+    "$out\classes\org\openavm\guestnetwork\LoopbackSample.class",
+    "$out\classes\org\openavm\guestnetwork\LoopbackSample`$Run.class",
+    "$out\classes\org\openavm\guestnetwork\LoopbackSample`$Result.class",
     "$out\classes\org\openavm\guestnetwork\MainActivity.class",
-    "$out\classes\org\openavm\guestnetwork\MainActivity`$DnsCheck.class")
+    "$out\classes\org\openavm\guestnetwork\MainActivity`$DnsCheck.class",
+    "$out\classes\org\openavm\guestnetwork\WatchedTlsFactory.class")
 Invoke-NetworkBuildTool jar @('--update','--no-manifest','--date=2000-01-01T00:00:00Z',
     '--file',"$out\unsigned.apk",'-C',$out,'classes.dex')
 Invoke-NetworkBuildTool "$tools\zipalign.exe" @('-f','4',"$out\unsigned.apk","$out\aligned.apk")

@@ -79,7 +79,10 @@ class OtaManifestTest {
     @Test fun zipVerificationIsOptInAndOnlyRunsAfterPayloadChecks() {
         val cert = "unit-test".toByteArray()
         val file = archive(payload(), certificate = cert)
-        assertNull(inspectRomPackage(file).embeddedCertificateSha256)
+        val quick = inspectRomPackage(file)
+        assertNull(quick.embeddedCertificateSha256)
+        assertTrue(quick.hasEmbeddedCertificate)
+        assertFalse(quick.signatureChecked)
         val progress = mutableListOf<Int>()
         val result = readRomPackage(file, { progress += it }, verifyZip = { bytes ->
             assertEquals(100, progress.last())
@@ -87,6 +90,8 @@ class OtaManifestTest {
             sha256(bytes).toHexString()
         })
         assertTrue(result.checkedPayloadHash)
+        assertTrue(result.hasEmbeddedCertificate)
+        assertTrue(result.signatureChecked)
         assertEquals(sha256(cert).toHexString(), result.embeddedCertificateSha256)
         val invalid = archive(payload(), props = "FILE_HASH=invalid", certificate = cert)
         assertThrows(IllegalArgumentException::class.java) {
@@ -99,6 +104,8 @@ class OtaManifestTest {
         for (file in listOf(raw, archive(payload()))) {
             val report = readRomPackage(file, {}, verifyZip = { error("no certificate") })
             assertNull(report.embeddedCertificateSha256)
+            assertFalse(report.hasEmbeddedCertificate)
+            assertFalse(report.signatureChecked)
             assertEquals(sha256(payload()).toHexString(), report.payloadSha256)
         }
     }

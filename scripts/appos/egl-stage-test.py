@@ -183,20 +183,51 @@ class StageTests(unittest.TestCase):
             egl.stage_goldfish(self.root, self.original, mesa=mesa)
         notice.write_text("test license", encoding="utf-8")
         elf = ("Machine: AArch64\n  LOAD 0 0x4000\n(SONAME) [vulkan.ranchu.so]\n"
-               "(NEEDED) [libOpenglCodecCommon.so]\n248 OBJECT GLOBAL DEFAULT 24 HMI\n")
+               "(NEEDED) [libOpenglCodecCommon.so]\n(NEEDED) [libbase.so]\n"
+               "(NEEDED) [libdrm.so]\n(NEEDED) [libz.so]\n(NEEDED) [libzstd.so]\n"
+               "(NEEDED) [libcutils.so]\n(NEEDED) [libhardware.so]\n"
+               "(NEEDED) [liblog.so]\n(NEEDED) [libnativewindow.so]\n"
+               "(NEEDED) [libsync.so]\n(NEEDED) [libc++.so]\n"
+               "248 OBJECT GLOBAL DEFAULT 24 HMI\n")
         for invalid in (elf.replace("24 HMI", "UND HMI"), elf.replace("vulkan.", "vulkan.bad."),
+                        elf.replace("AArch64", "ARM"),
                         elf.replace("0x4000", "0x1000"), elf.replace("libOpenglCodecCommon", "other"),
-                        elf + "(NEEDED) [unexpected.so]\n"):
+                        elf + "(NEEDED) [unexpected.so]\n",
+                        elf + "(NEEDED) [NOTICE.xml.gz]\n",
+                        elf + "(NEEDED) [vulkan.ranchu.so]\n"):
             with patch("subprocess.check_output", return_value=invalid), self.assertRaises(ValueError):
                 egl.stage_goldfish(self.root, self.original, mesa=mesa)
             self.assertFalse((self.root / "mesa.ranchu").exists())
         with patch("subprocess.check_output", return_value=elf):
-            egl.stage(self.root, mesa=mesa)
+            egl.stage_goldfish(self.root, self.original, mesa=mesa)
         pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
         self.assertIn('Some(include_bytes!("mesa.ranchu"))', pins)
         self.assertIn('"vulkan.ranchu.so"', pins)
         self.assertNotIn(str(mesa), pins)
         self.assertEqual((self.root / "mesa.ranchu").read_bytes(), b"test HAL")
+
+    def test_invalid_ranchu_does_not_publish_mesa(self):
+        mesa = self.root / "local-mesa"
+        mesa.mkdir()
+        (mesa / "vulkan.ranchu.so").write_bytes(b"test HAL")
+        (mesa / "NOTICE.txt").write_text("test license", encoding="utf-8")
+        elf = ("Machine: AArch64\n  LOAD 0 0x4000\n(SONAME) [vulkan.ranchu.so]\n"
+               "(NEEDED) [libOpenglCodecCommon.so]\n"
+               "248 OBJECT GLOBAL DEFAULT 24 HMI\n")
+        ranchu = self.root / "out"
+        allocator = ranchu / "bin/hw/android.hardware.graphics.allocator-service.ranchu"
+        mapper = ranchu / "lib64/hw/mapper.ranchu.so"
+        for path in (allocator, mapper):
+            path.parent.mkdir(parents=True)
+        allocator.write_bytes(b"service")
+        mapper.write_bytes(b"mapper")
+        with patch("subprocess.check_output", side_effect=[elf, "invalid"]):
+            with self.assertRaises(ValueError):
+                egl.stage_goldfish(self.root, self.original, ranchu=ranchu, mesa=mesa)
+        self.assertFalse((self.root / "mesa.ranchu").exists())
+        self.assertFalse((self.root / "allocator.ranchu").exists())
+        self.assertFalse((self.root / "mapper.ranchu.so").exists())
+        self.assertFalse((self.root / "goldfish_pins.rs").exists())
 
     def test_radio_hal_bundle_is_separate_from_graphics(self):
         goldfish = runpy.run_path(str(HERE / "goldfish-stage.py"))
@@ -215,6 +246,15 @@ class StageTests(unittest.TestCase):
         self.assertNotIn("android.hardware.wifi.direct.xml", pins)
         with self.assertRaisesRegex(ValueError, "separate profiles"):
             goldfish["pinned_files"](radios=True, vulkan=True)
+
+    def test_without_mesa_keeps_the_stock_vulkan_profile(self):
+        egl.stage_goldfish(self.root, self.original)
+        pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
+        self.assertIn("const ASG_VULKAN: Option<&[u8]> = None;", pins)
+        self.assertFalse((self.root / "mesa.ranchu").exists())
+        self.assertEqual(pins.count("    (\""), 47 + 50 + 16)
+        self.assertIn('("vulkan.ranchu.so", 2967704,', pins)
+        self.assertIn('("libOpenglCodecCommon.so", 201200,', pins)
 
     def test_framework_keeps_effects_and_opens_vulkan_after_fork(self):
         egl.stage(self.root)

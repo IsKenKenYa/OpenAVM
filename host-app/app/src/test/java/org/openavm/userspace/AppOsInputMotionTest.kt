@@ -129,4 +129,45 @@ class AppOsInputMotionTest {
         records(motion.down(5, 0f, 0f, 1f),
             0x2f to 1, 0x39 to 1, 0x35 to 0, 0x36 to 0, 0x3a to 1024)
     }
+
+    @Test fun cancelAfterReorderedMultiTouchReleasesEverySlotAndAcceptsNewInput() {
+        val multi = AppOsInputMotion()
+        for (id in listOf(9, 2, 31, 0)) assertTrue(multi.down(id, 0.25f, 0.75f, 1f) != null)
+        assertTrue(multi.move(listOf(
+            Point(31, 1f, 0f, 1f), Point(0, 0f, 1f, 1f),
+            Point(9, 0.5f, 0.5f, 1f), Point(2, 1f, 1f, 1f),
+        )) != null)
+        val release = requireNotNull(multi.cancel())
+        val report = ByteBuffer.wrap(release).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(9, report.remaining() / 32)
+        for (slot in 0..3) {
+            assertEquals(19, report.int)
+            assertEquals(0, report.int)
+            assertEquals(0x2f, report.short.toInt())
+            assertEquals(3, report.short.toInt())
+            assertEquals(1, report.int)
+            assertEquals(slot.toLong(), report.long)
+            assertEquals(0L, report.long)
+            assertEquals(19, report.int)
+            assertEquals(0, report.int)
+            assertEquals(0x39, report.short.toInt())
+            assertEquals(3, report.short.toInt())
+            assertEquals(1, report.int)
+            assertEquals(-1L, report.long)
+            assertEquals(0L, report.long)
+        }
+        // EV_SYN / SYN_REPORT
+        assertEquals(19, report.int)
+        assertEquals(0, report.int)
+        assertEquals(0, report.short.toInt())
+        assertEquals(0, report.short.toInt())
+        assertEquals(1, report.int)
+        assertEquals(0L, report.long)
+        assertEquals(0L, report.long)
+        assertFalse(report.hasRemaining())
+        assertFalse(multi.active)
+        assertNull(multi.move(listOf(Point(9, 0.5f, 0.5f, 1f))))
+        assertTrue(multi.keyTap(GuestKey.BACK) != null)
+        assertTrue(multi.down(9, 0f, 0f, 1f) != null)
+    }
 }

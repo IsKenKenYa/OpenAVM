@@ -105,7 +105,10 @@ def mesa_vulkan(root: Path, readelf: str) -> bytes:
         raise ValueError("missing Mesa notices")
     pins = pinned_files(vulkan=True)
     deps = elf_dependencies(driver, readelf, "HMI")
-    if deps - SYSTEM - pins.keys() or "libOpenglCodecCommon.so" not in deps:
+    libraries = {name for name in pins if name.endswith(".so") and name != VK_DRIVER}
+    if (any(not name.endswith(".so") for name in deps)
+            or deps - SYSTEM - libraries
+            or "libOpenglCodecCommon.so" not in deps):
         raise ValueError("unexpected Mesa Vulkan dependencies")
     data = driver.read_bytes()
     if hashlib.sha256(data).hexdigest() == pins[VK_DRIVER][1]:

@@ -18,6 +18,9 @@
     <string name="flow_probe_start">Checking host virtualization support…</string>
     <string name="flow_probe_stopped">Check stopped</string>
     <string name="flow_vm_ended">Virtual machine session ended</string>
+    <string name="start_session_reclaimed">The background virtual machine was reclaimed by the system. Instance data is preserved.</string>
+    <string name="notification_stop">Stop</string>
+    <string name="notification_native_running">Virtual machine running</string>
     <string name="flow_probe_gsi_error">Native GSI interface unavailable · %1$s</string>
     <string name="flow_probe_failed">Host check failed. %1$s</string>
     <string name="flow_probe_check_libs">Check that the native libraries are loaded.</string>
@@ -41,8 +44,8 @@
     <string name="flow_segment_gsi">GSI image</string>
     <string name="flow_segment_rom">ROM package</string>
     <string name="flow_system_add">Add a system</string>
-    <string name="flow_system_ota">Apps and data are stored separately from the GSI. The VM stops when OpenAVM moves to the background.</string>
-    <string name="flow_system_gsi">Only Android 17 DP11 is supported. The VM stops when OpenAVM moves to the background.</string>
+    <string name="flow_system_ota">Apps and data are stored separately from the GSI. Background sessions stay alive while the foreground service is allowed.</string>
+    <string name="flow_system_gsi">Only Android 17 DP11 is supported. Background sessions stay alive while the foreground service is allowed.</string>
     <string name="flow_system_manage">Manage system images</string>
     <string name="flow_engine">Engine %1$s</string>
     <string name="flow_microdroid_title">Protected Microdroid VM</string>

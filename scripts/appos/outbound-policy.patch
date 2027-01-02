@@ -1,40 +1,62 @@
 --- a/ukernel/service/src/main.rs
 +++ b/ukernel/service/src/main.rs
-@@ -64,4 +64,5 @@
+@@ -63,6 +63,7 @@ mod layoutfacts;
+ mod net;
  #[allow(dead_code)] mod netlink;
  mod netns;
 +mod openavm_outbound;
  mod modules;
  mod modules_io;
+ mod objtable;
 --- a/ukernel/service/src/netns.rs
 +++ b/ukernel/service/src/netns.rs
-@@ -36,3 +36,3 @@
+@@ -34,7 +34,7 @@ use crate::netlink::{self, Net, Sender, NETLINK_NETFILTER, NETLINK_ROUTE};
+ pub(crate) mod netclass;
+ use crate::channel::Wait;
  use crate::porttable::{self, Entry, Kind, PortTable, Proto};
 -use crate::relay::{self, Dgram, Relay};
 +use crate::relay::{Dgram, Relay};
  use crate::sockrec::{self, Class, InetAddr, Key, Liveness, ProcFds, SockRec, SockRecs, State};
-@@ -576,4 +576,5 @@
+ use crate::xtables::{self, Family, GuestMem, Xtables};
+ use std::collections::{HashMap, HashSet};
+@@ -575,6 +575,7 @@ impl NetNs {
+         };
          let class = sockrec::classify(&dest);
          if class == Class::External || class == Class::Dns {
 +            check_internet(call)?;
              let standin = standin.ok_or(libc::EBADF)?;
              let dest = v4_of(&dest).ok_or(libc::ENETUNREACH)?;
-@@ -594,3 +595,3 @@
+             if rec.is_stream() {
+@@ -592,7 +593,7 @@ impl NetNs {
+             // The name the stand-in now has is the record's whatever the route says.
+             *recs.get_mut(key).ok_or(libc::ENOTSOCK)? = rec.clone();
              let dir = ports.dir().to_path_buf();
 -            self.relay.route(&dir, key, kind, local, path, dest, Some(&standin))?;
 +            self.relay.route_udp(&dir, key, kind, local, path, dest, Some(&standin))?;
              rec.local = Some(InetAddr::V4 { ip: sockrec::GUEST_V4, port: local });
-@@ -644,3 +645,3 @@
+             rec.peer = Some(InetAddr::V4 { ip: dest.ip().octets(), port: dest.port() });
+             rec.state = State::Connected;
+@@ -642,7 +643,7 @@ impl NetNs {
+     /// failed dial's errno is the guest's, the record as it was.
+     fn connect_stream_out(&self, call: &Call, key: Key, standin: &OwnedFd, dest: SocketAddrV4) -> Result<i64, i32> {
          let (port, claimed, dir) = self.begin_stream_out(key)?;
 -        let joined = relay::dial(dest, &|| matches!(call.wait(Some(Duration::ZERO), None), Wait::Cancelled))
 +        let joined = self.relay.dial_outbound(dest, &|| matches!(call.wait(Some(Duration::ZERO), None), Wait::Cancelled))
              .and_then(|host| self.relay.attach_stream(&dir, standin, host, key, &self.synced_opts(key)));
-@@ -696,3 +697,3 @@
+         self.finish_stream_out(key, port, claimed, dest, joined, false)?;
+         call.reply_args([0, 0, 0]);
+@@ -694,7 +695,7 @@ impl NetNs {
+             .stack_size(DIAL_STACK)
+             .spawn(move || {
                  let ns = &inst.netns;
 -                let joined = relay::dial(dest, &|| false)
 +                let joined = ns.relay.dial_outbound(dest, &|| false)
                      .and_then(|host| ns.relay.attach_stream(&dir, &standin, host, key, &ns.synced_opts(key)));
-@@ -851,5 +852,7 @@
+                 drop(standin);
+                 let _ = ns.finish_stream_out(key, port, claimed, dest, joined, true);
+@@ -849,9 +850,11 @@ impl NetNs {
+         let dest = rec_addr(&rec, &raw, true)?;
+         let gate = self.relay.open();
          match sockrec::classify(&dest) {
 -            Class::External if gate => {}
 +            Class::External if rec.protocol == sockrec::IPPROTO_UDP
@@ -43,13 +65,21 @@
              Class::Dns if rec.protocol == sockrec::IPPROTO_UDP && crate::dns::available(gate) => {
 +                check_internet(call)?;
                  if dest.port() != appos_proto::dns::PORT {
-@@ -866,3 +869,3 @@
+                     return Err(libc::ECONNREFUSED);
+                 }
+@@ -864,7 +867,7 @@ impl NetNs {
+         let (kind, local, path) = self.dgram_name(&recs, &mut ports, key, &standin, &mut rec)?;
+         *recs.get_mut(key).ok_or(libc::ENOTSOCK)? = rec.clone();
          let dir = ports.dir().to_path_buf();
 -        self.relay.route(&dir, key, kind, local, path, dest, None)?;
 +        self.relay.route_udp(&dir, key, kind, local, path, dest, None)?;
          *recs.get_mut(key).ok_or(libc::ENOTSOCK)? = rec;
-@@ -1405,1 +1408,13 @@
--/// An external destination as the relay dials it: IPv4, or ::ffff:a.b.c.d.
+         call.reply_args([i64::from(local), 0, 0]);
+         Ok(0)
+@@ -1402,6 +1405,18 @@ fn proto_of(rec: &SockRec) -> Option<Proto> {
+     }
+ }
+ 
 +// Called only for enabled virtual DNS or an enabled external connection, never for
 +// the guest's own port table. Authorize on the caller before any async dial.
 +fn check_internet(call: &Call) -> Result<(), i32> {
@@ -62,15 +92,24 @@
 +    }
 +}
 +
-+/// An external destination as the relay dials it: IPv4, or ::ffff:a.b.c.d.
-@@ -1587,3 +1602,4 @@
+ /// An external destination as the relay dials it: IPv4, or ::ffff:a.b.c.d.
+ fn v4_of(addr: &InetAddr) -> Option<SocketAddrV4> {
+     match addr.normalized() {
+@@ -1585,7 +1600,8 @@ fn connect_rec_gated(rec: &mut SockRec, raw: &[u8], outbound: bool, dns: bool) -
+     match sockrec::classify(&addr) {
+         Class::Unspecified | Class::Local => Ok(Some(addr)),
          Class::Gateway => Err(libc::ECONNREFUSED),
 -        Class::External if outbound && matches!(addr.normalized(), InetAddr::V4 { .. }) => Ok(Some(addr)),
 +        Class::External if (rec.is_stream() || rec.protocol == sockrec::IPPROTO_UDP)
 +            && addr.port() != 0 && crate::openavm_outbound::external(outbound, v4_of(&addr)) => Ok(Some(addr)),
          // TCP and UDP only: an ICMP echo socket's 10.0.2.3 would be a real host's.
-@@ -1668,2 +1684,21 @@
-     #[test]
+         Class::Dns if dns && (rec.is_stream() || rec.protocol == sockrec::IPPROTO_UDP) => {
+             if addr.port() == appos_proto::dns::PORT { Ok(Some(addr)) } else { Err(libc::ECONNREFUSED) }
+@@ -1665,6 +1681,25 @@ mod standin_tests {
+         assert_eq!(sockrec::classify(&to), Class::Local);
+     }
+ 
++    #[test]
 +    fn openavm_public_tcp_and_udp_require_the_gate() {
 +        let public = mapped([1, 1, 1, 1]);
 +        let blocked = Err(libc::ENETUNREACH);
@@ -89,24 +128,51 @@
 +        assert!(connect_rec_gated(&mut tcp4(), &v4([127, 0, 0, 1], 5555), false, false).is_ok());
 +    }
 +
-+    #[test]
+     #[test]
      fn dns_is_reachable_only_while_it_answers() {
+         let mut r = tcp4();
 --- a/ukernel/service/src/relay.rs
 +++ b/ukernel/service/src/relay.rs
-@@ -266,3 +266,3 @@
+@@ -264,7 +264,7 @@ fn shutdown(fd: RawFd, how: libc::c_int) {
+ /// the kernel's (ECONNREFUSED, ETIMEDOUT, ENETUNREACH, EHOSTUNREACH, …) and goes back to the
+ /// guest as connect(2)'s. `interrupted` is asked between short waits: true abandons the
  /// dial with EINTR, as a signal does to a blocking connect.
 -pub fn dial(dest: SocketAddrV4, interrupted: &dyn Fn() -> bool) -> Result<OwnedFd, i32> {
 +fn dial(dest: SocketAddrV4, interrupted: &dyn Fn() -> bool) -> Result<OwnedFd, i32> {
      let fd = new_socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0)?;
-@@ -524,1 +524,36 @@
--    /// The route of a datagram stand-in (`owner`, named `local` at `standin`) to `dest`:
+     let sin = sockaddr_in(dest);
+     // SAFETY: sin is a valid sockaddr_in of its size.
+@@ -523,11 +523,66 @@ impl Relay {
+         }
+     }
+ 
 +    // Keep the generic transports private. Both synchronous and asynchronous
 +    // dials recheck the numeric peer immediately before opening the host socket.
++    /// Bound a host dial so a guest timeout or cancel cannot retain the host
++    /// socket and thread until the kernel's own TCP timeout.
++    const OUTBOUND_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
++
 +    pub fn dial_outbound(&self, dest: SocketAddrV4, interrupted: &dyn Fn() -> bool) -> Result<OwnedFd, i32> {
 +        if !crate::openavm_outbound::external(self.open(), Some(dest)) {
 +            return Err(libc::ENETUNREACH);
 +        }
-+        dial(dest, interrupted).inspect_err(|&err| {
++        let started = Instant::now();
++        let expired = std::cell::Cell::new(false);
++        let result = dial(dest, &|| {
++            if interrupted() {
++                return true;
++            }
++            if started.elapsed() >= Self::OUTBOUND_DIAL_TIMEOUT {
++                expired.set(true);
++                return true;
++            }
++            false
++        });
++        if expired.get() {
++            crate::openavm_outbound::Failure::DialTimeout.report();
++            return Err(libc::ETIMEDOUT);
++        }
++        result.inspect_err(|&err| {
 +            use crate::openavm_outbound::Failure;
 +            let reason = match err {
 +                libc::EINTR | libc::EINPROGRESS => return,
@@ -135,14 +201,20 @@
 +        self.route(dir, owner, kind, local, standin, dest, connect)
 +    }
 +
-+    /// The route of a datagram stand-in (`owner`, named `local` at `standin`) to `dest`:
-@@ -527,3 +562,3 @@
+     /// The route of a datagram stand-in (`owner`, named `local` at `standin`) to `dest`:
+     /// the destination's socket, made or refreshed, and an ICMP host socket if needed.
+     /// With `connect`, the stand-in is connected to that socket, which then stays while the
      /// stand-in lives. EACCES when the host has no ICMP echo socket for this App.
 -    pub fn route(&self, dir: &Path, owner: Key, kind: Dgram, local: u16, standin: PathBuf, dest: SocketAddrV4,
 +    fn route(&self, dir: &Path, owner: Key, kind: Dgram, local: u16, standin: PathBuf, dest: SocketAddrV4,
                   connect: Option<&OwnedFd>) -> Result<(), i32> {
-@@ -1195,2 +1230,23 @@
-     #[test]
+         let icmp = kind == Dgram::Icmp;
+         let dest = if icmp { SocketAddrV4::new(*dest.ip(), 0) } else { dest };
+@@ -1195,6 +1250,36 @@ mod tests {
+         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+     }
+ 
++    #[test]
 +    fn openavm_refuses_disallowed_datagrams_before_creating_a_flow() {
 +        let relay = Relay::new();
 +        let dns = Ipv4Addr::new(10, 0, 2, 3);
@@ -164,4 +236,14 @@
 +    }
 +
 +    #[test]
++    fn openavm_dial_outbound_refuses_before_opening_a_socket() {
++        let relay = Relay::new();
++        assert_eq!(relay.dial_outbound(v4(443), &|| false).err(), Some(libc::ENETUNREACH));
++        relay.set_open(true);
++        assert_eq!(relay.dial_outbound(v4(443), &|| false).err(), Some(libc::ENETUNREACH));
++        assert_eq!(relay.dial_outbound(v4(0), &|| false).err(), Some(libc::ENETUNREACH));
++    }
++
+     #[test]
      fn peer_names_round_trip() {
+         let to = SocketAddrV4::new(Ipv4Addr::new(192, 168, 31, 145), 8080);

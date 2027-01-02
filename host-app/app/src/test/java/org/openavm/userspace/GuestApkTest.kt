@@ -2,19 +2,26 @@
 package org.openavm.userspace
 
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class GuestApkTest {
+    @get:Rule val folder = TemporaryFolder()
+
     @Test fun onlyShowsShortPlainArchiveText() {
         assertEquals("测试应用", apkDisplayText("  测试应用 "))
         assertEquals("1.6 β", apkDisplayText("1.6 β"))
@@ -170,6 +177,162 @@ class GuestApkTest {
         assertEquals(1, writes)
     }
 
+
+    @Test fun splitNamesFollowThePlatformGrammar() {
+        assertTrue(validApkSplitName("config.arm64_v8a"))
+        assertTrue(validApkSplitName("feature_1"))
+        assertTrue(validApkSplitName("a".repeat(100)))
+        for (bad in listOf("", "base", "..", "a..b", ".a", "-a", "a/b", "a b", "a\n", "a".repeat(101))) {
+            assertFalse(bad, validApkSplitName(bad))
+        }
+    }
+
+    @Test fun splitSetsRequireOneBaseAndUniqueValidParts() {
+        val base = GuestApkPart(null, 100, "a".repeat(64), "1".repeat(32))
+        val split = GuestApkPart("config.arm64_v8a", 50, "b".repeat(64), "2".repeat(32))
+        assertEquals(base, validateGuestApkSet(listOf(base, split)))
+        assertEquals(base, validateGuestApkSet(listOf(split, base)))
+        assertEquals(base.copy(token = ""),
+            validateGuestApkSet(listOf(base.copy(token = ""), split.copy(token = "")), requireTokens = false))
+        val badSets = listOf(
+            listOf(split),
+            listOf(base, base.copy(token = "3".repeat(32))),
+            listOf(base, split, split.copy(token = "3".repeat(32))),
+            listOf(base, split.copy(splitName = "base")),
+            listOf(base, split.copy(splitName = "bad/name")),
+            listOf(base, split.copy(size = 0)),
+            listOf(base, split.copy(sha256 = "g".repeat(64))),
+            listOf(base, split.copy(token = "../x")),
+            listOf(base.copy(size = APK_LIMIT), split.copy(size = 1)),
+            listOf(base.copy(size = APK_LIMIT + 1)),
+            listOf(base) + (0 until 64).map { i ->
+                GuestApkPart("s$i", 1, "b".repeat(64), "2".repeat(32))
+            },
+        )
+        badSets.forEachIndexed { index, parts ->
+            assertThrows("case $index", IllegalArgumentException::class.java) { validateGuestApkSet(parts) }
+        }
+    }
+
+    @Test fun splitSetDigestIsCanonicalAndOrderIndependent() {
+        val base = GuestApkPart(null, 100, "a".repeat(64), "1".repeat(32))
+        val abi = GuestApkPart("config.arm64_v8a", 20, "b".repeat(64), "2".repeat(32))
+        val density = GuestApkPart("config.xxhdpi", 30, "c".repeat(64), "3".repeat(32))
+        val canonical = "base 100 ${base.sha256}\n" +
+            "config.arm64_v8a 20 ${abi.sha256}\n" +
+            "config.xxhdpi 30 ${density.sha256}\n"
+        val expected = MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(Charsets.US_ASCII)).toHexString()
+        assertEquals(expected, guestApkSetDigest(listOf(density, base, abi)))
+        assertEquals(expected, guestApkSetDigest(listOf(abi, density, base)))
+        assertFalse(expected == guestApkSetDigest(listOf(abi.copy(size = 21), density, base)))
+        assertFalse(expected == guestApkSetDigest(listOf(abi.copy(splitName = "config.armeabi_v7a"), density, base)))
+        assertFalse(expected == guestApkSetDigest(listOf(abi.copy(sha256 = "d".repeat(64)), density, base)))
+    }
+
+    @Test fun splitModelKeepsBaseAndTotalSizesDistinct() {
+        val base = GuestApkPart(null, 100, "a".repeat(64), "1".repeat(32))
+        val split = GuestApkPart("config.arm64_v8a", 50, "b".repeat(64), "2".repeat(32))
+        val apk = GuestApk("org.example.app", 7, 150, base.sha256, base.token, AppOsSource.Gsi, splits = listOf(split))
+        assertEquals(100L, apk.baseSize)
+        assertEquals(150L, apk.totalSize)
+        assertEquals(listOf(base, split), apk.parts)
+        assertEquals(guestApkSetDigest(listOf(base, split)), apk.setDigest)
+        val single = GuestApk("org.example.app", 7, 100, base.sha256, base.token, AppOsSource.Gsi)
+        assertEquals(100L, single.baseSize)
+        assertEquals(base.sha256, single.setDigest)
+    }
+
+    @Test fun launcherCountIsCarriedForConfirmation() {
+        val apk = GuestApk("org.example.app", 7, 100, "a".repeat(64), "1".repeat(32), AppOsSource.Gsi)
+        assertNull(apk.launcherCount)
+        assertEquals(0, apk.copy(launcherCount = 0).launcherCount)
+        assertEquals(2, apk.copy(launcherCount = 2).launcherCount)
+    }
+
+    @Test fun inspectionStagingMovesOrCopiesWithoutOverwriting() {
+        val source = folder.newFile("source.apk").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val destination = folder.root.resolve("staged.apk")
+        val moved = stageInspectionFile(source, destination)
+        assertEquals(InspectionFileMove.MOVED, moved)
+        assertFalse(source.exists())
+        assertArrayEquals(byteArrayOf(1, 2, 3), destination.readBytes())
+        restoreInspectionFile(source, destination, moved)
+        assertTrue(source.exists())
+        assertFalse(destination.exists())
+        assertArrayEquals(byteArrayOf(1, 2, 3), source.readBytes())
+
+        val source2 = folder.newFile("source2.apk").apply { writeBytes(byteArrayOf(4, 5)) }
+        val destination2 = folder.root.resolve("staged2.apk")
+        val copied = stageInspectionFile(source2, destination2, move = { _, _ ->
+            throw IOException("move unavailable")
+        })
+        assertEquals(InspectionFileMove.COPIED, copied)
+        assertTrue(source2.exists())
+        assertArrayEquals(byteArrayOf(4, 5), destination2.readBytes())
+        restoreInspectionFile(source2, destination2, copied)
+        assertTrue(source2.exists())
+        assertFalse(destination2.exists())
+        assertArrayEquals(byteArrayOf(4, 5), source2.readBytes())
+
+        val occupied = folder.newFile("occupied.apk").apply { writeBytes(byteArrayOf(9)) }
+        val source3 = folder.newFile("source3.apk").apply { writeBytes(byteArrayOf(7)) }
+        assertThrows(IllegalArgumentException::class.java) { stageInspectionFile(source3, occupied) }
+        assertArrayEquals(byteArrayOf(9), occupied.readBytes())
+        assertArrayEquals(byteArrayOf(7), source3.readBytes())
+    }
+
+    @Test fun splitSpaceBudgetUsesInitialAvailableSpaceForTheWholeSet() {
+        assertTrue(guestApkTotalFits(0, 100, 300))
+        assertFalse(guestApkTotalFits(0, 100, 299))
+        assertTrue(guestApkTotalFits(100, 200, 900))
+        assertFalse(guestApkTotalFits(100, 200, 899))
+        assertTrue(guestApkTotalFits(100, 100, 600))
+        assertFalse(guestApkTotalFits(100, 100, 599))
+        assertFalse(guestApkTotalFits(APK_LIMIT, 1, Long.MAX_VALUE))
+    }
+
+    @Test fun launcherEntriesRespectExportedAliasesAndTargets() {
+        fun component(
+            name: String,
+            alias: Boolean = false,
+            target: String? = null,
+            enabled: Boolean = true,
+            exported: Boolean = true,
+            launcher: Boolean = true,
+        ) = LauncherComponent(name, alias, target, enabled, exported, launcher)
+        assertEquals(0, countLauncherEntries(emptyList()))
+        assertEquals(1, countLauncherEntries(listOf(component("a.Main"))))
+        assertEquals(0, countLauncherEntries(listOf(component("a.Main", exported = false))))
+        assertEquals(0, countLauncherEntries(listOf(component("a.Main", enabled = false))))
+        assertEquals(0, countLauncherEntries(listOf(component("a.Main", launcher = false))))
+        assertEquals(2, countLauncherEntries(listOf(component("a.Main"), component("a.Second"))))
+        assertEquals(1, countLauncherEntries(listOf(
+            component("a.Main", exported = false, launcher = false),
+            component("a.Alias", alias = true, target = "a.Main"),
+        )))
+        assertEquals(0, countLauncherEntries(listOf(
+            component("a.Main", launcher = false),
+            component("a.Alias", alias = true, target = "a.Main", exported = false),
+        )))
+        assertEquals(0, countLauncherEntries(listOf(
+            component("a.Main", launcher = false),
+            component("a.Alias", alias = true, target = "a.Missing"),
+        )))
+        assertEquals(0, countLauncherEntries(listOf(
+            component("a.Main", enabled = false, launcher = false),
+            component("a.Alias", alias = true, target = "a.Main"),
+        )))
+        assertEquals(0, countLauncherEntries(listOf(
+            component("a.Alias1", alias = true, target = "a.Main", launcher = false),
+            component("a.Alias2", alias = true, target = "a.Alias1"),
+            component("a.Main", launcher = false),
+        )))
+        assertEquals(2, countLauncherEntries(listOf(
+            component("a.Main"),
+            component("a.Alias", alias = true, target = "a.Main"),
+        )))
+    }
     private class ZeroStream(private var left: Long) : InputStream() {
         override fun read(): Int = error("Expected buffered reads")
         override fun read(bytes: ByteArray, off: Int, len: Int): Int {

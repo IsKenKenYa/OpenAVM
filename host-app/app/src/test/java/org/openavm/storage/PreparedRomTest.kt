@@ -265,7 +265,7 @@ class PreparedRomTest {
             assertArrayEquals(second + zero + first, ready.resolve("system.img").readBytes())
             assertArrayEquals(first, ready.resolve("product.img").readBytes())
             assertFalse(ready.resolve("boot.img").exists())
-            assertThrows(IllegalArgumentException::class.java) { store.prepare(source, checked) }
+            assertEquals(prepared, store.prepare(source, checked))
             assertThrows(IllegalArgumentException::class.java) { store.discard("stale") }
             assertEquals(prepared, store.current())
             store.discard(prepared.id)
@@ -475,5 +475,59 @@ class PreparedRomTest {
         assertFalse(partial.exists())
         val ok = store.prepare(original, report)
         assertEquals(ok, store.current())
+    }
+
+    @Test fun retryReusesVerifiedPreparedSlotAndKeepsOtherSlotsIsolated() {
+        val source = archive(data())
+        val saved = store.prepare(source, inspectRomPackage(source))
+        val receipt = root.resolve("ready/verified.txt").readBytes()
+        val image = root.resolve("ready/system.img").readBytes()
+        val events = mutableListOf<OtaProgress>()
+        // Quick-checked and fully checked retries both reuse the published slot.
+        assertEquals(saved, store.prepare(source, inspectRomPackage(source)) { events += it })
+        assertEquals(saved, store.prepare(source, inspectRomPackage(source) {}) { events += it })
+        assertTrue(events.isEmpty())
+        assertArrayEquals(receipt, root.resolve("ready/verified.txt").readBytes())
+        assertArrayEquals(image, root.resolve("ready/system.img").readBytes())
+        // A stale partial directory is cleaned without touching the ready slot.
+        val partial = root.resolve("partial").apply { mkdir() }
+        partial.resolve("system.img").writeBytes(first)
+        assertEquals(saved, store.prepare(source, inspectRomPackage(source)))
+        assertFalse(partial.exists())
+        // A different payload with identical partition rows is still refused.
+        val other = archive(data() + byteArrayOf(1))
+        assertThrows(IllegalArgumentException::class.java) {
+            store.prepare(other, inspectRomPackage(other))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            store.prepare(other, inspectRomPackage(other) {})
+        }
+        assertArrayEquals(receipt, root.resolve("ready/verified.txt").readBytes())
+        assertArrayEquals(image, root.resolve("ready/system.img").readBytes())
+        // The framework slot stays independent and never accepts this package.
+        val frameworkRoot = temp.root.resolve("ota-framework")
+        val framework = PreparedRomStore(frameworkRoot, framework = true) { 2L shl 30 }
+        assertNull(framework.current())
+        assertThrows(FrameworkMismatch::class.java) { framework.prepare(source, inspectRomPackage(source)) }
+        assertFalse(frameworkRoot.resolve("ready").exists())
+        assertEquals(saved, store.current())
+    }
+
+    @Test fun retryWithoutPayloadIdentityCannotReuseThePreparedSlot() {
+        val raw = temp.newFile().apply { writeBytes(data()) }
+        val quick = inspectRomPackage(raw)
+        assertNull(quick.declaredPayloadHash)
+        assertNull(quick.payloadSha256)
+        val saved = store.prepare(raw, quick)
+        // A quick retry has neither a declared nor a computed payload digest;
+        // matching target rows alone must not claim the cached slot.
+        assertThrows(IllegalArgumentException::class.java) {
+            store.prepare(raw, inspectRomPackage(raw))
+        }
+        assertEquals(saved, store.current())
+        // A full check supplies the computed payload digest and may reuse it.
+        val checked = inspectRomPackage(raw) {}
+        assertEquals(saved, store.prepare(raw, checked))
+        assertEquals(saved, store.current())
     }
 }

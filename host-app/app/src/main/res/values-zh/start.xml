@@ -65,7 +65,7 @@
     <string name="start_region">中国大陆网络检测</string>
     <string name="start_trim">清理缓存进程</string>
     <string name="start_trim_help">仅本次生效，后台应用可能重载</string>
-    <string name="start_limits">首次启动需 5 GiB。切到后台、过热或断开连接会停止运行。低帧率回退最长 120 秒。</string>
+    <string name="start_limits">首次启动需 5 GiB。系统允许前台服务时，切到后台仍保持运行；过热或断开连接会停止运行。低帧率回退最长 120 秒。</string>
 
     <string name="start_check">系统启动检查</string>
     <string name="start_check_gsi">切回 GSI 实例可运行启动检查。</string>

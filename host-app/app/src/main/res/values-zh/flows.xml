@@ -18,6 +18,9 @@
     <string name="flow_probe_start">正在探测宿主虚拟化能力</string>
     <string name="flow_probe_stopped">检查已停止</string>
     <string name="flow_vm_ended">虚拟机会话已结束</string>
+    <string name="start_session_reclaimed">后台虚拟机已被系统回收，实例数据已保留。</string>
+    <string name="notification_stop">停止</string>
+    <string name="notification_native_running">虚拟机运行中</string>
     <string name="flow_probe_gsi_error">GSI 原生接口不可用 · %1$s</string>
     <string name="flow_probe_failed">探测失败：%1$s</string>
     <string name="flow_probe_check_libs">请检查原生库加载状态</string>
@@ -41,8 +44,8 @@
     <string name="flow_segment_gsi">GSI 镜像</string>
     <string name="flow_segment_rom">卡刷包</string>
     <string name="flow_system_add">添加系统</string>
-    <string name="flow_system_ota">应用和数据与 GSI 分开保存。切到后台将停止运行。</string>
-    <string name="flow_system_gsi">仅支持 Android 17 DP11。切到后台将停止运行。</string>
+    <string name="flow_system_ota">应用和数据与 GSI 分开保存。系统允许前台服务时，切到后台仍保持运行。</string>
+    <string name="flow_system_gsi">仅支持 Android 17 DP11。系统允许前台服务时，切到后台仍保持运行。</string>
     <string name="flow_system_manage">管理系统镜像</string>
     <string name="flow_engine">引擎 %1$s</string>
     <string name="flow_microdroid_title">Microdroid 受保护虚拟机</string>

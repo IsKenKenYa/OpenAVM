@@ -9,7 +9,8 @@ import org.junit.Test
 import org.openavm.userspace.GuestOutput
 
 class PartitionAuditTest {
-    private val row = "OPENAVM_PARTITIONS_V2 partitions=5 erofs=4 entries=12001 apex=44 pending=2 api=37 policy=1 vintf=0 overlaps=7"
+    private val row = "OPENAVM_PARTITIONS_V3 partitions=5 erofs=4 entries=12001 apex=44 pending=2 api=37 policy=1 vintf=0 overlaps=7 abi=arm64-v8a build=DP11.261030.003 dups=0 art=1"
+    private val legacy = "OPENAVM_PARTITIONS_V2 partitions=5 erofs=4 entries=12001 apex=44 pending=2 api=37 policy=1 vintf=0 overlaps=7"
     private val result = GuestOutput(0, "$row\n", false, stderr = "untrusted Guest path")
 
     @Test fun budgetIsBoundedWithoutEvictionOrOverflow() {
@@ -32,11 +33,39 @@ class PartitionAuditTest {
 
     @Test fun onlyTypedFieldsAreShown() {
         val report = readAuditResult(result, 5)
-        assertEquals(PartitionAudit(5, 4, 12001, 44, 2, 37, true, false, 7), report)
+        assertEquals(
+            PartitionAudit(5, 4, 12001, 44, 2, 37, true, false, 7, "arm64-v8a", "DP11.261030.003", 0, 1),
+            report,
+        )
         assertEquals(report, readAuditResult(result.copy(output = row), 5))
         assertEquals(1, report.partitions - report.erofs)
         assertEquals(0, readAuditResult(result.copy(output = row.replace("pending=2", "pending=0")), 5).pending)
         assertFalse(result.stderr in report.toString())
+    }
+
+    @Test fun legacyReceiptKeepsUnknownAbiAndDuplicateCounts() {
+        val report = readAuditResult(result.copy(output = "$legacy\n"), 5)
+        assertEquals(PartitionAudit(5, 4, 12001, 44, 2, 37, true, false, 7), report)
+        assertNull(report.abi)
+        assertNull(report.build)
+        assertNull(report.duplicateApex)
+        assertNull(report.artContainers)
+        assertNull(readAuditResult(result.copy(output = row.replace("abi=arm64-v8a", "abi=na")), 5).abi)
+    }
+
+    @Test fun v3TokensAndDuplicateBoundsCannotBeForged() {
+        for (bad in listOf(
+            row.replace("abi=arm64-v8a", "abi=ARM64"),
+            row.replace("build=DP11.261030.003", "build=DP11 261030"),
+            row.replace("dups=0", "dups=01"),
+            row.replace("art=1", "art=-1"),
+            row.substringBefore(" abi="),
+            row.replace("dups=0 art=1", "dups=0"),
+        )) {
+            assertThrows(IllegalArgumentException::class.java) {
+                readAuditResult(result.copy(output = bad), 5)
+            }
+        }
     }
 
     @Test fun distinguishesMissingLibraryMetadataFromNoOverlaps() {

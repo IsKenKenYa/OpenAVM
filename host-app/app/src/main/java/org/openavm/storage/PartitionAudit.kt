@@ -31,12 +31,21 @@ internal fun auditLimit(available: Long): Long {
 internal data class PartitionAudit(
     val partitions: Int, val erofs: Int, val entries: Int, val apex: Int, val pending: Int, val api: Int,
     val policy: Boolean, val vintf: Boolean, val overlappingLibs: Int?,
+    val abi: String? = null, val build: String? = null,
+    val duplicateApex: Int? = null, val artContainers: Int? = null,
 )
 
-private val receipt = Regex(
+private val legacyReceipt = Regex(
     """OPENAVM_PARTITIONS_V2 partitions=([1-9]) erofs=([0-9]) entries=([1-9][0-9]{0,8}) """ +
         """apex=(0|[1-9][0-9]{0,5}) pending=(0|[1-9][0-9]{0,5}) """ +
         """api=([1-9][0-9]{0,2}) policy=([01]) vintf=([01]) overlaps=(na|0|[1-9][0-9]{0,4})""",
+)
+private val receipt = Regex(
+    """OPENAVM_PARTITIONS_V3 partitions=([1-9]) erofs=([0-9]) entries=([1-9][0-9]{0,8}) """ +
+        """apex=(0|[1-9][0-9]{0,5}) pending=(0|[1-9][0-9]{0,5}) """ +
+        """api=([1-9][0-9]{0,2}) policy=([01]) vintf=([01]) overlaps=(na|0|[1-9][0-9]{0,4}) """ +
+        """abi=(na|[a-z0-9_-]{1,32}) build=([A-Za-z0-9._+-]{1,64}) """ +
+        """dups=(0|[1-9][0-9]{0,4}) art=(0|[1-9][0-9]{0,3})""",
 )
 
 // Diagnostics can contain Guest-controlled names. Never copy stdout/stderr
@@ -45,12 +54,28 @@ internal fun readAuditResult(result: GuestOutput, expected: Int): PartitionAudit
     require(!result.timedOut && !result.pipeIncomplete) { "文件检查超时或输出不完整。" }
     require(result.exitCode == 0) { "无法完整读取系统文件，请检查镜像格式、完整性和可用空间。" }
     val invalid = "系统文件检查结果不完整，请重试。"
-    val match = requireNotNull(receipt.matchEntire(result.output.removeSuffix("\n"))) { invalid }
-    val (count, erofs, entries, apex, pending, api, policy, vintf, overlaps) = match.destructured
-    val report = PartitionAudit(
-        count.toInt(), erofs.toInt(), entries.toInt(), apex.toInt(), pending.toInt(), api.toInt(),
-        policy == "1", vintf == "1", overlaps.toIntOrNull(),
-    )
+    val output = result.output.removeSuffix("\n")
+    val current = receipt.matchEntire(output)
+    val legacy = if (current == null) legacyReceipt.matchEntire(output) else null
+    val report = when {
+        current != null -> {
+            val fields = current.groupValues
+            PartitionAudit(
+                fields[1].toInt(), fields[2].toInt(), fields[3].toInt(), fields[4].toInt(),
+                fields[5].toInt(), fields[6].toInt(), fields[7] == "1", fields[8] == "1",
+                fields[9].toIntOrNull(), fields[10].takeUnless { it == "na" }, fields[11],
+                fields[12].toInt(), fields[13].toInt(),
+            )
+        }
+        legacy != null -> {
+            val (count, erofs, entries, apex, pending, api, policy, vintf, overlaps) = legacy.destructured
+            PartitionAudit(
+                count.toInt(), erofs.toInt(), entries.toInt(), apex.toInt(), pending.toInt(), api.toInt(),
+                policy == "1", vintf == "1", overlaps.toIntOrNull(),
+            )
+        }
+        else -> throw IllegalArgumentException(invalid)
+    }
     require(report.partitions == expected && expected <= systemImages.size && report.erofs <= expected &&
         report.entries >= expected && report.pending != 1 && report.apex + report.pending <= report.entries &&
         (report.overlappingLibs == null || report.overlappingLibs == 0 ||
