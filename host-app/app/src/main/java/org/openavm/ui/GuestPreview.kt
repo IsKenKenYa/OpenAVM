@@ -72,7 +72,10 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import org.openavm.R
@@ -230,22 +233,32 @@ internal fun FullscreenButton(expand: () -> Unit) {
 
 /** Scope immersive mode to the display window. Keep the host's system gestures available. */
 @Composable
-internal fun DisplaySystemBars(window: Window?, fullscreen: Boolean) {
+internal fun DisplaySystemBars(window: Window?, fullscreen: Boolean, owner: LifecycleOwner? = null) {
     val dark = isSystemInDarkTheme()
-    DisposableEffect(window, fullscreen, dark) {
+    val lifecycleOwner = owner ?: LocalLifecycleOwner.current
+    DisposableEffect(window, fullscreen, dark, lifecycleOwner) {
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val bars = WindowInsetsCompat.Type.systemBars()
-        controller?.apply {
-            isAppearanceLightStatusBars = !dark && !fullscreen
-            isAppearanceLightNavigationBars = !dark && !fullscreen
-            if (fullscreen) {
-                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                hide(bars)
-            } else {
-                show(bars)
+        fun apply() {
+            controller?.apply {
+                isAppearanceLightStatusBars = !dark && !fullscreen
+                isAppearanceLightNavigationBars = !dark && !fullscreen
+                if (fullscreen) {
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(bars)
+                } else {
+                    show(bars)
+                }
             }
         }
+        apply()
+        // The system may reset transient bar state while the window is hidden.
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) apply()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             if (fullscreen) {
                 controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
                 controller?.show(bars)
@@ -312,7 +325,7 @@ internal fun GuestPreview(
                 }
             }
         }
-        DisplaySystemBars(window, fullscreen)
+        DisplaySystemBars(window, fullscreen, owner)
         GuestControls(installStatus, input != null, { input?.keyTap(frame.runId, it) },
             fullscreen, { fullscreen = true }, stop) {
             val context = LocalContext.current
@@ -329,7 +342,7 @@ internal fun GuestPreview(
                 ),
                 contentAlignment = Alignment.Center,
             ) {
-                if (input != null) GuestSurface(frame, input, view, rate, modeId != 0)
+                if (input != null) GuestSurface(frame, input, view, rate, modeId != 0, owner)
                 // Keep the transparent ImageView attached for touch and immediate fallback.
                 val description = stringResource(R.string.start_screen)
                 AndroidView(factory = { view }, modifier = Modifier.matchParentSize(),
@@ -359,14 +372,17 @@ internal fun GuestPreview(
 @Composable
 private fun GuestSurface(
     frame: GuestFrame, input: AppOsInput, overlay: ImageView, windowRate: Float, peak: Boolean,
+    owner: LifecycleOwner,
 ) {
     val width = frame.width
     val height = frame.height
+    val software = frame.bitmap != null
     val layer = remember(overlay) {
         SurfaceView(overlay.context).apply {
-            // Direct display can still have an EGL swap in flight between
-            // loss of visibility and ON_STOP cancelling the guest.
-            if (frame.bitmap == null) setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
+            // Keep the same Surface across brief stops and layout changes. Direct
+            // display can still have an EGL swap in flight; the software writer
+            // detaches on ON_STOP and resumes through the bitmap fallback.
+            setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
             holder.setFormat(PixelFormat.RGBA_8888)
         }
     }
@@ -380,15 +396,21 @@ private fun GuestSurface(
             if (surface === layer.holder.surface && surface.isValid) surface.setFrameRate(windowRate, compatibility)
         }
     }
-    DisposableEffect(layer, input, frame.runId, width, height) {
+    DisposableEffect(layer, input, frame.runId, width, height, owner, software) {
         val holder = layer.holder
         var binding: AutoCloseable? = null
-        fun detach() {
+        fun detach(showBitmap: Boolean = true) {
             binding?.close()
             binding = null
-            overlay.imageAlpha = 255
+            // Keeping the bitmap hidden on ON_STOP preserves the last Surface
+            // buffer until the bitmap fallback actually receives a new frame.
+            if (showBitmap) overlay.imageAlpha = 255
         }
         fun attach() {
+            if (software && !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                detach(showBitmap = false)
+                return
+            }
             val size = holder.surfaceFrame
             if (!holder.surface.isValid || size.width() != width || size.height() != height) {
                 detach()
@@ -401,10 +423,23 @@ private fun GuestSurface(
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) = attach()
             override fun surfaceDestroyed(holder: SurfaceHolder) = detach()
         }
+        // The software route closes its ImageWriter while stopped so an
+        // invisible BufferQueue cannot block the display reader or a stop.
+        val lifecycle = if (software) object : LifecycleEventObserver {
+            override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
+                when (event) {
+                    Lifecycle.Event.ON_STOP -> detach(showBitmap = false)
+                    Lifecycle.Event.ON_RESUME -> attach()
+                    else -> Unit
+                }
+            }
+        } else null
         holder.setFixedSize(width, height)
         holder.addCallback(callback)
+        lifecycle?.let { owner.lifecycle.addObserver(it) }
         if (holder.surface.isValid) attach()
         onDispose {
+            lifecycle?.let { owner.lifecycle.removeObserver(it) }
             holder.removeCallback(callback)
             detach()
         }

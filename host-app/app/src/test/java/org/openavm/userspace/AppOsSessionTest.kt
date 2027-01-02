@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.openavm.R
 import org.openavm.userspace.AppOsSession.End
 
 class AppOsSessionTest {
@@ -53,6 +54,69 @@ class AppOsSessionTest {
         assertEquals(End.THERMAL, session.check(90_000, true))
         session.disconnect()
         assertEquals(End.DISCONNECTED, session.check(91_000, false))
+    }
+
+    @Test fun briefBackgroundKeepsTheSameRunAndTokenAlive() {
+        val session = AppOsSession()
+        val token = session.token
+        assertTrue(token.isNotBlank())
+        session.streamFrame()
+        session.leavingForeground()
+        assertTrue(session.inBackground)
+        assertNull(session.check(86_400_000, false))
+        session.returningToForeground()
+        assertFalse(session.inBackground)
+        assertNull(session.check(86_400_001, false))
+        assertEquals(token, session.token)
+        session.requestStop()
+        assertEquals(End.USER, session.check(86_400_002, false))
+    }
+
+    @Test fun notificationStopOnlyAcceptsItsOwnRunToken() {
+        val session = AppOsSession(token = "run-a")
+        assertFalse(session.stopFrom("run-b"))
+        assertNull(session.check(1, false))
+        assertTrue(session.stopFrom("run-a"))
+        assertEquals(End.USER, session.check(2, false))
+        assertTrue(session.stopFrom("run-a"))
+        assertEquals(End.USER, session.check(3, false))
+    }
+
+    @Test fun returningToForegroundRevokesTheBackgroundCancellationGrace() {
+        val session = AppOsSession()
+        session.streamFrame()
+        session.leavingForeground()
+        assertTrue(session.inBackground)
+        assertTrue(session.canRememberGpu(true, null, cancelled = true))
+        session.returningToForeground()
+        assertFalse(session.inBackground)
+        assertFalse(session.canRememberGpu(true, null, cancelled = true))
+        session.leavingForeground()
+        assertTrue(session.canRememberGpu(true, null, cancelled = true))
+    }
+
+    @Test fun systemReclamationIsTerminalAndNotACleanGpuStop() {
+        val session = AppOsSession(token = "run-a")
+        session.streamFrame()
+        session.leavingForeground()
+        session.disconnect()
+        session.reclaim()
+        assertEquals(End.RECLAIMED, session.check(1, false))
+        assertFalse(session.canRememberGpu(true, End.RECLAIMED))
+        assertFalse(session.canRememberGpu(true, null, cancelled = true))
+        assertTrue(End.RECLAIMED.message.isEmpty())
+        assertEquals(R.string.flow_vm_ended, End.RECLAIMED.messageRes)
+        assertEquals("Virtual machine session ended",
+            End.RECLAIMED.localizedMessage { if (it == R.string.flow_vm_ended) "Virtual machine session ended" else "?" })
+    }
+
+    @Test fun explicitStopTakesPrecedenceOverThermalAndTransportFailures() {
+        val session = AppOsSession()
+        session.requestStop()
+        assertEquals(End.USER, session.check(1, true))
+        session.disconnect()
+        session.reclaim()
+        assertEquals(End.USER, session.check(2, true))
     }
 
     @Test fun trimIsOffUnlessExplicitlyRequestedForThisBoot() {
