@@ -5,28 +5,27 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /** Delegates TLS to the platform factory while exposing the live socket to cancellation. */
 final class WatchedTlsFactory extends SSLSocketFactory {
     private final SSLSocketFactory base;
-    private final CancelRegistry cancels;
-    private final int generation;
+    private final BooleanSupplier active;
     private final AtomicReference<Socket> tls;
 
-    WatchedTlsFactory(SSLSocketFactory base, CancelRegistry cancels, int generation,
+    WatchedTlsFactory(SSLSocketFactory base, BooleanSupplier active,
                       AtomicReference<Socket> tls) {
         this.base = base;
-        this.cancels = cancels;
-        this.generation = generation;
+        this.active = active;
         this.tls = tls;
     }
 
     private Socket watch(Socket socket) throws IOException {
         SSLSocket ssl = (SSLSocket) socket;
         tls.set(ssl);
-        if (Thread.currentThread().isInterrupted() || !cancels.current(generation)) {
+        if (Thread.currentThread().isInterrupted() || !active.getAsBoolean()) {
             try {
                 ssl.close();
             } catch (IOException ignored) {}

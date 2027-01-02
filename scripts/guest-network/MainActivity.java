@@ -36,12 +36,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLSocketFactory;
 
 /** Guest-only checks. No external inputs, redirects, raw response text or device identifiers. */
 public final class MainActivity extends Activity {
     private static final String HOST = "example.com";
     private static final int DNS = 1;
+    private static final int HTTPS = 2;
     private static final int[] LABELS = { R.string.network, R.string.dns, R.string.https,
             R.string.tcp, R.string.udp };
     private static final int SOCKET_MS = 3500;
@@ -53,7 +53,7 @@ public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Handler loopbackUi = new Handler(Looper.getMainLooper());
     private final Future<?>[] pending = new Future<?>[LABELS.length];
-    private final CancelRegistry cancels = new CancelRegistry(LABELS.length);
+    private final CancelRegistry cancels = new CancelRegistry(LABELS.length, WORKERS);
     private final TextView[] results = new TextView[LABELS.length];
     private Future<?> selecting;
     private Future<?> loopback;
@@ -105,9 +105,16 @@ public final class MainActivity extends Activity {
         return line;
     }
 
+    // The FD sample counts the entire process, so never run both suites together.
+    private void enableChecks(boolean enabled) {
+        run.setEnabled(enabled);
+        loopbackRun.setEnabled(enabled);
+    }
+
     // Pin all checks to one Guest network. Offline boots never send probes.
     private void startChecks() {
-        run.setEnabled(false);
+        if (!run.isEnabled()) return;
+        enableChecks(false);
         int current = cancels.cancelAndNext();
         for (TextView line : results) line.setText(R.string.checking);
         selecting = WORKERS.submit(() -> {
@@ -126,7 +133,7 @@ public final class MainActivity extends Activity {
                     check(0, 4000, () -> network(manager, active));
                     dns = new DnsCheck(active);
                     schedule(DNS, 6000, dns);
-                    check(2, 12000, () -> https(active, current));
+                    check(HTTPS, 12000, () -> https(active, current));
                     check(3, 8000, () -> tcp(active, current));
                     check(4, 5000, () -> udp(active, current));
                 });
@@ -143,7 +150,7 @@ public final class MainActivity extends Activity {
         selecting.cancel(true);
         selecting = null;
         for (TextView line : results) line.setText(reason);
-        run.setEnabled(true);
+        enableChecks(true);
     }
 
     private void check(int index, int limit, Callable<String> probe) {
@@ -187,7 +194,7 @@ public final class MainActivity extends Activity {
         results[index].setText(text);
         for (Future<?> task : pending) if (task != null) return;
         ui.removeCallbacksAndMessages(null);
-        run.setEnabled(true);
+        enableChecks(true);
     }
 
     @Override protected void onStop() {
@@ -202,21 +209,21 @@ public final class MainActivity extends Activity {
         }
         if (loopback != null) {
             loopbackGeneration++;
-            loopback.cancel(true);
-            loopback = null;
             LoopbackSample.Run run = loopbackRunState;
             loopbackRunState = null;
-            if (run != null) run.cancel();
+            if (run != null) run.cancel(WORKERS);
+            loopback.cancel(true);
+            loopback = null;
             loopbackUi.removeCallbacksAndMessages(null);
             loopbackResult.setText(R.string.cancelled);
-            loopbackRun.setEnabled(true);
         }
-        run.setEnabled(true);
+        enableChecks(true);
         super.onStop();
     }
 
     private void startLoopback() {
-        loopbackRun.setEnabled(false);
+        if (!loopbackRun.isEnabled()) return;
+        enableChecks(false);
         loopbackResult.setText(R.string.checking);
         final int current = ++loopbackGeneration;
         final LoopbackSample.Run run = new LoopbackSample.Run();
@@ -246,7 +253,7 @@ public final class MainActivity extends Activity {
                 loopback = null;
                 loopbackRunState = null;
                 loopbackResult.setText(result);
-                loopbackRun.setEnabled(true);
+                enableChecks(true);
             });
         });
     }
@@ -367,13 +374,16 @@ public final class MainActivity extends Activity {
                 (HttpsURLConnection) active.openConnection(new URL("https://" + HOST + "/"));
         final AtomicReference<Socket> tls = new AtomicReference<>();
         Runnable hook = () -> {
-            connection.disconnect();
-            Socket socket = tls.get();
-            if (socket != null) {
-                try { socket.close(); } catch (IOException ignored) {}
+            try {
+                Socket socket = tls.get();
+                if (socket != null) socket.close();
+            } catch (IOException ignored) {
+                // Still disconnect the HTTP request if the TLS peer already closed.
+            } finally {
+                connection.disconnect();
             }
         };
-        if (!cancels.watch(2, current, hook) || Thread.currentThread().isInterrupted()) {
+        if (!cancels.watch(HTTPS, current, hook) || Thread.currentThread().isInterrupted()) {
             connection.disconnect();
             return getString(R.string.cancelled);
         }
@@ -387,7 +397,7 @@ public final class MainActivity extends Activity {
             // OkHttp delegates TLS creation through this factory; watching the
             // live SSLSocket lets cancel close it even before a response exists.
             connection.setSSLSocketFactory(new WatchedTlsFactory(
-                    (SSLSocketFactory) SSLSocketFactory.getDefault(), cancels, current, tls));
+                    connection.getSSLSocketFactory(), () -> cancels.current(HTTPS, current), tls));
             if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
             int status = connection.getResponseCode();
             if (status != 200) return getString(R.string.title_unchecked, status);
@@ -406,7 +416,7 @@ public final class MainActivity extends Activity {
                 return getString(R.string.title_error, failure(e));
             }
         } finally {
-            cancels.unwatch(2, current, hook);
+            cancels.unwatch(HTTPS, current, hook);
             connection.disconnect();
         }
     }

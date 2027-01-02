@@ -26,7 +26,7 @@ public final class LoopbackSampleTest {
         long started = System.nanoTime();
         worker.start();
         if (!run.awaitActive(1000)) throw new AssertionError("loopback run did not open a socket");
-        run.cancel();
+        run.cancel(Runnable::run);
         worker.join(1500);
         long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         if (worker.isAlive() || elapsed >= 1500) {

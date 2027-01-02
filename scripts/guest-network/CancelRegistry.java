@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.guestnetwork;
 
+import java.util.Arrays;
+import java.util.concurrent.Executor;
+
 /** Per-generation cancellation hooks; stale workers cannot replace a newer run's hook. */
 final class CancelRegistry {
     private final Object lock = new Object();
     private final Runnable[] hooks;
+    private final boolean[] closed;
+    private final Executor cleanup;
     private int generation;
 
-    CancelRegistry(int slots) {
+    CancelRegistry(int slots, Executor cleanup) {
         hooks = new Runnable[slots];
+        closed = new boolean[slots];
+        this.cleanup = cleanup;
     }
 
     int generation() {
@@ -17,21 +24,13 @@ final class CancelRegistry {
         }
     }
 
-    boolean current(int candidate) {
+    boolean current(int index, int candidate) {
         synchronized (lock) {
-            return generation == candidate;
+            return generation == candidate && !closed[index];
         }
     }
 
-    int nextGeneration() {
-        synchronized (lock) {
-            generation++;
-            for (int i = 0; i < hooks.length; i++) hooks[i] = null;
-            return generation;
-        }
-    }
-
-    /** Advance, clear hooks, and run the previous generation's hooks outside the lock. */
+    /** Detach the old hooks before dispatching potentially blocking socket closes. */
     int cancelAndNext() {
         Runnable[] copy;
         int next;
@@ -39,15 +38,16 @@ final class CancelRegistry {
             generation++;
             next = generation;
             copy = hooks.clone();
-            for (int i = 0; i < hooks.length; i++) hooks[i] = null;
+            Arrays.fill(hooks, null);
+            Arrays.fill(closed, false);
         }
-        for (Runnable hook : copy) if (hook != null) hook.run();
+        for (Runnable hook : copy) dispatch(hook);
         return next;
     }
 
     boolean watch(int index, int current, Runnable cancel) {
         synchronized (lock) {
-            if (generation != current) return false;
+            if (generation != current || closed[index]) return false;
             hooks[index] = cancel;
             return true;
         }
@@ -62,9 +62,22 @@ final class CancelRegistry {
     void cancel(int index) {
         Runnable hook;
         synchronized (lock) {
+            closed[index] = true;
             hook = hooks[index];
             hooks[index] = null;
         }
-        if (hook != null) hook.run();
+        dispatch(hook);
+    }
+
+    private void dispatch(Runnable hook) {
+        if (hook == null) return;
+        cleanup.execute(() -> {
+            try {
+                hook.run();
+            } catch (RuntimeException ignored) {
+                // The worker also closes its resources in finally. An error during
+                // cancellation must not prevent the other sockets from closing.
+            }
+        });
     }
 }

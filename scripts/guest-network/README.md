@@ -20,7 +20,9 @@
 
 失败时显示异常类型及可用的系统错误码。超时或取消时会关闭正在阻塞的套接字或连接，未完成项显示超时或 Cancelled；返回桌面会取消本轮，上一轮结果不能覆盖新一轮。外部端点失败时，用同一台手机上的宿主应用或宿主网络环境访问同一端点作对照，不要扫描其他地址。
 
-**回环稳定性（仅本机回环）** 点「运行回环检查」后只在 `127.0.0.1` 上建立临时 TCP/UDP 端点，不访问外部网络、不扫描网络、不依赖默认网络；主检查在离线会话仍不发出请求。该检查核对服务端关闭后观察 EOF 并重新连接、TCP 读超时、UDP 读超时、关闭套接字取消阻塞读取的耗时，以及重复 12 轮后 `/proc/self/fd` 数量增量（无该目录时尝试 `/dev/fd`；都不可用时显示「不支持」）。取消或返回桌面会立即关闭当前回环套接字并等待本轮退出，下一轮在新一轮开始前完成。结果只显示通过/失败与 FD 增量，不显示原始异常。它只覆盖 Guest 应用自身的套接字生命周期，不能替代 AppOS 转发和宿主服务进程在真机上的外部端点与 FD 验证。
+**回环稳定性**　点「运行回环检查」后，应用只在 `127.0.0.1` 上建立临时 TCP/UDP 端点。离线也能检查 EOF 后重连、TCP 和 UDP 读超时、关闭套接字取消阻塞读取，以及 12 轮收发前后的文件描述符（FD）数量变化。
+
+FD 统计覆盖整个应用进程，因此回环与联网检查不能同时启动。无法枚举 `/proc/self/fd` 和 `/dev/fd` 时，仍执行 12 轮收发，只有 FD 增量显示「不支持」。收发异常会使检查失败。返回桌面会取消本轮，后台线程负责关闭连接。回环检查只覆盖 Guest 应用自身的套接字生命周期，AppOS 转发与宿主进程 FD 仍需在真机上单独验证。
 
 ## English quick check
 
@@ -28,4 +30,4 @@ Install `guest-network.apk` inside the Guest and open **AVM Network**. **Run che
 
 Record each result separately. **Connected** alone confirms only TCP connection setup. **DNS reply** requires a matching transaction ID and question. A nonzero RCODE indicates a DNS error response. A timeout may reflect upstream filtering. **HTTP 200 does not prove UDP 53, QUIC or other ports.** When an external endpoint fails, compare the same endpoint from the host on the same phone; do not scan other addresses. Leave wireless ADB intact; network switching is verified by the reviewer.
 
-**Run loopback checks** is local-only: it binds temporary endpoints on `127.0.0.1` to verify EOF and reconnect after a server close, TCP and UDP read timeouts, prompt cancellation by closing a blocked socket, and FD count stability over 12 cycles using `/proc/self/fd` (or `/dev/fd`; if neither is available it shows n/a). Cancel or leaving the app closes the current loopback sockets immediately and lets the run finish before another run starts. It makes no external requests, does not scan a network and does not need a default network; the main checks still send nothing when there is no default network. It covers only the Guest app's socket lifetime, not the AppOS forwarding service. The build runs local reply and loopback tests without contacting external services.
+**Run loopback checks** uses only `127.0.0.1` and works offline. It checks EOF and reconnect after a server close, TCP and UDP read timeouts, cancellation of a blocked read, and FD count changes over 12 cycles. The app runs one suite at a time because FD counts cover the whole process. If neither `/proc/self/fd` nor `/dev/fd` is readable, all 12 cycles still run and only the FD count is unavailable. A failed exchange fails the check. Leaving the app cancels the run and dispatches socket cleanup to background workers. Validate the AppOS forwarding service and its FD count separately on the device.

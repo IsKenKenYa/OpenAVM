@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -94,7 +95,7 @@ final class LoopbackSample {
             }
         }
 
-        void cancel() {
+        void cancel(Executor cleanup) {
             List<Closeable> copy;
             synchronized (lock) {
                 cancelled = true;
@@ -102,7 +103,9 @@ final class LoopbackSample {
                 active.clear();
                 lock.notifyAll();
             }
-            for (Closeable resource : copy) closeQuietly(resource);
+            cleanup.execute(() -> {
+                for (Closeable resource : copy) closeQuietly(resource);
+            });
         }
     }
 
@@ -121,7 +124,15 @@ final class LoopbackSample {
         if (!run.cancelled()) { try { tcpTimeout = tcpTimeout(run); } catch (Exception ignored) {} }
         if (!run.cancelled()) { try { udpTimeout = udpTimeout(run); } catch (Exception ignored) {} }
         if (!run.cancelled()) { try { cancel = cancelBlockedRead(run); } catch (Exception ignored) {} }
-        if (!run.cancelled()) { try { fdDelta = fdLeak(run); } catch (Exception ignored) {} }
+        if (!run.cancelled()) {
+            try {
+                fdDelta = fdLeak(run);
+            } catch (Exception e) {
+                // Only an unavailable FD directory is unsupported. A broken
+                // socket cycle must fail the offline fixture and the Guest run.
+                if (!run.cancelled()) throw new IllegalStateException("FD check failed", e);
+            }
+        }
         return new Result(reconnect, tcpTimeout, udpTimeout, cancel, fdDelta, run.cancelled());
     }
 
@@ -366,10 +377,9 @@ final class LoopbackSample {
                 udp.setSoTimeout(1000);
                 cycle(run, lo, tcp, udp, 2);
                 int before = fdCount();
-                if (before < 0) return FD_UNSUPPORTED;
                 cycle(run, lo, tcp, udp, 12);
                 int after = fdCount();
-                if (after < 0) return FD_UNSUPPORTED;
+                if (before < 0 || after < 0) return FD_UNSUPPORTED;
                 return after - before;
             } finally {
                 run.unregister(udp);
