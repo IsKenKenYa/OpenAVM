@@ -100,6 +100,9 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
+        // build-perf-probe.sh already strips this PIE. The host and Guest benchmarks
+        // must run identical bytes, even when AGP uses a different NDK to strip JNI.
+        variant.packaging.jniLibs.keepDebugSymbols.add("**/libopenavm_perf_probe.so")
         if (appOsBuild != null) {
             variant.packaging.jniLibs.useLegacyPackaging.set(true)
             variant.packaging.jniLibs.keepDebugSymbols.add("**/libappos*.so")
