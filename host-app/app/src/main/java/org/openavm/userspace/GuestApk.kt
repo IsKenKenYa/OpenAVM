@@ -14,8 +14,10 @@ import android.system.OsConstants
 import android.system.StructStat
 import android.util.Log
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -28,6 +30,20 @@ import kotlinx.coroutines.withContext
 import org.openavm.R
 import org.xmlpull.v1.XmlPullParser
 
+private const val MAX_APK_PARTS = 64
+private const val MAX_SPLIT_NAME = 100
+private val apkSplitName = Regex("[A-Za-z0-9_][A-Za-z0-9_.-]{0,${MAX_SPLIT_NAME - 1}}")
+
+internal fun validApkSplitName(name: String): Boolean =
+    name != "base" && ".." !in name && apkSplitName.matches(name)
+
+internal data class GuestApkPart(
+    val splitName: String? = null,
+    val size: Long = 0,
+    val sha256: String = "",
+    val token: String = "",
+)
+
 internal data class GuestApk(
     val packageName: String,
     val version: Long,
@@ -39,6 +55,8 @@ internal data class GuestApk(
     val versionName: String? = null,
     val installedVersion: Long? = null,
     val openAfterInstall: Boolean = false,
+    val splits: List<GuestApkPart> = emptyList(),
+    val launcherCount: Int? = null,
 ) {
     enum class Change { UPDATE, SAME_VERSION, DOWNGRADE }
 
@@ -49,6 +67,28 @@ internal data class GuestApk(
             else -> Change.DOWNGRADE
         }
     }
+
+    /** For a split set, size is the total and the base size is derived. */
+    val baseSize: Long get() = size - splits.sumOf { it.size }
+
+    val parts: List<GuestApkPart> get() =
+        listOf(GuestApkPart(null, baseSize, sha256, token)) + splits
+
+    val totalSize: Long get() = size
+
+    /** Single APKs keep their existing file digest; split sets get a set digest. */
+    val setDigest: String get() = if (splits.isEmpty()) sha256 else guestApkSetDigest(parts)
+}
+
+internal fun guestApkSetDigest(parts: List<GuestApkPart>): String {
+    val ordered = parts.sortedWith(
+        compareBy<GuestApkPart> { it.splitName != null }.thenBy { it.splitName ?: "" }
+    )
+    val canonical = ordered.joinToString("") { part ->
+        "${part.splitName ?: "base"} ${part.size} ${part.sha256}\n"
+    }
+    return MessageDigest.getInstance("SHA-256")
+        .digest(canonical.toByteArray(Charsets.US_ASCII)).toHexString()
 }
 
 // Plain, single-line metadata only. Never interpolate embedded bidi controls,
@@ -64,6 +104,7 @@ internal const val APK_LIMIT = APK_LIMIT_MIB * 1024L * 1024
 private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
 internal val apkName = Regex("[A-Za-z][A-Za-z0-9_]*(?:[.][A-Za-z][A-Za-z0-9_]*)+")
 private val apkToken = Regex("[0-9a-f]{32}")
+private val apkDigest = Regex("[0-9a-f]{64}")
 private val apkMode get() = OsConstants.S_IRUSR or OsConstants.S_IWUSR
 
 internal fun guestApkFileName(token: String): String {
@@ -75,13 +116,47 @@ internal fun validateGuestApkInfo(name: String, version: Long, signed: Boolean, 
     require(name.length <= 223 && apkName.matches(name)) { "APK 包名不符合要求" }
     require(version >= 0) { "无效的 APK 版本号" }
     require(signed) { "无法确认 APK 签名" }
-    require(!split) { "请选择完整的独立 APK，不支持分包安装" }
+    require(!split) { "所选 APK 依赖分包，请同时选择基础 APK 与全部分包" }
+}
+
+// Shared by ticket, installed verification and preparation so the base/split
+// invariants cannot drift between the three boundaries.
+internal fun validateGuestApkSet(parts: List<GuestApkPart>, requireTokens: Boolean = true): GuestApkPart {
+    require(parts.size in 1..MAX_APK_PARTS) { "APK 分包数量不符合要求" }
+    val bases = parts.filter { it.splitName == null }
+    require(bases.size == 1) {
+        if (bases.isEmpty()) "缺少基础 APK，请同时选择基础 APK 与分包" else "一次只能选择一个基础 APK"
+    }
+    val baseIndex = parts.indexOf(bases.single())
+    val base = parts[baseIndex]
+    require(base.size in 1..APK_LIMIT) { "APK 大小不符合要求" }
+    require(apkDigest.matches(base.sha256)) { "无效的 APK 摘要" }
+    if (requireTokens) require(apkToken.matches(base.token)) { "无效的 APK 导入标识" }
+    val names = mutableSetOf<String>()
+    var total = base.size
+    for ((index, part) in parts.withIndex()) {
+        if (index == baseIndex) continue
+        val name = requireNotNull(part.splitName) { "缺少分包名称" }
+        require(validApkSplitName(name)) { "分包名称不符合要求" }
+        require(names.add(name)) { "分包名称重复：$name" }
+        require(part.size in 1..APK_LIMIT) { "APK 大小不符合要求" }
+        require(apkDigest.matches(part.sha256)) { "无效的 APK 摘要" }
+        if (requireTokens) require(apkToken.matches(part.token)) { "无效的 APK 导入标识" }
+        require(total <= APK_LIMIT - part.size) { "APK 总大小超过上限" }
+        total += part.size
+    }
+    return base
 }
 
 // The private cache, Guest vendor staging and PackageInstaller share app storage.
 // Recheck after confirmation, when the cache copy is already accounted for.
 internal fun guestApkFits(size: Long, availableBytes: Long, cached: Boolean): Boolean =
     size in 1..APK_LIMIT && size <= availableBytes / (if (cached) 2 else 3)
+
+internal fun guestApkTotalFits(usedBytes: Long, size: Long, availableBytes: Long): Boolean {
+    if (usedBytes !in 0..APK_LIMIT || size !in 1..APK_LIMIT || usedBytes > APK_LIMIT - size) return false
+    return guestApkFits(usedBytes + size, availableBytes, cached = false)
+}
 
 internal suspend fun copyGuestApk(
     input: InputStream,
@@ -91,12 +166,29 @@ internal suspend fun copyGuestApk(
     spaceError: String? = null,
     onProgress: (Int) -> Unit = {},
     write: (ByteArray, Int) -> Unit,
+): Pair<Long, String> = copyGuestApkInternal(
+    input, declaredSize, availableBytes, 0L, sizeError, spaceError, onProgress, write,
+)
+
+private suspend fun copyGuestApkInternal(
+    input: InputStream,
+    declaredSize: Long,
+    availableBytes: Long,
+    usedBytes: Long,
+    sizeError: String?,
+    spaceError: String?,
+    onProgress: (Int) -> Unit,
+    write: (ByteArray, Int) -> Unit,
 ): Pair<Long, String> {
-    if (declaredSize != -1L && declaredSize !in 1..APK_LIMIT) throw IllegalArgumentException(sizeError)
-    if (declaredSize != -1L && !guestApkFits(declaredSize, availableBytes, cached = false)) {
+    if (declaredSize != -1L && (declaredSize !in 1..APK_LIMIT ||
+            usedBytes !in 0..APK_LIMIT || usedBytes > APK_LIMIT - declaredSize)
+    ) {
+        throw IllegalArgumentException(sizeError)
+    }
+    if (declaredSize != -1L && !guestApkTotalFits(usedBytes, declaredSize, availableBytes)) {
         throw IllegalStateException(spaceError)
     }
-    val limit = if (declaredSize == -1L) APK_LIMIT else declaredSize
+    val limit = if (declaredSize == -1L) APK_LIMIT - usedBytes else declaredSize
     val hash = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(128 * 1024)
     var size = 0L
@@ -107,8 +199,10 @@ internal suspend fun copyGuestApk(
             job.ensureActive()
             val count = input.read(buffer, 0, minOf(buffer.size.toLong(), limit - size + 1).toInt())
             if (count == -1) break
-            if (count <= 0 || count > buffer.size || count > limit - size) throw IllegalArgumentException(sizeError)
-            if (declaredSize == -1L && !guestApkFits(size + count, availableBytes, cached = false)) {
+            if (count <= 0 || count > buffer.size || count > limit - size) {
+                throw IllegalArgumentException(sizeError)
+            }
+            if (declaredSize == -1L && !guestApkTotalFits(usedBytes, size + count, availableBytes)) {
                 throw IllegalStateException(spaceError)
             }
             job.ensureActive()
@@ -125,60 +219,356 @@ internal suspend fun copyGuestApk(
             }
         }
     }
-    if (size == 0L || (declaredSize != -1L && size != declaredSize)) throw IllegalArgumentException(sizeError)
+    if (size == 0L || (declaredSize != -1L && size != declaredSize)) {
+        throw IllegalArgumentException(sizeError)
+    }
     onProgress(100)
     return size to hash.digest().toHexString()
 }
 
-// A base extracted from a split set can report no splitNames. Check the compiled
-// manifest as well, using the platform's resource parser without loading APK code.
-private fun AssetManager.requiresSplits(packageName: String): Boolean =
+internal enum class InspectionFileMove { MOVED, COPIED }
+
+// Same-directory move avoids hard links (rejected by some devices) and never
+// overwrites an existing file. If a move is unavailable, fall back to a copy
+// while leaving the original cache file untouched.
+internal fun stageInspectionFile(
+    source: File,
+    destination: File,
+    move: (File, File) -> Unit = { from, to -> Files.move(from.toPath(), to.toPath()) },
+    copy: (File, File) -> Unit = { from, to -> Files.copy(from.toPath(), to.toPath()) },
+): InspectionFileMove {
+    require(!Files.exists(destination.toPath(), NOFOLLOW_LINKS)) { "检查暂存路径已存在" }
+    return try {
+        move(source, destination)
+        InspectionFileMove.MOVED
+    } catch (_: IOException) {
+        copy(source, destination)
+        InspectionFileMove.COPIED
+    }
+}
+
+internal fun restoreInspectionFile(original: File, staged: File, mode: InspectionFileMove) {
+    if (mode == InspectionFileMove.MOVED) {
+        if (Files.exists(staged.toPath(), NOFOLLOW_LINKS)) {
+            Files.move(staged.toPath(), original.toPath())
+        }
+    } else {
+        Files.deleteIfExists(staged.toPath())
+    }
+}
+
+internal data class LauncherComponent(
+    val name: String,
+    val isAlias: Boolean = false,
+    val target: String? = null,
+    val enabled: Boolean = true,
+    val exported: Boolean = true,
+    val hasLauncherFilter: Boolean = false,
+)
+
+internal fun countLauncherEntries(components: List<LauncherComponent>): Int {
+    val enabledActivities = components.filter { !it.isAlias && it.enabled }.map { it.name }.toSet()
+    return components.count { component ->
+        if (!component.enabled || !component.exported || !component.hasLauncherFilter) {
+            return@count false
+        }
+        if (!component.isAlias) return@count true
+        val target = component.target ?: return@count false
+        target in enabledActivities
+    }
+}
+
+private data class ApkManifest(
+    val packageName: String,
+    val splitName: String?,
+    val configForSplit: String?,
+    val usesSplits: List<String>,
+    val requiredSplitTypes: String?,
+    val isFeatureSplit: Boolean,
+    val isSplitRequired: Boolean,
+    val launcherEntries: Int,
+) {
+    val requiresSplits: Boolean get() =
+        splitName != null || !configForSplit.isNullOrEmpty() || !requiredSplitTypes.isNullOrEmpty() ||
+            isFeatureSplit || isSplitRequired || usesSplits.isNotEmpty()
+}
+
+private fun AssetManager.inspectManifest(expectedPackage: String): ApkManifest =
     openXmlResourceParser("AndroidManifest.xml").use { xml ->
-        while (xml.eventType != XmlPullParser.START_TAG && xml.eventType != XmlPullParser.END_DOCUMENT) xml.next()
-        require(xml.eventType == XmlPullParser.START_TAG && xml.name == "manifest" &&
-            xml.getAttributeValue(null, "package") == packageName) { "APK 清单与包信息不符" }
-        if (!xml.getAttributeValue(null, "split").isNullOrEmpty() ||
-            !xml.getAttributeValue(null, "configForSplit").isNullOrEmpty() ||
-            !xml.getAttributeValue(ANDROID_NS, "requiredSplitTypes").isNullOrEmpty() ||
-            xml.getAttributeBooleanValue(ANDROID_NS, "isFeatureSplit", false) ||
-            xml.getAttributeBooleanValue(ANDROID_NS, "isSplitRequired", false)
-        ) return@use true
-        while (xml.next() != XmlPullParser.END_DOCUMENT) {
-            if (xml.eventType == XmlPullParser.START_TAG && xml.depth == 2 && xml.name == "uses-split") {
-                return@use true
+        var seenManifest = false
+        var packageName = ""
+        var splitName: String? = null
+        var configForSplit: String? = null
+        var requiredSplitTypes: String? = null
+        var isFeatureSplit = false
+        var isSplitRequired = false
+        var applicationEnabled = true
+        var activityEnabled = true
+        var activityExported = true
+        var activityHasLauncher = false
+        var activityName = ""
+        var activityTarget: String? = null
+        var filterMain = false
+        var filterLauncher = false
+        val usesSplits = mutableListOf<String>()
+        val components = mutableListOf<LauncherComponent>()
+        fun componentName(raw: String?): String {
+            val value = raw.orEmpty()
+            return when {
+                value.isEmpty() -> ""
+                value.startsWith(".") -> packageName + value
+                else -> value
             }
         }
-        false
+        while (true) {
+            val event = xml.next()
+            if (event == XmlPullParser.END_DOCUMENT) break
+            if (event == XmlPullParser.START_TAG) {
+                when {
+                    xml.depth == 1 && xml.name == "manifest" -> {
+                        packageName = xml.getAttributeValue(null, "package").orEmpty()
+                        splitName = xml.getAttributeValue(null, "split")?.takeIf { it.isNotEmpty() }
+                        configForSplit = (xml.getAttributeValue(null, "configForSplit")
+                            ?: xml.getAttributeValue(ANDROID_NS, "configForSplit"))?.takeIf { it.isNotEmpty() }
+                        requiredSplitTypes = (xml.getAttributeValue(ANDROID_NS, "requiredSplitTypes")
+                            ?: xml.getAttributeValue(null, "requiredSplitTypes"))?.takeIf { it.isNotEmpty() }
+                        isFeatureSplit = xml.getAttributeBooleanValue(ANDROID_NS, "isFeatureSplit", false)
+                        isSplitRequired = xml.getAttributeBooleanValue(ANDROID_NS, "isSplitRequired", false)
+                        require(packageName == expectedPackage) { "APK 清单与包信息不符" }
+                        seenManifest = true
+                    }
+                    xml.depth == 2 && xml.name == "application" -> {
+                        applicationEnabled = xml.getAttributeBooleanValue(ANDROID_NS, "enabled", true)
+                    }
+                    xml.depth == 2 && xml.name == "uses-split" -> {
+                        xml.getAttributeValue(ANDROID_NS, "name")?.takeIf { it.isNotEmpty() }?.let { usesSplits += it }
+                    }
+                    xml.depth == 3 && (xml.name == "activity" || xml.name == "activity-alias") -> {
+                        activityName = componentName(xml.getAttributeValue(ANDROID_NS, "name"))
+                        activityTarget = if (xml.name == "activity-alias") {
+                            componentName(xml.getAttributeValue(ANDROID_NS, "targetActivity"))
+                                .takeIf { it.isNotEmpty() }
+                        } else null
+                        activityEnabled = applicationEnabled &&
+                            xml.getAttributeBooleanValue(ANDROID_NS, "enabled", true)
+                        activityExported = xml.getAttributeBooleanValue(ANDROID_NS, "exported", true)
+                        activityHasLauncher = false
+                    }
+                    xml.depth == 4 && xml.name == "intent-filter" -> {
+                        filterMain = false
+                        filterLauncher = false
+                    }
+                    xml.depth == 5 && xml.name == "action" -> {
+                        if (xml.getAttributeValue(ANDROID_NS, "name") == "android.intent.action.MAIN") {
+                            filterMain = true
+                        }
+                    }
+                    xml.depth == 5 && xml.name == "category" -> {
+                        if (xml.getAttributeValue(ANDROID_NS, "name") == "android.intent.category.LAUNCHER") {
+                            filterLauncher = true
+                        }
+                    }
+                }
+            } else if (event == XmlPullParser.END_TAG) {
+                if (xml.depth == 4 && xml.name == "intent-filter") {
+                    if (filterMain && filterLauncher) activityHasLauncher = true
+                } else if (xml.depth == 3 && (xml.name == "activity" || xml.name == "activity-alias")) {
+                    if (activityName.isNotEmpty()) {
+                        components += LauncherComponent(
+                            name = activityName,
+                            isAlias = xml.name == "activity-alias",
+                            target = activityTarget,
+                            enabled = activityEnabled,
+                            exported = activityExported,
+                            hasLauncherFilter = activityHasLauncher,
+                        )
+                    }
+                }
+            }
+        }
+        require(seenManifest) { "APK 清单缺少 manifest 节点" }
+        ApkManifest(packageName, splitName, configForSplit, usesSplits, requiredSplitTypes,
+            isFeatureSplit, isSplitRequired, countLauncherEntries(components))
     }
 
-private fun PackageManager.inspectGuestApk(file: File): Pair<PackageInfo, String?> {
-    val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-    val info = requireNotNull(getPackageArchiveInfo(file.path, flags)) { "APK 无效、不完整或签名检查失败" }
-    val app = requireNotNull(info.applicationInfo) { "APK 缺少应用信息" }
-    val signers = info.signingInfo?.apkContentsSigners
-    validateGuestApkInfo(
-        info.packageName, info.longVersionCode,
-        signed = !signers.isNullOrEmpty() && signers.all { it.toByteArray().isNotEmpty() },
-        split = !info.splitNames.isNullOrEmpty() || !app.splitNames.isNullOrEmpty() ||
-            !app.splitSourceDirs.isNullOrEmpty() || !app.splitPublicSourceDirs.isNullOrEmpty(),
-    )
-    app.sourceDir = file.path
-    app.publicSourceDir = file.path
-    val resources = getResourcesForApplication(app)
-    require(!resources.assets.requiresSplits(info.packageName)) {
-        "所选 APK 依赖其他分包，请选择完整的独立 APK"
-    }
-    // Use the archive's resources, never a same-named host application's label.
-    val label = app.nonLocalizedLabel?.toString() ?: app.labelRes.takeIf { it != 0 }?.let {
+private data class InspectedApk(
+    val info: PackageInfo,
+    val manifest: ApkManifest,
+    val signers: List<String>,
+)
+
+private data class CopiedApk(
+    val token: String,
+    val file: File,
+    val size: Long,
+    val sha256: String,
+    val stat: StructStat,
+)
+
+private data class InspectedPart(val copied: CopiedApk, val apk: InspectedApk)
+
+private data class InspectedSet(
+    val base: InspectedPart,
+    val splits: List<InspectedPart>,
+    val label: String?,
+    val launcherCount: Int,
+)
+
+private fun Context.inspectGuestApks(copied: List<CopiedApk>): InspectedSet {
+    val cache = cacheDir
+    check(cache.canonicalFile == dataDir.canonicalFile.resolve("cache") &&
+        Os.lstat(cache.path).let { OsConstants.S_ISDIR(it.st_mode) && it.st_uid == Process.myUid() })
+    val dir = cache.resolve("openavm-inspect-" + UUID.randomUUID().toString().replace("-", ""))
+    val staged = mutableListOf<Triple<File, File, InspectionFileMove>>()
+    try {
+        Os.mkdir(dir.path, OsConstants.S_IRWXU)
+        val linkByPath = mutableMapOf<String, CopiedApk>()
+        copied.forEachIndexed { index, part ->
+            val link = dir.resolve("$index-${part.token}.apk")
+            val mode = stageInspectionFile(part.file, link)
+            staged += Triple(part.file, link, mode)
+            linkByPath[link.canonicalPath] = part
+        }
+        val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+        val info = packageManager.getPackageArchiveInfo(dir.path, flags)
+            ?: throw IllegalArgumentException(
+                packageManager.archiveSetError(staged.map { it.second.path }, flags),
+            )
+        val app = requireNotNull(info.applicationInfo) { "APK 缺少应用信息" }
+        val signers = info.signingInfo?.apkContentsSigners
+        require(!signers.isNullOrEmpty() && signers.all { it.toByteArray().isNotEmpty() }) {
+            "无法确认 APK 签名"
+        }
+        val fingerprints = signers.map { signature ->
+            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).toHexString()
+        }.sorted()
+        val basePath = File(app.sourceDir).canonicalPath
+        val splitPaths = app.splitSourceDirs?.map { File(it).canonicalPath }.orEmpty()
+        val splitNames = info.splitNames?.toList().orEmpty()
+        require(splitNames.size == splitPaths.size) { "APK 分包清单不一致" }
+        val baseCopied = linkByPath[basePath] ?: throw IllegalArgumentException("APK 清单与所选文件不符")
+        app.sourceDir = basePath
+        app.publicSourceDir = basePath
+        app.splitSourceDirs = splitPaths.toTypedArray()
+        app.splitPublicSourceDirs = splitPaths.toTypedArray()
+        val baseResources = try {
+            packageManager.getResourcesForApplication(app)
+        } catch (problem: Exception) {
+            throw IllegalArgumentException("无法读取 APK 清单", problem)
+        }
+        val baseManifest = baseResources.assets.inspectManifest(info.packageName)
+        require(baseManifest.splitName == null) { "缺少基础 APK，请同时选择基础 APK 与全部分包" }
+        val base = InspectedPart(baseCopied, InspectedApk(info, baseManifest, fingerprints))
+        val splits = splitNames.indices.map { index ->
+            val path = splitPaths[index]
+            val part = linkByPath[path] ?: throw IllegalArgumentException("APK 清单与所选文件不符")
+            val splitApp = android.content.pm.ApplicationInfo().apply {
+                packageName = info.packageName
+                sourceDir = path
+                publicSourceDir = path
+                uid = -1
+            }
+            val manifest = try {
+                val resources = packageManager.getResourcesForApplication(splitApp)
+                val parsed = resources.assets.inspectManifest(info.packageName)
+                require(parsed.splitName == splitNames[index]) { "分包清单名称不一致" }
+                parsed
+            } catch (problem: IllegalArgumentException) {
+                throw problem
+            } catch (_: Exception) {
+                // ABI-only/config splits can lack a resource table. The cluster parser
+                // already supplied their split names; PackageInstaller revalidates them.
+                ApkManifest(info.packageName, splitNames[index], null, emptyList(), null, false, false, 0)
+            }
+            InspectedPart(part, InspectedApk(info, manifest, emptyList()))
+        }
+        require(splits.size + 1 == copied.size) { "APK 清单与所选文件不符" }
+        val label = app.nonLocalizedLabel?.toString() ?: app.labelRes.takeIf { it != 0 }?.let {
+            try {
+                baseResources.getString(it)
+            } catch (_: Resources.NotFoundException) {
+                null
+            }
+        }
+        val launcherCount = (listOf(base) + splits).sumOf { it.apk.manifest.launcherEntries }
+        return InspectedSet(
+            base = base,
+            splits = splits,
+            label = apkDisplayText(label)?.takeUnless { it == info.packageName },
+            launcherCount = launcherCount,
+        )
+    } finally {
+        staged.forEach { (original, link, mode) ->
+            try {
+                restoreInspectionFile(original, link, mode)
+            } catch (_: Exception) {
+            }
+        }
         try {
-            resources.getString(it)
-        } catch (_: Resources.NotFoundException) {
-            null
+            Files.deleteIfExists(dir.toPath())
+        } catch (_: Exception) {
         }
     }
-    // The user decides whether to trust the source. Guest PackageInstaller
-    // still performs its own signing, compatibility and update checks.
-    return info to apkDisplayText(label)?.takeUnless { it == info.packageName }
+}
+
+private fun PackageManager.archiveSetError(paths: List<String>, flags: PackageManager.PackageInfoFlags): String {
+    val bases = paths.count { getPackageArchiveInfo(it, flags) != null }
+    return when {
+        bases == 0 -> "缺少基础 APK，请同时选择基础 APK 与全部分包"
+        bases > 1 -> "一次只能选择一个基础 APK"
+        else -> "APK 集合无效：包名、版本或签名不一致，或分包重复/损坏"
+    }
+}
+
+// `getPackageArchiveInfo` on the inspection directory returns only the base
+// signingInfo, but its GET_SIGNING_CERTIFICATES path verifies the base and every
+// split code path together (AOSP ParsingPackageUtils.getSigningDetails) and
+// returns null on mismatch. Comparing per-part fingerprints here would be a
+// tautology, so only the base signingInfo is required; Guest PackageInstaller
+// performs the final signature check when the session commits.
+private fun validateInspectedSet(parts: List<InspectedPart>): Pair<InspectedPart, List<InspectedPart>> {
+    require(parts.size in 1..MAX_APK_PARTS) { "APK 分包数量不符合要求" }
+    require(parts.sumOf { it.copied.size } <= APK_LIMIT) { "APK 总大小超过上限" }
+    val bases = parts.filter {
+        it.apk.manifest.splitName == null && it.apk.manifest.configForSplit == null &&
+            !it.apk.manifest.isFeatureSplit
+    }
+    require(bases.size == 1) {
+        if (bases.isEmpty()) "缺少基础 APK，请同时选择基础 APK 与全部分包" else "一次只能选择一个基础 APK"
+    }
+    val base = bases.single()
+    val splits = parts.filter { it !== base }
+    val baseManifest = base.apk.manifest
+    validateGuestApkInfo(
+        base.apk.info.packageName, base.apk.info.longVersionCode,
+        signed = base.apk.signers.isNotEmpty(),
+        split = splits.isEmpty() && baseManifest.requiresSplits,
+    )
+    val names = mutableSetOf<String>()
+    for (part in splits) {
+        val manifest = part.apk.manifest
+        val name = requireNotNull(manifest.splitName) { "分包缺少名称" }
+        require(validApkSplitName(name)) { "分包名称不符合要求" }
+        require(names.add(name)) { "分包名称重复：$name" }
+        validateGuestApkInfo(
+            part.apk.info.packageName, part.apk.info.longVersionCode,
+            signed = base.apk.signers.isNotEmpty(), split = false,
+        )
+        require(part.apk.info.packageName == base.apk.info.packageName) { "分包与基础 APK 的包名不一致" }
+        require(part.apk.info.longVersionCode == base.apk.info.longVersionCode) { "分包与基础 APK 的版本不一致" }
+    }
+    fun checkReferences(manifest: ApkManifest) {
+        for (dependency in manifest.usesSplits) {
+            require(dependency in names) { "缺少依赖的分包：$dependency" }
+        }
+        val parent = manifest.configForSplit
+        if (!parent.isNullOrEmpty()) {
+            require(parent in names) { "缺少父分包：$parent" }
+        }
+    }
+    checkReferences(baseManifest)
+    splits.forEach { checkReferences(it.apk.manifest) }
+    return base to splits
 }
 
 private fun Context.installedVersion(source: AppOsSource, packageName: String): Long? = try {
@@ -224,67 +614,123 @@ private fun removeGuestApk(file: File, created: StructStat? = null) {
 /** Only call for the URI returned by the user's OpenDocument selection. */
 internal suspend fun prepareGuestApk(
     context: Context, uri: Uri, source: AppOsSource, onProgress: (Int) -> Unit,
+): GuestApk = prepareGuestApks(context, listOf(uri), source, onProgress)
+
+/** Multi-document entry for a base APK plus its splits, in any selection order. */
+internal suspend fun prepareGuestApk(
+    context: Context, uris: List<Uri>, source: AppOsSource, onProgress: (Int) -> Unit,
+): GuestApk = prepareGuestApks(context, uris, source, onProgress)
+
+private suspend fun prepareGuestApks(
+    context: Context, uris: List<Uri>, source: AppOsSource, onProgress: (Int) -> Unit,
 ): GuestApk {
-    require(uri.scheme == "content" && !uri.authority.isNullOrBlank()) { "请从系统文件选择器选择 APK" }
-    var created: Pair<String, StructStat>? = null
+    require(uris.isNotEmpty()) { "请选择 APK" }
+    require(uris.size <= MAX_APK_PARTS) { "APK 分包数量超过上限" }
+    uris.forEach { uri ->
+        require(uri.scheme == "content" && !uri.authority.isNullOrBlank()) { "请从系统文件选择器选择 APK" }
+    }
+    val created = mutableListOf<Pair<String, StructStat>>()
     try {
         return withContext(Dispatchers.IO) {
-            val token = UUID.randomUUID().toString().replace("-", "")
-            val file = context.guestApkFile(token)
-            val descriptor = requireNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r")) { "无法读取所选 APK" }
-            val (size, sha256) = descriptor.use { inputFile ->
-                // A SAF provider can also return a pipe or an unlinked temporary file.
-                val sourceStat = Os.fstat(inputFile.fileDescriptor)
-                require(!OsConstants.S_ISLNK(sourceStat.st_mode) &&
-                    (!OsConstants.S_ISREG(sourceStat.st_mode) || sourceStat.st_nlink <= 1L)) {
-                    "不支持链接的 APK 文件"
+            val copied = mutableListOf<CopiedApk>()
+            // Keep the pre-copy free space as the baseline for the whole set so
+            // cumulative parts are not charged against a shrinking denominator.
+            val initialAvailableBytes = context.cacheDir.usableSpace
+            var usedBytes = 0L
+            for ((index, uri) in uris.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val token = UUID.randomUUID().toString().replace("-", "")
+                val file = context.guestApkFile(token)
+                val descriptor = requireNotNull(context.contentResolver.openAssetFileDescriptor(uri, "r")) {
+                    "无法读取所选 APK"
                 }
-                val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or
-                    OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
-                val fd = Os.open(file.path, flags, apkMode)
-                try {
-                    val stat = Os.fstat(fd)
-                    created = token to stat
-                    check(stat.privateApk())
-                    val copied = inputFile.createInputStream().use { input ->
-                        copyGuestApk(
-                            input, inputFile.length, context.cacheDir.usableSpace,
-                            context.getString(R.string.guest_apk_invalid_size, APK_LIMIT_MIB),
-                            context.getString(R.string.guest_apk_no_space),
-                            onProgress,
-                        ) { bytes, count ->
-                            var offset = 0
-                            while (offset < count) {
-                                val n = Os.write(fd, bytes, offset, count - offset)
-                                check(n > 0) { "无法写入 APK 缓存" }
-                                offset += n
+                val (size, sha256) = descriptor.use { inputFile ->
+                    // A SAF provider can also return a pipe or an unlinked temporary file.
+                    val sourceStat = Os.fstat(inputFile.fileDescriptor)
+                    require(!OsConstants.S_ISLNK(sourceStat.st_mode) &&
+                        (!OsConstants.S_ISREG(sourceStat.st_mode) || sourceStat.st_nlink <= 1L)) {
+                        "不支持链接的 APK 文件"
+                    }
+                    val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or
+                        OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
+                    val fd = Os.open(file.path, flags, apkMode)
+                    try {
+                        val stat = Os.fstat(fd)
+                        created += token to stat
+                        check(stat.privateApk())
+                        val copiedResult = inputFile.createInputStream().use { input ->
+                            copyGuestApkInternal(
+                                input, inputFile.length, initialAvailableBytes, usedBytes,
+                                context.getString(R.string.guest_apk_invalid_size, APK_LIMIT_MIB),
+                                context.getString(R.string.guest_apk_no_space),
+                                onProgress = { percent ->
+                                    if (uris.size == 1) {
+                                        onProgress(percent)
+                                    } else {
+                                        val mapped = if (index == uris.lastIndex && percent == 100) 100
+                                        else ((index * 100 + percent) / uris.size).coerceIn(0, 99)
+                                        onProgress(mapped)
+                                    }
+                                },
+                            ) { bytes, count ->
+                                var offset = 0
+                                while (offset < count) {
+                                    val n = Os.write(fd, bytes, offset, count - offset)
+                                    check(n > 0) { "无法写入 APK 缓存" }
+                                    offset += n
+                                }
                             }
                         }
+                        Os.fsync(fd)
+                        copiedResult
+                    } finally {
+                        Os.close(fd)
                     }
-                    Os.fsync(fd)
-                    copied
-                } finally {
-                    Os.close(fd)
                 }
+                usedBytes += size
+                copied += CopiedApk(token, file, size, sha256, created.last().second)
             }
-            fun verifyFile() {
-                val stat = Os.lstat(file.path)
-                check(stat.privateApk() && stat.st_size == size && stat.sameFile(checkNotNull(created).second)) {
+            fun verifyFile(part: CopiedApk) {
+                val stat = Os.lstat(part.file.path)
+                check(stat.privateApk() && stat.st_size == part.size && stat.sameFile(part.stat)) {
                     "APK 缓存文件已变化"
                 }
             }
             currentCoroutineContext().ensureActive()
-            verifyFile()
-            val (info, label) = context.packageManager.inspectGuestApk(file)
+            copied.forEach(::verifyFile)
+            val inspectedSet = context.inspectGuestApks(copied)
             currentCoroutineContext().ensureActive()
-            val installed = context.installedVersion(source, info.packageName)
-            verifyFile()
-            GuestApk(info.packageName, info.longVersionCode, size, sha256, token, source, label,
-                apkDisplayText(info.versionName), installed)
+            val inspected = listOf(inspectedSet.base) + inspectedSet.splits
+            val (base, splits) = validateInspectedSet(inspected)
+            val installed = context.installedVersion(source, base.apk.info.packageName)
+            copied.forEach(::verifyFile)
+            val label = inspectedSet.label
+            val splitParts = splits.map { part ->
+                GuestApkPart(
+                    splitName = part.apk.manifest.splitName,
+                    size = part.copied.size,
+                    sha256 = part.copied.sha256,
+                    token = part.copied.token,
+                )
+            }.sortedBy { it.splitName }
+            val launcherCount = inspectedSet.launcherCount
+            GuestApk(
+                packageName = base.apk.info.packageName,
+                version = base.apk.info.longVersionCode,
+                size = usedBytes,
+                sha256 = base.copied.sha256,
+                token = base.copied.token,
+                source = source,
+                label = label,
+                versionName = apkDisplayText(base.apk.info.versionName),
+                installedVersion = installed,
+                splits = splitParts,
+                launcherCount = launcherCount,
+            )
         }
     } catch (failure: Throwable) {
         // Also cover cancellation while dispatching a completed copy back to the UI.
-        created?.let { (token, stat) ->
+        for ((token, stat) in created) {
             try {
                 withContext(NonCancellable + Dispatchers.IO) { removeGuestApk(context.guestApkFile(token), stat) }
             } catch (cleanup: Exception) {
@@ -296,4 +742,14 @@ internal suspend fun prepareGuestApk(
 }
 
 internal suspend fun discardGuestApk(context: Context, apk: GuestApk) =
-    withContext(NonCancellable + Dispatchers.IO) { removeGuestApk(context.guestApkFile(apk.token)) }
+    withContext(NonCancellable + Dispatchers.IO) {
+        var first: Throwable? = null
+        for (part in apk.parts) {
+            try {
+                removeGuestApk(context.guestApkFile(part.token))
+            } catch (failure: Throwable) {
+                if (first == null) first = failure else first.addSuppressed(failure)
+            }
+        }
+        first?.let { throw it }
+    }

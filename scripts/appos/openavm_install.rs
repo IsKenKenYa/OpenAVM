@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 const INSTALLED: &str = "/dev/openavm-install-ok";
 const REJECTED: &str = "/dev/openavm-install-error";
 const NO_LAUNCH: &str = "/dev/openavm-install-no-launch";
+const FOREGROUND: &str = "/dev/openavm-install-foreground";
 
 fn errno(e: io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EIO)
@@ -42,42 +43,43 @@ fn open_private(path: &str, max: u64) -> Result<(fs::File, fs::Metadata), i32> {
 }
 
 struct Staged {
-    path: String,
-    inode: fs::Metadata,
+    files: Vec<(String, fs::Metadata)>,
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| m.dev() == self.inode.dev() && m.ino() == self.inode.ino())
-        {
-            if let Err(e) = fs::remove_file(&self.path) {
-                eprintln!("appos-kernel: install cleanup errno={}", errno(e));
+        for (path, inode) in &self.files {
+            if fs::symlink_metadata(path)
+                .is_ok_and(|m| m.dev() == inode.dev() && m.ino() == inode.ino())
+            {
+                if let Err(e) = fs::remove_file(path) {
+                    eprintln!("appos-kernel: install cleanup errno={}", errno(e));
+                }
             }
         }
     }
 }
 
-fn stage_file(dir: &str, apk: &request::Package<'_>) -> Result<Staged, i32> {
-    let source = format!("cache/openavm-import-{}.apk", apk.token);
+fn stage_file(dir: &str, part: &request::Part<'_>, index: usize) -> Result<Staged, i32> {
+    let source = format!("cache/openavm-import-{}.apk", part.token);
     let (file, meta) = open_private(&source, request::LIMIT)?;
-    if meta.len() != apk.size {
+    if meta.len() != part.size {
         return Err(libc::EINVAL);
     }
-    let path = format!("{dir}/etc/openavm-install.apk");
+    let path = format!("{dir}/etc/openavm-install-{index}.apk");
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
         .map_err(errno)?;
+    let inode = out.metadata().map_err(errno)?;
     let staged = Staged {
-        path: path.clone(),
-        inode: out.metadata().map_err(errno)?,
+        files: vec![(path.clone(), inode)],
     };
     let mut bytes = [0; 32 * 1024];
     let mut hash = Sha256::new();
-    let mut input = file.take(apk.size + 1);
+    let mut input = file.take(part.size + 1);
     let mut copied = 0;
     loop {
         let len = input.read(&mut bytes).map_err(errno)?;
@@ -88,7 +90,7 @@ fn stage_file(dir: &str, apk: &request::Package<'_>) -> Result<Staged, i32> {
         hash.update(&bytes[..len]);
         out.write_all(&bytes[..len]).map_err(errno)?;
     }
-    if copied != apk.size || format!("{:x}", hash.finalize()) != apk.digest {
+    if copied != part.size || format!("{:x}", hash.finalize()) != part.digest {
         return Err(libc::EBADMSG);
     }
     drop(out);
@@ -97,8 +99,42 @@ fn stage_file(dir: &str, apk: &request::Package<'_>) -> Result<Staged, i32> {
     Ok(staged)
 }
 
+fn stage_files(dir: &str, apk: &request::Package<'_>) -> Result<Vec<Staged>, i32> {
+    let mut staged = Vec::with_capacity(apk.parts.len() + 1);
+    let mut list = String::new();
+    for (index, part) in apk.parts.iter().enumerate() {
+        let one = stage_file(dir, part, index)?;
+        let name = match part.name {
+            Some(name) => format!("split_{name}.apk"),
+            None => "base.apk".to_owned(),
+        };
+        list.push_str(&format!(
+            "{name} /vendor/etc/openavm-install-{index}.apk {}\n",
+            part.size
+        ));
+        staged.push(one);
+    }
+    let path = format!("{dir}/etc/openavm-install.list");
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(errno)?;
+    let inode = out.metadata().map_err(errno)?;
+    let list_staged = Staged {
+        files: vec![(path.clone(), inode)],
+    };
+    out.write_all(list.as_bytes()).map_err(errno)?;
+    drop(out);
+    meta_set(&path, [libc::S_IFREG | 0o400, 2000, 2000, 0])?;
+    label(&path, "vendor_configs_file")?;
+    staged.push(list_staged);
+    Ok(staged)
+}
+
 struct Session {
-    output: Mutex<Option<(fs::File, Staged)>>,
+    output: Arc<Mutex<Option<(fs::File, Vec<Staged>)>>>,
     command: Vec<u8>,
     deadline: Instant,
 }
@@ -173,7 +209,7 @@ pub(super) fn stage(storage: &Storage, dir: &str, id: &str) -> Result<(), i32> {
         .read_to_string(&mut text)
         .map_err(errno)?;
     let apk = request::parse(&text).ok_or(libc::EINVAL)?;
-    let staged = stage_file(dir, &apk)?;
+    let staged = stage_files(dir, &apk)?;
     let command = apk.command();
     put(
         dir,
@@ -200,14 +236,17 @@ service openavm-install {command}
         .mode(0o600)
         .open(format!("{prefix}.result"))
         .map_err(errno)?;
+    let output = Arc::new(Mutex::new(Some((output, staged))));
+    let deadline = Instant::now() + Duration::from_secs(120);
     let session = Arc::new(Session {
-        output: Mutex::new(Some((output, staged))),
+        output,
         command: request::cmdline(&command),
-        deadline: Instant::now() + Duration::from_secs(120),
+        deadline,
     });
     for (path, receipt, minor, ino) in [
         (INSTALLED, b'1', 20, 0x3d020),
         (REJECTED, b'0', 21, 0x3d021),
+        (FOREGROUND, b'F', 24, 0x3d024),
         (NO_LAUNCH, b'N', 23, 0x3d023),
     ] {
         let attrs = NodeAttrs {
@@ -238,6 +277,16 @@ service openavm-install {command}
         format!("{dir}/etc/init/openavm-install.rc"),
     )
     .map_err(errno)?;
+    let cleanup = Arc::clone(&session.output);
+    let wait = deadline.saturating_duration_since(Instant::now());
+    // If the service never opens a receipt (for example init times out), drop
+    // the staged files and result handle at the same deadline as the endpoint.
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        if let Ok(mut slot) = cleanup.lock() {
+            drop(slot.take());
+        }
+    });
     eprintln!("appos-kernel: install verified");
     Ok(())
 }

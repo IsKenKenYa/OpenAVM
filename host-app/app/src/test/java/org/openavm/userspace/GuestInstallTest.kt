@@ -3,6 +3,7 @@ package org.openavm.userspace
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuestInstallTest {
@@ -53,6 +54,76 @@ class GuestInstallTest {
         assertEquals(GuestInstallStatus.MISMATCH, guestInstallVerdict('N'.code) { false })
     }
 
+
+    @Test fun splitTicketBindsBaseAndEverySplitInNameOrder() {
+        val baseToken = "0".repeat(32)
+        val abiToken = "1".repeat(32)
+        val densityToken = "2".repeat(32)
+        val abi = GuestApkPart("config.arm64_v8a", 40, "a".repeat(64), abiToken)
+        val density = GuestApkPart("config.xxhdpi", 60, "b".repeat(64), densityToken)
+        val multi = GuestApk("org.example.test", 42, 200, "c".repeat(64), baseToken, AppOsSource.Gsi,
+            splits = listOf(density, abi))
+        val header = "set $baseToken 100 ${multi.sha256} ${guestApkSetDigest(multi.parts)} 2"
+        val expected = listOf(
+            header,
+            "config.arm64_v8a $abiToken 40 ${abi.sha256}",
+            "config.xxhdpi $densityToken 60 ${density.sha256}",
+        ).joinToString("\n")
+        assertEquals(expected, guestInstallTicket(multi).toString(Charsets.US_ASCII))
+        val withOpen = listOf(
+            header + " open=org.example.test",
+            "config.arm64_v8a $abiToken 40 ${abi.sha256}",
+            "config.xxhdpi $densityToken 60 ${density.sha256}",
+        ).joinToString("\n")
+        assertEquals(withOpen, guestInstallTicket(multi.copy(openAfterInstall = true)).toString(Charsets.US_ASCII))
+    }
+
+    @Test fun splitTicketsRejectInvalidSetsAndStayBounded() {
+        val abi = GuestApkPart("config.arm64_v8a", 40, "a".repeat(64), "1".repeat(32))
+        val multi = GuestApk("org.example.test", 42, 200, "c".repeat(64), "0".repeat(32), AppOsSource.Gsi,
+            splits = listOf(abi))
+        val bad = listOf(
+            multi.copy(splits = listOf(abi, abi.copy(token = "2".repeat(32)))),
+            multi.copy(splits = listOf(abi.copy(splitName = "base"))),
+            multi.copy(splits = listOf(abi.copy(splitName = "bad/name"))),
+            multi.copy(splits = listOf(abi.copy(token = "../x"))),
+            multi.copy(splits = listOf(abi.copy(sha256 = "g".repeat(64)))),
+            multi.copy(size = 40),
+            multi.copy(size = APK_LIMIT + 1),
+            multi.copy(openAfterInstall = true, packageName = "bad;\n"),
+        )
+        bad.forEachIndexed { index, apk ->
+            assertThrows("case $index", IllegalArgumentException::class.java) { guestInstallTicket(apk) }
+        }
+        val maxSplits = (0 until 63).map { i ->
+            val name = "%03d".format(i) + "x".repeat(97)
+            GuestApkPart(name, 1, "a".repeat(64), "%032x".format(i + 1))
+        }
+        val largest = GuestApk("org.example.test", 42, 64, "c".repeat(64), "0".repeat(32), AppOsSource.Gsi,
+            splits = maxSplits)
+        val ticket = guestInstallTicket(largest)
+        assertTrue(ticket.size in 1..(16 * 1024))
+        assertThrows(IllegalArgumentException::class.java) {
+            guestInstallTicket(largest.copy(splits = maxSplits + GuestApkPart("extra", 1, "a".repeat(64), "f".repeat(32))))
+        }
+    }
+
+    @Test fun verdictSeparatesInstallSuccessFromForegroundEvidence() {
+        assertEquals(GuestInstallStatus.OPEN_REQUESTED,
+            guestInstallVerdict('F'.code, openAfterInstall = true) { true })
+        assertEquals(GuestInstallStatus.MISMATCH,
+            guestInstallVerdict('F'.code, openAfterInstall = true) { false })
+        assertEquals(GuestInstallStatus.OPEN_FAILED,
+            guestInstallVerdict('N'.code, openAfterInstall = true) { true })
+        assertEquals(GuestInstallStatus.MISMATCH,
+            guestInstallVerdict('N'.code, openAfterInstall = true) { false })
+        assertEquals(GuestInstallStatus.OPEN_FAILED,
+            guestInstallVerdict('1'.code, openAfterInstall = true) { true })
+        assertEquals(GuestInstallStatus.VERIFIED,
+            guestInstallVerdict('F'.code, openAfterInstall = false) { true })
+        assertEquals(GuestInstallStatus.REJECTED,
+            guestInstallVerdict('0'.code, openAfterInstall = true) { error("unexpected lookup") })
+    }
     @Test fun diagnosticRecordsAreAllowlisted() {
         val log = """
             appos-kernel: install verified

@@ -9,8 +9,11 @@
     <string name="apk_downgrade">从版本号 %1$s 降级，Android 可能拒绝安装。</string>
     <string name="apk_source_warning">虚拟机隔离尚在测试，请仅安装来源可信的 APK。</string>
     <string name="apk_open_after_install">安装后打开</string>
-    <string name="start_open_requested">已安装 · 请求打开应用</string>
-    <string name="start_open_failed">已安装 · 无法打开应用</string>
+    <string name="apk_split_count">包含 %1$d 个分包</string>
+    <string name="apk_no_launcher">此应用没有桌面入口，安装后需在系统内另行打开。</string>
+    <string name="apk_multiple_launchers">此应用有多个桌面入口，请安装后从桌面选择打开。</string>
+    <string name="start_open_requested">已安装 · 已确认前台打开</string>
+    <string name="start_open_failed">已安装 · 未能确认前台打开</string>
     <string name="apk_show_digest">查看 SHA-256</string>
     <string name="apk_hide_digest">收起 SHA-256</string>
     <string name="apk_copy_digest">复制 SHA-256</string>

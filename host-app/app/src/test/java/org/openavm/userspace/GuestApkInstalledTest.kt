@@ -143,6 +143,59 @@ class GuestApkInstalledTest {
         for (hash in listOf("", digest.dropLast(1), digest + "0", "g".repeat(64))) assertFalse(verify(hash = hash))
     }
 
+
+    private fun sha256(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).toHexString()
+
+    @Test
+    fun verifiesTheExactBaseAndSplitSet() {
+        val splitBytes = ByteArray(4096) { (it * 7).toByte() }
+        val splitFile = install.resolve("split_config.arm64_v8a.apk")
+        splitFile.writeBytes(splitBytes)
+        val split = GuestApkPart("config.arm64_v8a", splitBytes.size.toLong(), sha256(splitBytes), "".padEnd(32, '1'))
+        assertTrue(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest, listOf(split)))
+        assertTrue(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest,
+            listOf(split.copy(sha256 = split.sha256.uppercase()))))
+        // The installed directory must not contain extra splits that were not selected.
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest))
+        // A split selected but absent on disk is a mismatch.
+        splitFile.delete()
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest, listOf(split)))
+        assertTrue(verify())
+        splitFile.writeBytes(splitBytes)
+        // Wrong bytes, wrong size, or an unexpected split file fail verification.
+        splitFile.writeBytes(splitBytes.copyOf().apply { this[lastIndex] = 42 })
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest, listOf(split)))
+        splitFile.writeBytes(splitBytes)
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest,
+            listOf(split.copy(size = split.size + 1))))
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest,
+            listOf(split.copy(sha256 = "0".repeat(64)))))
+        install.resolve("split_extra.apk").writeBytes(splitBytes)
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest, listOf(split)))
+        // Invalid or duplicate split metadata is rejected before touching the tree.
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest,
+            listOf(split, split.copy(token = "2".repeat(32)))))
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest,
+            listOf(split.copy(splitName = "bad/name"))))
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest,
+            listOf(GuestApkPart(null, 1, "a".repeat(64), ""))))
+        assertFalse(verifyGuestApkInstalled(root, name, APK_LIMIT, digest,
+            listOf(GuestApkPart("config.x", 1, "a".repeat(64), ""))))
+    }
+
+    @Test
+    fun refusesSymlinkSplits() {
+        val splitFile = install.resolve("split_config.arm64_v8a.apk")
+        val split = GuestApkPart("config.arm64_v8a", bytes.size.toLong(), digest, "".padEnd(32, '1'))
+        try {
+            Files.createSymbolicLink(splitFile.toPath(), base.toPath())
+        } catch (error: FileSystemException) {
+            if (File.separatorChar == '\\') println("Skipping symlink checks on Windows: " + error.reason)
+            assumeTrue("Windows 当前账户无法创建符号链接", File.separatorChar == '/')
+            throw error
+        }
+        assertFalse(verifyGuestApkInstalled(root, name, bytes.size.toLong(), digest, listOf(split)))
+    }
     @Test
     fun refusesSymlinksAtEveryDirectoryAndFile() {
         for (file in listOf(rw, root, system, list, app, group, install, base)) {
