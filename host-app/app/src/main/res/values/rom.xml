@@ -26,6 +26,12 @@
     <string name="rom_storage_error">One or more saved systems could not be read. Check storage and retry.</string>
     <string name="rom_retry">Reload partitions</string>
     <string name="rom_saved">OTA · %1$s</string>
+    <string name="rom_use_saved">Use saved</string>
+    <string name="rom_saved_declared">The declared hashes match saved partitions. The selected package is still unchecked.</string>
+    <string name="rom_saved_verified">The payload matches the saved partitions. No extraction needed.</string>
+    <string name="rom_audit_saved">Check saved files</string>
+    <string name="rom_verify_selected">Verify selected package</string>
+    <string name="rom_verify_before_reuse">The partitions match. Verify the payload to identify the system without extracting it.</string>
     <string name="rom_pinned">Android 17 DP11</string>
     <string name="rom_dp11_segment">DP11</string>
     <string name="rom_framework_segment">CP2A</string>
@@ -105,6 +111,9 @@
     <string name="rom_audit_apex_duplicate">%1$d duplicate APEX module names. Check which module can be active.</string>
     <string name="rom_audit_art_pair">%1$d ART containers found. Only a verified configuration selects one.</string>
     <string name="rom_audit_art_unknown">ART containers could not be checked.</string>
+    <string name="rom_audit_art_missing">No ART runtime found.</string>
+    <string name="rom_audit_legacy">This older report has no ABI, build ID or ART and duplicate module counts.</string>
+    <string name="rom_audit_expected_overlap">The original CP2A images share %1$d libraries. The runtime uses the system ART.</string>
     <string name="rom_audit_libs_overlap">Multiple APEX modules provide %1$d libraries. Check which modules are active.</string>
     <string name="rom_audit_libs_unknown">APEX library providers could not be checked</string>
     <string name="rom_audit_abi_unsupported">ARM64 (arm64-v8a) is required. Found %1$s.</string>
@@ -114,7 +123,7 @@
     <string name="rom_audit_missing">Missing</string>
     <string name="rom_audit_policy">SELinux policy</string>
     <string name="rom_audit_vintf">Framework VINTF</string>
-    <string name="rom_audit_disclaimer">Package digest, embedded-certificate consistency and vendor identity are recorded separately. Vendor identity is not authenticated.</string>
+    <string name="rom_audit_disclaimer">This check does not verify the vendor or confirm that the system can start.</string>
     <string name="rom_done">Done</string>
     <string name="rom_report_all">Partition list</string>
 </resources>

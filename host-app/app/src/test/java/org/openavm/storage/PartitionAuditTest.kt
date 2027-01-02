@@ -58,7 +58,9 @@ class PartitionAuditTest {
             row.replace("abi=arm64-v8a", "abi=ARM64"),
             row.replace("build=DP11.261030.003", "build=DP11 261030"),
             row.replace("dups=0", "dups=01"),
+            row.replace("dups=0", "dups=46"),
             row.replace("art=1", "art=-1"),
+            row.replace("art=1", "art=47"),
             row.substringBefore(" abi="),
             row.replace("dups=0 art=1", "dups=0"),
         )) {

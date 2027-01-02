@@ -33,7 +33,9 @@ internal data class PartitionAudit(
     val policy: Boolean, val vintf: Boolean, val overlappingLibs: Int?,
     val abi: String? = null, val build: String? = null,
     val duplicateApex: Int? = null, val artContainers: Int? = null,
-)
+) {
+    val legacy get() = build == null && duplicateApex == null && artContainers == null
+}
 
 private val legacyReceipt = Regex(
     """OPENAVM_PARTITIONS_V2 partitions=([1-9]) erofs=([0-9]) entries=([1-9][0-9]{0,8}) """ +
@@ -76,8 +78,11 @@ internal fun readAuditResult(result: GuestOutput, expected: Int): PartitionAudit
         }
         else -> throw IllegalArgumentException(invalid)
     }
+    val containers = report.apex + report.pending
     require(report.partitions == expected && expected <= systemImages.size && report.erofs <= expected &&
-        report.entries >= expected && report.pending != 1 && report.apex + report.pending <= report.entries &&
+        report.entries >= expected && report.pending != 1 && containers <= report.entries &&
+        (report.artContainers == null || report.artContainers <= containers) &&
+        (report.duplicateApex == null || report.duplicateApex == 0 || report.duplicateApex < containers) &&
         (report.overlappingLibs == null || report.overlappingLibs == 0 ||
             (report.overlappingLibs <= 65535 && report.apex >= 2))) { invalid }
     return report

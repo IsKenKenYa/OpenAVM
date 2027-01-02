@@ -21,6 +21,7 @@ internal enum class RomIssue(val blocking: Boolean) {
     EMPTY_SYSTEM(true),
     MISSING_REQUIRED_PARTITION(true),
     INCOMPLETE_FRAMEWORK(true),
+    NEEDS_PAYLOAD_CHECK(true),
     UNVERIFIED_PROFILE(true),
     NEEDS_FILE_CHECK(false),
     ABI_UNKNOWN(true),
@@ -28,6 +29,7 @@ internal enum class RomIssue(val blocking: Boolean) {
     API_UNSUPPORTED(true),
     BUILD_MISMATCH(true),
     ART_UNKNOWN(true),
+    MISSING_ART(true),
     APEX_UNKNOWN(true),
     DUPLICATE_ART(true),
     DUPLICATE_APEX(true),
@@ -82,12 +84,13 @@ internal val RomPackageReport.trust: RomTrust
         },
     )
 
-// CP2A audit mode keeps both ART containers and reports their shared libraries.
-// Its verified framework profile selects the system ART before expansion, so
-// only that known pair is expected rather than an actionable duplicate.
-private fun expectedFrameworkArt(target: RomTarget, audit: PartitionAudit): Boolean =
-    target == RomTarget.FRAMEWORK_CP2A &&
-        audit.artContainers == 2 && audit.overlappingLibs == 7
+// The pinned six-image audit sees 43 APEX. The 39-module boot store is a
+// different view. A V2 match explains the overlap but cannot prove an ART count.
+private fun expectedFrameworkOverlap(target: RomTarget, audit: PartitionAudit): Boolean =
+    target == RomTarget.FRAMEWORK_CP2A && audit.api == 37 &&
+        audit.partitions == systemImages.size && audit.erofs == audit.partitions &&
+        audit.apex == 43 && audit.pending == 0 && audit.overlappingLibs == 7 &&
+        (audit.legacy || (audit.build == FRAMEWORK_BUILD && audit.artContainers == 2 && audit.duplicateApex == 0))
 
 internal fun auditFindings(target: RomTarget, audit: PartitionAudit): List<RomIssue> {
     val issues = mutableListOf<RomIssue>()
@@ -106,15 +109,16 @@ internal fun auditFindings(target: RomTarget, audit: PartitionAudit): List<RomIs
         }
         RomTarget.UNVERIFIED -> if (audit.api !in 35..37) issues += RomIssue.API_UNSUPPORTED
     }
-    val duplicates = audit.duplicateApex ?: 0
-    if (duplicates > 0) issues += RomIssue.DUPLICATE_APEX
-    val expectedArt = expectedFrameworkArt(target, audit)
+    val duplicates = audit.duplicateApex
+    if (duplicates != null && duplicates > 0) issues += RomIssue.DUPLICATE_APEX
+    val expectedOverlap = expectedFrameworkOverlap(target, audit)
     val art = audit.artContainers
     if (art == null) issues += RomIssue.ART_UNKNOWN
-    if (art != null && art > 1 && !expectedArt) issues += RomIssue.DUPLICATE_ART
+    if (art == 0) issues += RomIssue.MISSING_ART
+    if (art != null && art > 1 && !expectedOverlap) issues += RomIssue.DUPLICATE_ART
     val overlap = audit.overlappingLibs
-    if (overlap == null) issues += RomIssue.APEX_UNKNOWN
-    if (overlap != null && overlap > 0 && !expectedArt) issues += RomIssue.APEX_OVERLAP
+    if (overlap == null || duplicates == null) issues += RomIssue.APEX_UNKNOWN
+    if (overlap != null && overlap > 0 && !expectedOverlap) issues += RomIssue.APEX_OVERLAP
     if (audit.pending > 0) issues += RomIssue.PENDING_APEX
     if (!audit.policy) issues += RomIssue.MISSING_POLICY
     if (!audit.vintf) issues += RomIssue.MISSING_VINTF
@@ -126,28 +130,39 @@ internal fun preflightRom(
     audit: PartitionAudit? = null,
     availableBytes: Long? = null,
     temporary: Boolean = false,
+    saved: PreparedRom? = null,
 ): RomPreflight {
     val target = report.target
     val issues = mutableListOf<RomIssue>()
     when (report.type) {
-        RomPackageType.INCREMENTAL -> issues += RomIssue.INCREMENTAL_NEEDS_BASE
+        RomPackageType.INCREMENTAL -> issues += if (report.canAuditIndependently) {
+            RomIssue.PARTIAL_UPDATE
+        } else {
+            RomIssue.INCREMENTAL_NEEDS_BASE
+        }
         RomPackageType.PARTIAL -> issues += RomIssue.PARTIAL_UPDATE
         RomPackageType.MISSING_SYSTEM -> issues += RomIssue.MISSING_SYSTEM
         RomPackageType.EMPTY_SYSTEM -> issues += RomIssue.EMPTY_SYSTEM
         RomPackageType.FULL_CANDIDATE -> Unit
     }
-    val frameworkLike = target == RomTarget.FRAMEWORK_CP2A || report.build == FRAMEWORK_BUILD
-    val required = if (frameworkLike) systemImages else listOf("system")
-    val missing = required.filter { it !in report.manifest.partitions }
+    val required = if (report.frameworkHint) systemImages else listOf("system")
+    val missing = required.filter { it !in report.manifest.extraction.partitions }
     if (missing.isNotEmpty()) issues += RomIssue.MISSING_REQUIRED_PARTITION
+    // A raw payload can name every partition without declaring its own
+    // digest. Read it once before choosing a slot or proposing a second copy.
+    val needsPayload = report.fullSystemCandidate && report.canAuditIndependently &&
+        report.payloadSha256 == null && report.declaredPayloadHash == null &&
+        (report.hasFrameworkTargets || saved?.matchesTargets(report.manifest.extraction) == true)
+    if (needsPayload) issues += RomIssue.NEEDS_PAYLOAD_CHECK
     if (target == RomTarget.UNVERIFIED) {
-        if (report.build == FRAMEWORK_BUILD) issues += RomIssue.INCOMPLETE_FRAMEWORK
+        if (report.frameworkHint && !needsPayload) issues += RomIssue.INCOMPLETE_FRAMEWORK
         issues += RomIssue.UNVERIFIED_PROFILE
     }
-    val extracts = report.fullSystemCandidate || report.canAuditIndependently
+    val extracts = !needsPayload && (report.fullSystemCandidate || report.canAuditIndependently)
     val requiredBytes = when {
         !extracts -> null
         temporary -> report.manifest.extraction.auditRequiredBytes()
+        saved?.matchesReceipt(report) == true -> 0L
         report.fullSystemCandidate -> report.manifest.extraction.requiredBytes
         else -> report.manifest.extraction.auditRequiredBytes()
     }

@@ -445,6 +445,9 @@ class PreparedRomTest {
         val checked = inspectRomPackage(file)
         assertFalse(checked.fullSystemCandidate)
         assertTrue(checked.canAuditIndependently)
+        val issues = preflightRom(checked).issues
+        assertTrue(RomIssue.PARTIAL_UPDATE in issues)
+        assertFalse(RomIssue.INCREMENTAL_NEEDS_BASE in issues)
         val auditor = PreparedRomStore(root) { 4L shl 30 }
         assertThrows(IllegalArgumentException::class.java) { auditor.prepare(file, checked) }
         val digest = auditor.auditDocument(checked, {}, { it(file) }) { staged, _ ->
@@ -513,12 +516,43 @@ class PreparedRomTest {
         assertEquals(saved, store.current())
     }
 
+    @Test fun matchingSavedImagesDoesNotVerifyThePickedDocumentOrRequireAnotherExtraction() {
+        val source = archive(data())
+        val preview = inspectRomPackage(source)
+        val saved = store.prepare(source, preview)
+        val restored = requireNotNull(store.current())
+        assertTrue(restored.matchesReceipt(preview))
+        val reuse = preflightRom(preview, availableBytes = 0, saved = restored)
+        assertEquals(0L, reuse.requiredBytes)
+        assertFalse(RomIssue.INSUFFICIENT_SPACE in reuse.blockers)
+        assertEquals(RomDigest.UNCHECKED, reuse.trust.payloadDigest)
+        assertFalse(reuse.preparationPassed)
+        val explicitScan = preflightRom(preview, availableBytes = 0, temporary = true, saved = restored)
+        assertEquals(preview.manifest.extraction.auditRequiredBytes(), explicitScan.requiredBytes)
+        assertTrue(RomIssue.INSUFFICIENT_SPACE in explicitScan.blockers)
+
+        val verified = inspectRomPackage(source) {}
+        assertTrue(restored.matchesReceipt(verified))
+        assertEquals(RomDigest.MATCHED, preflightRom(verified, saved = restored).trust.payloadDigest)
+        assertFalse(restored.matchesReceipt(verified.copy(payloadSha256 = "0".repeat(64))))
+        assertFalse(restored.matchesReceipt(verified.copy(declaredPayloadHash = "wrong")))
+        assertFalse(restored.matchesReceipt(verified.copy(incremental = true)))
+        val changed = verified.manifest.extraction.copy(targetRows = verified.manifest.extraction.targetRows.reversed())
+        assertFalse(restored.matchesReceipt(verified.copy(manifest = verified.manifest.copy(extraction = changed))))
+        assertEquals(saved, store.current())
+    }
+
     @Test fun retryWithoutPayloadIdentityCannotReuseThePreparedSlot() {
         val raw = temp.newFile().apply { writeBytes(data()) }
         val quick = inspectRomPackage(raw)
         assertNull(quick.declaredPayloadHash)
         assertNull(quick.payloadSha256)
         val saved = store.prepare(raw, quick)
+        assertFalse(saved.matchesReceipt(quick))
+        val retry = preflightRom(quick, availableBytes = 0, temporary = true, saved = saved)
+        assertTrue(RomIssue.NEEDS_PAYLOAD_CHECK in retry.blockers)
+        assertFalse(RomIssue.INSUFFICIENT_SPACE in retry.blockers)
+        assertNull(retry.requiredBytes)
         // A quick retry has neither a declared nor a computed payload digest;
         // matching target rows alone must not claim the cached slot.
         assertThrows(IllegalArgumentException::class.java) {
@@ -527,6 +561,8 @@ class PreparedRomTest {
         assertEquals(saved, store.current())
         // A full check supplies the computed payload digest and may reuse it.
         val checked = inspectRomPackage(raw) {}
+        assertTrue(saved.matchesReceipt(checked))
+        assertEquals(0L, preflightRom(checked, saved = saved).requiredBytes)
         assertEquals(saved, store.prepare(raw, checked))
         assertEquals(saved, store.current())
     }

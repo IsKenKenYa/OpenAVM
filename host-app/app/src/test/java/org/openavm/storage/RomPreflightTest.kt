@@ -87,8 +87,16 @@ class RomPreflightTest {
             declaredPayloadHash = frameworkFileHash,
         )
         assertEquals(RomTarget.FRAMEWORK_CP2A, report.target)
+        val raw = report.copy(declaredPayloadHash = null)
+        val quick = preflightRom(raw, availableBytes = 0)
+        assertEquals(RomTarget.UNVERIFIED, quick.target)
+        assertTrue(RomIssue.NEEDS_PAYLOAD_CHECK in quick.blockers)
+        assertFalse(RomIssue.INCOMPLETE_FRAMEWORK in quick.issues)
+        assertFalse(RomIssue.INSUFFICIENT_SPACE in quick.issues)
+        assertEquals(RomTarget.FRAMEWORK_CP2A, raw.copy(payloadSha256 = frameworkReceipt.first()).target)
+        assertEquals(RomTarget.UNVERIFIED, raw.copy(payloadSha256 = "0".repeat(64)).target)
         // Post-dedupe CP2A audit mode: two ART containers and seven shared libs.
-        val audit = PartitionAudit(6, 6, 20219, 39, 0, 37, true, true, 7, "arm64-v8a", FRAMEWORK_BUILD, 0, 2)
+        val audit = PartitionAudit(6, 6, 20219, 43, 0, 37, true, true, 7, "arm64-v8a", FRAMEWORK_BUILD, 0, 2)
         val preflight = preflightRom(report, audit)
         assertTrue(preflight.issues.isEmpty())
         assertTrue(preflight.preparationPassed)
@@ -104,6 +112,18 @@ class RomPreflightTest {
         assertTrue(RomIssue.APEX_OVERLAP in auditFindings(RomTarget.DP11, pair))
         assertFalse(RomIssue.DUPLICATE_ART in auditFindings(RomTarget.FRAMEWORK_CP2A, pair))
         assertFalse(RomIssue.APEX_OVERLAP in auditFindings(RomTarget.FRAMEWORK_CP2A, pair))
+        assertTrue(RomIssue.APEX_OVERLAP in auditFindings(RomTarget.FRAMEWORK_CP2A, pair.copy(apex = 39)))
+        assertTrue(RomIssue.APEX_OVERLAP in auditFindings(RomTarget.FRAMEWORK_CP2A, pair.copy(build = "OTHER")))
+        // A V2 audit of the same six images reports the seven overlaps but
+        // cannot confirm a count, ABI, build ID or duplicate-module status.
+        val legacy = PartitionAudit(6, 6, 20219, 43, 0, 37, true, true, 7)
+        val old = preflightRom(report, legacy)
+        assertFalse(old.preparationPassed)
+        assertFalse(RomIssue.APEX_OVERLAP in old.issues)
+        assertTrue(RomIssue.ART_UNKNOWN in old.blockers)
+        assertTrue(RomIssue.APEX_UNKNOWN in old.blockers)
+        assertTrue(RomIssue.ABI_UNKNOWN in old.blockers)
+        assertTrue(RomIssue.APEX_OVERLAP in preflightRom(report, legacy.copy(overlappingLibs = 8)).blockers)
     }
 
     @Test fun incrementalPartialMissingAndEmptyPackagesHaveActionableBlockers() {
@@ -128,8 +148,7 @@ class RomPreflightTest {
                 partitions = systemImages.dropLast(1),
                 targetRows = frameworkReceipt.drop(1).dropLast(1),
             ),
-            build = FRAMEWORK_BUILD,
-            declaredPayloadHash = frameworkFileHash,
+            build = "vendor-incremental",
         )
         assertEquals(RomTarget.UNVERIFIED, incomplete.target)
         val preflight = preflightRom(incomplete)
@@ -137,6 +156,8 @@ class RomPreflightTest {
         assertTrue(RomIssue.MISSING_REQUIRED_PARTITION in preflight.blockers)
         assertTrue(RomIssue.UNVERIFIED_PROFILE in preflight.blockers)
         assertEquals(listOf("mi_ext"), preflight.missingPartitions)
+        val unrelated = report(manifest(targetRows = emptyList()), build = FRAMEWORK_BUILD)
+        assertFalse(RomIssue.INCOMPLETE_FRAMEWORK in preflightRom(unrelated).issues)
     }
 
     @Test fun auditFindingsSeparateAbiVersionDuplicateArtAndOverlap() {
@@ -147,6 +168,7 @@ class RomPreflightTest {
         assertTrue(RomIssue.BUILD_MISMATCH in auditFindings(RomTarget.DP11, base.copy(api = 36)))
         assertTrue(RomIssue.DUPLICATE_APEX in auditFindings(RomTarget.DP11, base.copy(duplicateApex = 1)))
         assertTrue(RomIssue.DUPLICATE_ART in auditFindings(RomTarget.DP11, base.copy(artContainers = 2)))
+        assertTrue(RomIssue.MISSING_ART in auditFindings(RomTarget.DP11, base.copy(artContainers = 0)))
         assertTrue(RomIssue.APEX_OVERLAP in auditFindings(RomTarget.DP11, base.copy(overlappingLibs = 7)))
         assertTrue(RomIssue.PENDING_APEX in auditFindings(RomTarget.DP11, base.copy(pending = 2)))
         val report = report()

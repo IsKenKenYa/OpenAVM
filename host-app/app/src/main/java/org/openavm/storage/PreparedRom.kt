@@ -24,8 +24,27 @@ internal data class PreparedRom(
     val headers: List<PartitionHeader> = emptyList(),
     val payloadSha256: String? = null,
     val pinnedFramework: Boolean = false,
+    private val targetRows: List<String> = emptyList(),
 ) {
     val bootable get() = pinnedDp11 || pinnedFramework
+
+    fun matchesTargets(selection: OtaExtraction) =
+        selection.requiredBytes != null && selection.bytes == bytes && selection.partitions == partitions &&
+            targetRows.size == partitions.size && selection.targetRows == targetRows
+
+    // This identifies the saved instance only. A declared hash is never
+    // evidence that we have verified the selected document or its signature.
+    fun matchesReceipt(report: RomPackageReport): Boolean {
+        val payload = payloadSha256 ?: return false
+        if (!report.fullSystemCandidate || !report.canAuditIndependently ||
+            pinnedFramework != report.frameworkCandidate || !matchesTargets(report.manifest.extraction)
+        ) return false
+        val computed = report.payloadSha256
+        val declared = report.declaredPayloadHash
+        if (computed == null && declared == null) return false
+        return (computed == null || computed == payload) &&
+            (declared == null || declared == Base64.getEncoder().encodeToString(payload.hexToByteArray()))
+    }
 }
 
 internal data class PartitionHeader(val name: String, val bytes: Long, val format: String)
@@ -72,6 +91,12 @@ internal val frameworkReceipt = listOf(
 private val frameworkFileHash = Base64.getEncoder().encodeToString(frameworkReceipt.first().hexToByteArray())
 private val frameworkTargets = frameworkReceipt.drop(1)
 
+// post-build-incremental is a vendor version, not ro.build.id. Only use
+// pinned payload or system rows to suggest which missing partitions matter.
+internal val RomPackageReport.frameworkHint: Boolean
+    get() = declaredPayloadHash == frameworkFileHash || payloadSha256 == frameworkReceipt.first() ||
+        frameworkTargets.first() in manifest.extraction.targetRows
+
 internal fun isPinnedFramework(payload: String, partitionRows: List<String>): Boolean =
     payload == frameworkReceipt.first() && partitionRows == frameworkTargets
 
@@ -81,9 +106,11 @@ internal val RomPackageReport.dp11Candidate: Boolean
     get() = fullSystemCandidate && manifest.extraction.partitions == listOf("system") &&
         isPinnedDp11(manifest.extraction.targetRows)
 
+internal val RomPackageReport.hasFrameworkTargets: Boolean
+    get() = manifest.extraction.partitions == systemImages && manifest.extraction.targetRows == frameworkTargets
+
 internal val RomPackageReport.frameworkCandidate: Boolean
-    get() = fullSystemCandidate && canAuditIndependently &&
-        manifest.extraction.partitions == systemImages && manifest.extraction.targetRows == frameworkTargets &&
+    get() = fullSystemCandidate && canAuditIndependently && hasFrameworkTargets &&
         (declaredPayloadHash != null || payloadSha256 != null) &&
         (declaredPayloadHash == null || declaredPayloadHash == frameworkFileHash) &&
         (payloadSha256 == null || payloadSha256 == frameworkReceipt.first())
@@ -207,7 +234,7 @@ internal class PreparedRomStore(
         if (framework && !isPinnedFramework(rows[1], partitions)) throw FrameworkMismatch()
         return PreparedRom(
             id, total, names, pinnedDp11 = !framework && isPinnedDp11(partitions),
-            payloadSha256 = rows[1], pinnedFramework = framework,
+            payloadSha256 = rows[1], pinnedFramework = framework, targetRows = partitions,
         )
     }
 
@@ -237,27 +264,8 @@ internal class PreparedRomStore(
         if (Files.notExists(ready.toPath(), NOFOLLOW_LINKS)) return null
         if (framework != checked.frameworkCandidate) throw FrameworkMismatch()
         val saved = readReady() ?: return null
-        if (matchesVerifiedReceipt(saved, checked)) return saved
+        if (saved.matchesReceipt(checked)) return saved
         throw IllegalArgumentException("已保留一组分区，请先确认移除")
-    }
-
-    // Bind reuse to the verified partition rows and, when known, the payload
-    // digest. A quick-checked retry still reuses only images whose row hashes
-    // match the manifest; an unverified different package is refused above.
-    private fun matchesVerifiedReceipt(saved: PreparedRom, checked: RomPackageReport): Boolean {
-        if (saved.partitions != checked.manifest.extraction.partitions) return false
-        if (ready.resolve(receipt).readLines().drop(2) != checked.manifest.extraction.targetRows) return false
-        val savedPayload = saved.payloadSha256 ?: return false
-        val computed = checked.payloadSha256
-        val declared = checked.declaredPayloadHash
-        // Target rows alone cannot bind a quick-checked package with no
-        // declared payload digest. Require at least one payload identity.
-        if (computed == null && declared == null) return false
-        if (computed != null && computed != savedPayload) return false
-        if (declared != null && Base64.getEncoder().encodeToString(savedPayload.hexToByteArray()) != declared) {
-            return false
-        }
-        return true
     }
 
     // Keep both locks across the interruptible SAF read and the native scan.
