@@ -334,14 +334,67 @@ class AppOsDisplayTest {
         writer.releaseUnless("A")
         assertFalse(queues.single().closed)
         assertTrue(writer.acquired)
-        // A detach during an in-flight frame releases the writer after that frame.
+        // A detach cannot invalidate a plane until the writer finishes using it.
         writer.releaseUnless("B")
         assertFalse(queues.single().closed)
         assertTrue(writer.acquired)
-        assertTrue(writer.present())
+        assertFalse(writer.present())
         assertFalse(writer.acquired)
-        writer.releaseUnless("B")
         assertTrue(queues.single().closed)
+    }
+
+    @Test fun replacementClosesTheOldProducerBeforeConnectingToTheSameSurface() {
+        val queues = mutableListOf<FastQueue>()
+        val writer = AppOsSurfaceWriter<Any>(
+            open = {
+                assertTrue(queues.all { it.closed })
+                FastQueue().also { queues += it }
+            },
+            now = { 0L },
+        )
+        assertEquals("image", writer.acquire(Any()))
+        assertTrue(writer.present())
+        // The StateFlow update can arrive after this new frame.
+        assertEquals("image", writer.acquire(Any()))
+        assertEquals(2, queues.size)
+        writer.close()
+        assertTrue(queues.all { it.closed })
+    }
+
+    @Test fun detachedSnapshotCannotReopenAQueueAfterTheWatcherReleasedIt() {
+        val attachment = Any()
+        var current: Any? = attachment
+        val queues = mutableListOf<FastQueue>()
+        val writer = AppOsSurfaceWriter<Any>(
+            open = { FastQueue().also { queues += it } },
+            now = { 0L },
+            attached = { it === current },
+        )
+        assertEquals("image", writer.acquire(attachment))
+        assertTrue(writer.present())
+        current = null
+        writer.releaseUnless(null)
+        assertNull(writer.acquire(attachment))
+        assertTrue(queues.single().closed)
+    }
+
+    @Test fun detachDuringPresentationReleasesTheQueueWithoutWaitingForAnotherFrame() {
+        lateinit var writer: AppOsSurfaceWriter<String>
+        var closed = false
+        val queue = object : AppOsImageQueue {
+            override fun dequeue(): Any = "image"
+            override fun plane(image: Any): ByteBuffer? = null
+            override fun present(image: Any) {
+                writer.releaseUnless(null)
+                assertFalse(closed)
+            }
+            override fun close() { closed = true }
+        }
+        writer = AppOsSurfaceWriter(open = { queue }, now = { 0L })
+        assertEquals("image", writer.acquire("A"))
+        assertFalse(writer.present())
+        assertTrue(closed)
+        assertFalse(writer.acquired)
     }
 
     @Test fun transientPresentationFailureRetriesTheSameAttachmentAfterCooldown() {

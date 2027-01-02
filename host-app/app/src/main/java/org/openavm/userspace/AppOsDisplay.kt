@@ -213,6 +213,7 @@ internal class AppOsSurfaceWriter<A : Any>(
     private val now: () -> Long = { SystemClock.elapsedRealtime() },
     private val retry: AppOsSurfaceRetry = AppOsSurfaceRetry(),
     private val log: (String, Throwable) -> Unit = { message, error -> Log.w(TAG, message, error) },
+    private val attached: (A) -> Boolean = { true },
 ) : AutoCloseable {
     private val lock = Any()
     private var attachment: A? = null
@@ -222,29 +223,20 @@ internal class AppOsSurfaceWriter<A : Any>(
     private var releaseAfterFrame = false
 
     fun acquire(next: A?): Any? {
-        var oldQueue: AppOsImageQueue? = null
         var active: AppOsImageQueue? = null
         var activeGeneration = 0L
         var failure: RuntimeException? = null
         synchronized(lock) {
-            if (releaseAfterFrame) {
-                oldQueue = queue
-                queue = null
-                pending = null
-                attachment = null
-                generation++
-                retry.reset()
-                releaseAfterFrame = false
-            }
-            if (next !== attachment) {
-                if (queue != null) oldQueue = queue
-                queue = null
-                pending = null
+            if (releaseAfterFrame || next !== attachment) {
+                // SurfaceView can return the same Surface with a fresh attachment.
+                // Disconnect its old producer before ImageWriter.Builder connects.
+                closeQueueLocked()
                 attachment = next
-                generation++
                 retry.reset()
             }
-            if (next != null && retry.allow(now())) {
+            // A detach may already have reached the watcher between reading the
+            // attachment and entering acquire. Never dequeue from that stale view.
+            if (next != null && attached(next) && retry.allow(now())) {
                 var current = queue
                 if (current == null) {
                     try {
@@ -266,7 +258,6 @@ internal class AppOsSurfaceWriter<A : Any>(
                 }
             }
         }
-        closeQuietly(oldQueue)
         failure?.let { log("Guest Surface unavailable, using bitmap", it) }
         val target = active ?: return null
         try {
@@ -323,10 +314,18 @@ internal class AppOsSurfaceWriter<A : Any>(
             image = pending ?: return false
             target = queue ?: return false
             activeGeneration = generation
+            if (releaseAfterFrame) {
+                closeQueueLocked()
+                return false
+            }
         }
         try {
             target.present(image)
             synchronized(lock) {
+                if (releaseAfterFrame) {
+                    closeQueueLocked()
+                    return false
+                }
                 if (pending === image) pending = null
                 if (queue === target && generation == activeGeneration) retry.succeeded()
             }
@@ -344,64 +343,50 @@ internal class AppOsSurfaceWriter<A : Any>(
 
     /** Called by the surface watcher when the host no longer owns [next]. */
     fun releaseUnless(next: A?) {
-        var oldQueue: AppOsImageQueue? = null
         synchronized(lock) {
             if (attachment === next && !releaseAfterFrame) return
+            attachment = null
+            retry.reset()
             if (pending != null) {
-                // A frame is between dequeue and present/plane. Let it finish
-                // on the live writer; the next acquire or close releases it.
+                // A shared plane can still be in use. Release at present even
+                // if the Guest goes idle and never sends another header.
                 releaseAfterFrame = true
-                attachment = null
-                generation++
-                retry.reset()
                 return
             }
-            releaseAfterFrame = false
-            oldQueue = queue
-            queue = null
-            pending = null
-            attachment = null
-            generation++
-            retry.reset()
+            closeQueueLocked()
         }
-        closeQuietly(oldQueue)
     }
 
     private fun fail(target: AppOsImageQueue, activeGeneration: Long) {
-        var oldQueue: AppOsImageQueue? = null
         synchronized(lock) {
             if (queue === target && generation == activeGeneration) {
-                oldQueue = queue
-                queue = null
-                pending = null
-                generation++
+                closeQueueLocked()
                 retry.failed(now())
             }
         }
-        closeQuietly(oldQueue)
     }
 
-    private fun closeQuietly(target: AppOsImageQueue?) {
-        if (target == null) return
+    // Only IO coroutines open/close producers. No lock spans dequeue, plane
+    // access or presentation, and the UI only updates the attachment flow.
+    private fun closeQueueLocked() {
+        val target = queue
+        queue = null
+        pending = null
+        generation++
+        releaseAfterFrame = false
         try {
-            target.close()
+            target?.close()
         } catch (e: RuntimeException) {
             log("Guest Surface release failed", e)
         }
     }
 
     override fun close() {
-        var oldQueue: AppOsImageQueue? = null
         synchronized(lock) {
-            oldQueue = queue
-            queue = null
-            pending = null
+            closeQueueLocked()
             attachment = null
-            generation++
             retry.reset()
-            releaseAfterFrame = false
         }
-        closeQuietly(oldQueue)
     }
 }
 
@@ -438,6 +423,7 @@ internal suspend fun receiveAppOsDisplay(
     var longest = 0L
     val peak = AppOsDeliveryPeak()
     val surface = AppOsSurfaceWriter<AppOsInput.Attachment>(
+        attached = { it === input?.displaySurface && it.surface.isValid },
         open = { attachment ->
             AppOsImageWriterQueue(
                 ImageWriter.Builder(attachment.surface)

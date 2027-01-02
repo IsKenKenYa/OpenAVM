@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.userspace
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,6 +13,48 @@ import org.openavm.R
 import org.openavm.userspace.AppOsSession.End
 
 class AppOsSessionTest {
+    @Test fun staleActionsCannotCancelTheNextPreparation() {
+        val owner = Job()
+        val session = AppOsSession(token = "new", preparation = owner)
+        assertFalse(session.stopFrom("old"))
+        assertTrue(owner.isActive)
+        assertTrue(session.stopFrom("new"))
+        assertTrue(owner.isCancelled)
+        assertThrows(CancellationException::class.java) { session.enterInit() }
+    }
+
+    @Test fun cancellationDuringPreparationCannotSpawnInit() {
+        val owner = Job()
+        val session = AppOsSession(preparation = owner)
+        owner.cancel()
+        assertThrows(CancellationException::class.java) { session.enterInit() }
+    }
+
+    @Test fun stopAfterHandoffUsesGuestShutdownAndDoesNotCancelItsOwner() {
+        val owner = Job()
+        val session = AppOsSession(preparation = owner)
+        session.enterInit()
+        session.requestStop()
+        assertTrue(owner.isActive)
+        assertEquals(End.USER, session.check(0, false))
+        owner.complete()
+    }
+
+    @Test fun foregroundServiceLossCancelsOnlyAnUnstartedGuest() {
+        val preparing = Job()
+        val session = AppOsSession(preparation = preparing)
+        session.reclaim()
+        assertTrue(preparing.isCancelled)
+        assertThrows(CancellationException::class.java) { session.enterInit() }
+        val running = Job()
+        val next = AppOsSession(preparation = running)
+        next.enterInit()
+        next.reclaim()
+        assertTrue(running.isActive)
+        assertEquals(End.RECLAIMED, next.check(0, false))
+        running.complete()
+    }
+
     @Test fun rememberingRequiresAPostedFrameAndAnIntentionalStop() {
         val session = AppOsSession()
         assertFalse(session.canRememberGpu(false, End.USER))

@@ -4,7 +4,9 @@ package org.openavm.userspace
 import android.content.Context
 import androidx.annotation.StringRes
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import org.openavm.R
 
 /**
@@ -16,6 +18,7 @@ internal class AppOsSession(
     val screen: AppOsScreen = AppOsScreen.LEGACY,
     val desktop: AppOsGpuDisplay? = null,
     val token: String = UUID.randomUUID().toString(),
+    private var preparation: Job? = null,
 ) {
     init {
         require(token.isNotBlank())
@@ -37,15 +40,32 @@ internal class AppOsSession(
             localizedMessage(context::getString)
     }
 
-    private val stop = AtomicBoolean()
+    @Volatile private var stop = false
     @Volatile private var live = false
     @Volatile private var fallback = false
     @Volatile private var disconnected = false
     @Volatile private var reclaimed = false
-    @Volatile private var leftForeground = false
     @Volatile private var background = false
 
-    fun requestStop() = stop.set(true)
+    // Before init there is no running Guest to poll stop requests. Cancel the
+    // loader/unpack job instead. Transfer ownership before spawning init so a
+    // stop after this point still goes through the Guest's orderly shutdown.
+    @Synchronized
+    internal fun enterInit() {
+        if (stop || reclaimed) throw CancellationException("Session ended during preparation")
+        preparation?.ensureActive()
+        preparation = null
+    }
+
+    private fun endPreparation(user: Boolean) {
+        val job = synchronized(this) {
+            if (user) stop = true else reclaimed = true
+            preparation.also { preparation = null }
+        }
+        job?.cancel()
+    }
+
+    fun requestStop() = endPreparation(user = true)
 
     /** A notification stop may only stop the run whose token it was posted for. */
     fun stopFrom(token: String): Boolean {
@@ -54,29 +74,22 @@ internal class AppOsSession(
         return true
     }
 
-    fun leavingForeground() {
-        leftForeground = true
-        background = true
-    }
-
-    fun returningToForeground() {
-        background = false
-        leftForeground = false
-    }
+    fun leavingForeground() { background = true }
+    fun returningToForeground() { background = false }
     val inBackground: Boolean get() = background
     fun streamFrame() { live = true }
     fun fallbackFrame() { fallback = true }
     fun disconnect() { disconnected = true }
-    fun reclaim() { reclaimed = true }
+    fun reclaim() = endPreparation(user = false)
 
     // A zero exit code or a generic coroutine cancellation alone says nothing about the display.
     fun canRememberGpu(posted: Boolean, end: End?, cancelled: Boolean = false): Boolean =
         posted && !disconnected && !reclaimed &&
-            (if (cancelled) leftForeground && end == null else end == End.USER)
+            (if (cancelled) background && end == null else end == End.USER)
 
     // A static display can stay idle indefinitely. A broken control channel cannot.
     internal fun check(elapsedMs: Long, tooHot: Boolean): End? = when {
-        stop.get() -> End.USER
+        stop -> End.USER
         tooHot -> End.THERMAL
         reclaimed -> End.RECLAIMED
         disconnected -> End.DISCONNECTED

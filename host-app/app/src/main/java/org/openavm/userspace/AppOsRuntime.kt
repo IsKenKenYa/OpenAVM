@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -67,8 +68,8 @@ internal object AppOsRuntime {
         BootStage.ZYGOTE -> R.string.boot_stage_zygote
         BootStage.SYSTEM_SERVICES -> R.string.boot_stage_system_services
         BootStage.FIRST_FRAME -> R.string.boot_stage_first_frame
-        BootStage.LOCK_SCREEN -> R.string.boot_stage_lock_screen
-        BootStage.DESKTOP_READY -> R.string.boot_stage_desktop_ready
+        BootStage.BOOT_COMPLETED -> R.string.boot_stage_boot_completed
+        BootStage.POST_BOOT_FRAME -> R.string.boot_stage_post_boot_frame
         BootStage.APP_INSTALLED -> R.string.boot_stage_app_installed
         BootStage.APP_OPENED -> R.string.boot_stage_app_opened
     }
@@ -223,7 +224,8 @@ internal object AppOsRuntime {
         """init: processing action \(sys\.boot_completed=1\) from \(/system/etc/init/hw/init\.rc:[0-9]+\)""")
     private val displayRecord = Regex(
         """appos-kernel: (?:touch channel attached|touch report queued|Guest DRM render handle released|""" +
-            """Guest Goldfish 17096306 graphics verified(?: vulkan=(?:true(?: asg=(?:true|false))?|false(?: asg=false)?))?|""" +
+            """Guest Goldfish 17096306 graphics verified(?: vulkan=(?:true(?: asg=(?:true|false))?|false(?: asg=false)?)""" +
+            """(?: mesa=(?:true|false)(?: gralloc_pair=(?:true|false))?)?)?|""" +
             """desktop graphics attach failed|""" +
             """goldfish_sync Vulkan SIGNAL received|""" +
             """Goldfish Vulkan (?:cache absent|verification failed \([0-9]{1,4}\)), using GLES|""" +
@@ -371,26 +373,45 @@ internal object AppOsRuntime {
         }
     }
 
+    // A boot-completed action is independent of screen contents. A frame count has no
+    // timestamp, and queuing input does not show which window, if any, consumed it.
     internal fun bootStage(
         log: String,
         source: AppOsSource = AppOsSource.Gsi,
         base: BootStage = BootStage.PREPARING,
         frameSeen: Boolean = false,
         install: InstallEvidence = InstallEvidence(),
+        runId: String? = null,
     ): BootStage {
         var stage = base
         fun advance(next: BootStage) {
             if (next.order > stage.order) stage = next
         }
-        val lines = log.lines()
-        val apex = bootStep(log, source).ordinal >= BootStep.APEX_ACTIVATED.ordinal ||
-            lines.any { activated.matchEntire(it)?.groupValues?.get(1) == source.apexCount.toString() }
-        if (apex) advance(BootStage.APEX)
-        if (stage >= BootStage.APEX && lines.any(zygoteStart::matches)) advance(BootStage.ZYGOTE)
-        if (stage >= BootStage.ZYGOTE && lines.any { serverQuery.matches(it) || serverWaiting.matches(it) }) {
-            advance(BootStage.SYSTEM_SERVICES)
+        val expectedCount = source.apexCount.toString()
+        val preview = runId?.let { "appos-kernel: preview ${it.replace("-", "")} width=" }
+        var completed = false
+        for (line in log.lineSequence()) {
+            when {
+                line.startsWith('[') -> when {
+                    completedAction.matches(line) -> {
+                        completed = true
+                        advance(BootStage.BOOT_COMPLETED)
+                    }
+                    stage == BootStage.PREPARING &&
+                        activated.matchEntire(line)?.groupValues?.get(1) == expectedCount -> advance(BootStage.APEX)
+                    stage == BootStage.APEX && zygoteStart.matches(line) -> advance(BootStage.ZYGOTE)
+                    stage == BootStage.ZYGOTE && (serverQuery.matches(line) || serverWaiting.matches(line)) ->
+                        advance(BootStage.SYSTEM_SERVICES)
+                }
+                line == "appos-kernel: stream first frame" ||
+                    (preview != null && line.startsWith(preview) && displayRecord.matches(line)) ->
+                    advance(if (completed) BootStage.POST_BOOT_FRAME else BootStage.FIRST_FRAME)
+            }
         }
-        return resolveBootStage(log, stage, frameSeen, install)
+        if (frameSeen) advance(BootStage.FIRST_FRAME)
+        if (install.installed) advance(BootStage.APP_INSTALLED)
+        if (install.opened) advance(BootStage.APP_OPENED)
+        return stage
     }
 
     // bootanim is started once. Count a failed round only after a matching
@@ -497,11 +518,45 @@ internal object AppOsRuntime {
         }
     }
 
-    // Renderer cleanup publishes the sanitized counters even when init is
-    // cancelled. Finish logging while exclusiveSession still owns this run.
+    // Use the captured process result even if the caller was cancelled during renderer
+    // or installer cleanup. The AppOS kernel sends its per-boot console to stderr.
+    internal fun recordInit(
+        log: File, tracker: BootTracker, source: AppOsSource, result: GuestOutput,
+        end: AppOsSession.End?, elapsed: Long, frameSeen: Boolean, counters: String?,
+        cancelled: Boolean, requestedInstall: Boolean,
+    ): BootReport {
+        tracker.report?.let { return it }
+        val id = tracker.runId
+        val install = if (requestedInstall) installEvidence(log.readText(), id) else InstallEvidence()
+        tracker.advance(id, bootStage(result.stderr, source, tracker.stage, frameSeen, install, id))
+        tracker.observeInstall(id, install)
+        val report = checkNotNull(tracker.finish(
+            id, end, result.timedOut, result.exitCode, result.pipeIncomplete,
+            bootStep(result.stderr, source).name, cancelled, displayEvents(result.stderr, id),
+        ))
+        log.appendText(buildString {
+            appendLine("run=$id process=init exit=${result.exitCode} timedOut=${result.timedOut} ms=$elapsed" +
+                " stdout=${result.output.length} stderr=${result.stderr.length} pipeIncomplete=${result.pipeIncomplete}")
+            append(report.summaryLines(counters))
+        })
+        return report
+    }
+
+    private fun BootReport.summaryLines(counters: String?) = buildString {
+        val prefix = "run=$runId "
+        val stageText = stageUnknownReason?.let { "UNKNOWN reason=$it" } ?: stage.name
+        appendLine("${prefix}boot stage=$stageText" + (evidence?.let { " evidence=$it" } ?: ""))
+        appendLine("${prefix}end=${end.name} exit=${exitCode ?: "unknown"}" +
+            " timedOut=${timedOut ?: "unknown"} pipeIncomplete=${pipeIncomplete ?: "unknown"}")
+        counters?.let { appendLine(prefix + it) }
+        events.forEach { appendLine(prefix + it) }
+    }
+
+    // Renderer cleanup publishes counters before a cancellation reaches the caller.
     private fun writeCancelledIfPending(
-        log: File, id: String, step: String, snapshot: StageSnapshot, counters: String?,
+        log: File, id: String, step: String, report: BootReport, counters: String?,
     ) {
+        if (report.runId != id) return
         val pending = log.bufferedReader().use { reader ->
             reader.readLine()?.startsWith("run=$id build=") == true &&
                 reader.lineSequence().none {
@@ -510,18 +565,13 @@ internal object AppOsRuntime {
                 }
         }
         if (!pending) return
-        val counterLine = counters?.let { "run=$id $it\n" }.orEmpty()
-        val bootLine = snapshot.unknownReason?.let { "run=$id boot stage=UNKNOWN reason=$it\n" }
-            ?: "run=$id boot stage=${snapshot.stage.name}\n"
-        log.appendText(
-            counterLine + "run=$id process=$step stop=CANCELLED\n" + bootLine +
-                "run=$id end=CANCELLED exit=unknown timedOut=false pipeIncomplete=false\n",
-        )
+        log.appendText("run=$id process=$step stop=${report.end.name}\n" + report.summaryLines(counters))
     }
 
     internal suspend fun <T> withInitDiagnostics(
         log: File, id: String, summary: () -> String?,
-        stage: () -> StageSnapshot = { StageSnapshot(BootStage.PREPARING) },
+        report: () -> BootReport = { checkNotNull(BootTracker(id).cancel(id)) },
+        step: () -> String = { "init" },
         init: suspend () -> T,
     ): T = try {
         init()
@@ -530,7 +580,7 @@ internal object AppOsRuntime {
             withContext(NonCancellable + Dispatchers.IO) {
                 // Dispatch back to the UI can be cancelled after a normal
                 // terminal record has already been committed on the IO thread.
-                writeCancelledIfPending(log, id, "init", stage(), summary())
+                writeCancelledIfPending(log, id, step(), report(), summary())
             }
         } catch (failure: Exception) {
             if (failure !== cancelled) cancelled.addSuppressed(failure)
@@ -565,7 +615,9 @@ internal object AppOsRuntime {
             onFrame != null && onInput != null && !trimCached))
         var gfxSummary: String? = null
         var gpuPosted = false
-        var initReturned = false
+        var initStarted = false
+        var initOutput: GuestOutput? = null
+        var cancelledDuringInit = false
         var delivered = 0
         var streamed = 0
         var queued = 0
@@ -579,13 +631,10 @@ internal object AppOsRuntime {
         }
         val tracker = BootTracker(id)
         val prep = mutableListOf<String>()
-        fun stageLine(running: Boolean = true): String {
-            val label = context.getString(tracker.stage.labelRes())
-            return context.getString(
-                if (running) R.string.boot_status_running else R.string.boot_status_last, label,
-            )
+        fun progress() {
+            val label = prep.lastOrNull() ?: context.getString(tracker.stage.labelRes())
+            update(UserspaceState(running = true, progress = context.getString(R.string.boot_status_running, label)))
         }
-        fun progress() = update(UserspaceState(running = true, progress = stageLine()))
         progress()
         val (root, log) = withContext(Dispatchers.IO) {
             check(Os.sysconf(OsConstants._SC_PAGESIZE) == 4096L) { context.getString(R.string.boot_error_page_size) }
@@ -626,13 +675,15 @@ internal object AppOsRuntime {
             file.writeText("run=$id build=${source.build} slot=$slot\n")
             base to file
         }
-        fun frameReport() = gfxSummary ?: if (desktop != null) null else
+        fun frameReport() = gfxSummary ?: if (desktop != null || !initStarted) null else
             "preview delivered=$delivered stream=$streamed fallback=${delivered - streamed}" +
                 " bufferQueue=$queued streamBitmap=${streamed - queued}" +
                 " shared=$shared socketPixelsBytes=${(streamed - shared).toLong() * screen.width * screen.height * 4}"
         val binaries = context.applicationInfo.nativeLibraryDir
         val loader = listOf("$binaries/libapposexec.so", "$binaries/libapposloader.so")
-        suspend fun call(stage: String, argv: List<String>, timeout: Long, verify: (GuestOutput) -> Boolean) =
+        suspend fun call(
+            stage: String, argv: List<String>, timeout: Long, verify: ((GuestOutput) -> Boolean)? = null,
+        ) =
             withContext(Dispatchers.IO) {
                 val builder = ProcessBuilder(argv).directory(root)
                 builder.environment().apply {
@@ -648,77 +699,67 @@ internal object AppOsRuntime {
                     suspend fun runInit(requestId: String) = withGuestInstall(
                         context, id, requestId, apk, root.resolve(source.guest).resolve("rw/data"), onInstall,
                     ) {
-                        collectGuestOutput(builder.start(), timeout, nativeInit = true, nativeStop = {
-                            end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
-                            end != null
-                        }).also { initReturned = true }
+                        val owner = currentCoroutineContext()
+                        owner.ensureActive()
+                        session.enterInit()
+                        val process = builder.start()
+                        initStarted = true
+                        // The existing stop poll terminates and reaps init even if the UI job
+                        // is cancelled. Preserve its actual exit status and drained stderr.
+                        withContext(NonCancellable) {
+                            collectGuestOutput(process, timeout, nativeInit = true, nativeStop = {
+                                end = session.check((System.nanoTime() - begin) / 1_000_000, tooHot())
+                                cancelledDuringInit = end == null && !owner.isActive
+                                end != null || cancelledDuringInit
+                            }).also { initOutput = it }
+                        }
                     }
-                    if (desktop != null) {
-                        withAppOsGfx(context, builder, id, screen, desktop, session,
-                            requireNotNull(onInput), { report, posted ->
-                                gfxSummary = report
-                                gpuPosted = posted
-                            }, ::runInit)
-                    } else {
-                        withAppOsPreview(context, id, preview?.let { display ->
-                            { run, bitmap ->
-                                if (run == id && bitmap != null) session.fallbackFrame()
-                                display(run, bitmap)
-                            }
-                        }, trimCached = trimCached, screen = screen, frameCap = frameCap) {
-                            withAppOsInput(builder, id, onInput?.let { input ->
-                                { device ->
-                                    if (device == null) session.disconnect()
-                                    input(device)
-                                }
-                            }, preview?.let { display ->
-                                { run, bitmap, path ->
+                    try {
+                        if (desktop != null) {
+                            withAppOsGfx(context, builder, id, screen, desktop, session,
+                                requireNotNull(onInput), { report, posted ->
+                                    gfxSummary = report
+                                    gpuPosted = posted
+                                }, ::runInit)
+                        } else {
+                            withAppOsPreview(context, id, preview?.let { display ->
+                                { run, bitmap ->
+                                    if (run == id && bitmap != null) session.fallbackFrame()
                                     display(run, bitmap)
-                                    if (run == id) {
-                                        session.streamFrame()
-                                        streamed++
-                                        if (path != AppOsFramePath.BITMAP) queued++
-                                        if (path == AppOsFramePath.SHARED) shared++
-                                    }
                                 }
-                            }, screen = screen) {
-                                runInit(id)
+                            }, trimCached = trimCached, screen = screen, frameCap = frameCap) {
+                                withAppOsInput(builder, id, onInput?.let { input ->
+                                    { device ->
+                                        if (device == null) session.disconnect()
+                                        input(device)
+                                    }
+                                }, preview?.let { display ->
+                                    { run, bitmap, path ->
+                                        display(run, bitmap)
+                                        if (run == id) {
+                                            session.streamFrame()
+                                            streamed++
+                                            if (path != AppOsFramePath.BITMAP) queued++
+                                            if (path == AppOsFramePath.SHARED) shared++
+                                        }
+                                    }
+                                }, screen = screen) {
+                                    runInit(id)
+                                }
                             }
+                        }
+                    } finally {
+                        initOutput?.let {
+                            recordInit(
+                                log, tracker, source, it, end, (System.nanoTime() - begin) / 1_000_000,
+                                delivered > 0 || gpuPosted, frameReport(), cancelledDuringInit, apk != null,
+                            )
                         }
                     }
                 } else collectGuestOutput(builder.start(), timeout)
-                val valid = verify(result)
-                val elapsed = (System.nanoTime() - begin) / 1_000_000
-                // Do not persist registers, addresses, raw Guest stderr or package names.
-                if (stage == "init") currentCoroutineContext().ensureActive()
-                if (stage == "init") {
-                    log.appendText(
-                        "run=$id process=init exit=${result.exitCode} timedOut=${result.timedOut} ms=$elapsed" +
-                            " stdout=${result.output.length} stderr=${result.stderr.length}" +
-                            " pipeIncomplete=${result.pipeIncomplete}\n",
-                    )
-                    val install = installEvidence(log.readText(), id)
-                    tracker.observeInstall(id, install)
-                    val frameSeen = delivered > 0 || gpuPosted
-                    val nextStage = bootStage(
-                        result.stderr, source, tracker.stage, frameSeen, install,
-                    )
-                    tracker.advance(id, nextStage)
-                    val evidence = bootStep(result.stderr, source).name
-                    tracker.observeEvidence(id, evidence)
-                    log.appendText("run=$id boot stage=${tracker.stage.name} evidence=$evidence\n")
-                    val report = tracker.finish(
-                        id, end, result.timedOut, result.exitCode, result.pipeIncomplete, evidence,
-                    )
-                    log.appendText(
-                        "run=$id end=${report?.end?.name ?: "UNKNOWN"} exit=${result.exitCode}" +
-                            " timedOut=${result.timedOut} pipeIncomplete=${result.pipeIncomplete}\n",
-                    )
-                    frameReport()?.let { log.appendText("run=$id $it\n") }
-                    for (event in displayEvents(result.stderr, id)) {
-                        log.appendText("run=$id $event\n")
-                    }
-                } else {
+                if (stage != "init") {
+                    val valid = requireNotNull(verify)(result)
+                    val elapsed = (System.nanoTime() - begin) / 1_000_000
                     val failure = if (valid) null else safeFailureReason(result.stderr)
                     log.appendText(
                         "run=$id process=$stage exit=${result.exitCode} timedOut=${result.timedOut} ms=$elapsed" +
@@ -726,18 +767,17 @@ internal object AppOsRuntime {
                             " pipeIncomplete=${result.pipeIncomplete}" +
                             (failure?.let { " failure=$it" } ?: "") + "\n",
                     )
-                }
-                check(valid || stage == "init") {
-                    context.getString(
-                        if (result.timedOut) R.string.boot_stage_failed_timeout else R.string.boot_stage_failed,
-                        stage, result.exitCode,
-                    )
+                    check(valid) {
+                        context.getString(
+                            if (result.timedOut) R.string.boot_stage_failed_timeout else R.string.boot_stage_failed,
+                            stage, result.exitCode,
+                        )
+                    }
                 }
                 result
             }
         var currentStep = "loader"
-        var cancelUnknown: String? = null
-        val init = try {
+        suspend fun prepareAndBoot(): GuestOutput {
             call("loader", loader, 10_000L, ::checkedLoader)
             prep += context.getString(R.string.boot_prep_loader)
             progress()
@@ -769,64 +809,32 @@ internal object AppOsRuntime {
             prep += context.getString(R.string.boot_prep_init_libraries)
             progress()
             currentStep = "init"
-            val cancelStage: () -> StageSnapshot = {
-                val kernel = runCatching {
-                    Files.newInputStream(
-                        root.resolve(source.guest).resolve("dev/kmsg").toPath(), NOFOLLOW_LINKS,
-                    ).use { readKernelTail(it) }
-                }.getOrNull()
-                val snapshot = kernelStageSnapshot(kernel, source.apexCount, tracker.stage)
-                tracker.advance(id, snapshot.stage)
-                cancelUnknown = snapshot.unknownReason
-                snapshot
-            }
-            withInitDiagnostics(log, id, ::frameReport, cancelStage) {
-                call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE) {
-                    it.clean() && bootStep(it.stderr, source) in setOf(BootStep.BPF_EXITED, BootStep.ZYGOTE_STARTED)
-                }
-            }
+            return call("init", loader + listOf("@boot", "/system/bin/init", "selinux_setup"), Long.MAX_VALUE)
+        }
+        var cancellation: CancellationException? = null
+        val init = try {
+            withInitDiagnostics(log, id, ::frameReport, report = {
+                if (gpuPosted || delivered > 0) tracker.observeFrame(id)
+                val unknown = if (initStarted && initOutput == null && tracker.stage == BootStage.PREPARING) {
+                    "INIT_UNAVAILABLE"
+                } else null
+                checkNotNull(tracker.cancel(id, unknown))
+            }, step = { currentStep }, init = ::prepareAndBoot)
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable + Dispatchers.IO) {
-                writeCancelledIfPending(log, id, currentStep, StageSnapshot(tracker.stage), null)
-            }
-            val unknown = if (tracker.stage == BootStage.PREPARING) cancelUnknown else null
-            val cancelReport = tracker.cancel(id, unknown)
-                ?: BootReport(
-                    id, tracker.stage, EndReason.CANCELLED, null, false, false,
-                    stageUnknownReason = unknown,
-                )
-            val stageText = if (unknown != null) context.getString(R.string.boot_stage_unknown)
-                else context.getString(cancelReport.stage.labelRes())
-            val endText = context.getString(cancelReport.end.labelRes())
-            val summary = context.getString(R.string.boot_stopped_summary, endText, stageText)
-            val no = context.getString(R.string.boot_detail_no)
-            val details = buildList {
-                if (unknown != null) add(context.getString(R.string.boot_detail_stage_unknown, unknown))
-                else add(context.getString(R.string.boot_detail_stage, stageText))
-                add(context.getString(R.string.boot_detail_end, endText))
-                add(context.getString(
-                    R.string.boot_detail_exit, context.getString(R.string.boot_detail_exit_unknown),
-                ))
-                add(context.getString(R.string.boot_detail_timeout, no))
-                add(context.getString(R.string.boot_detail_pipe, no))
-                cancelReport.evidence?.let { add(context.getString(R.string.boot_detail_evidence, it)) }
-                addAll(prep)
-            }.joinToString("\n")
-            update(UserspaceState(
-                nativeStatus = context.getString(R.string.boot_status_last, stageText),
-                result = details,
-                notice = summary,
-            ))
-            // A late ON_STOP must not turn an already returned PROCESS_EXIT into a user stop.
-            if (!initReturned && session.canRememberGpu(gpuPosted, end, cancelled = true)) onCleanGpuStop()
-            throw cancelled
+            cancellation = cancelled
+            // finish() wins if the cancellation raced the final dispatch back to the UI.
+            tracker.cancel(id)
+            initOutput
         }
         val report = checkNotNull(tracker.report)
-        val stageText = context.getString(report.stage.labelRes())
+        val stageText = if (report.stageUnknownReason == null) context.getString(report.stage.labelRes())
+            else context.getString(R.string.boot_stage_unknown)
         val endText = context.getString(report.end.labelRes())
         val stageSummary = context.getString(R.string.boot_status_last, stageText)
         val summary = context.getString(R.string.boot_stopped_summary, endText, stageText)
         val framesText = when {
+            (init == null || desktop != null && gfxSummary == null) && !gpuPosted && delivered == 0 ->
+                context.getString(R.string.boot_detail_exit_unknown)
             desktop != null -> context.getString(
                 if (gpuPosted) R.string.start_gpu_posted else R.string.start_gpu_no_frame,
             )
@@ -834,9 +842,11 @@ internal object AppOsRuntime {
             streamed == delivered -> context.getString(R.string.boot_frames_stream, streamed)
             else -> context.getString(R.string.boot_frames_mixed, streamed, delivered - streamed)
         }
-        fun yesNo(value: Boolean) = context.getString(
-            if (value) R.string.boot_detail_yes else R.string.boot_detail_no,
-        )
+        fun yesNo(value: Boolean?) = context.getString(when (value) {
+            true -> R.string.boot_detail_yes
+            false -> R.string.boot_detail_no
+            null -> R.string.boot_detail_exit_unknown
+        })
         val installText = when {
             apk == null -> context.getString(R.string.boot_detail_install_none)
             tracker.install.opened -> context.getString(R.string.boot_detail_install_opened)
@@ -844,7 +854,9 @@ internal object AppOsRuntime {
             else -> context.getString(R.string.boot_detail_install_pending)
         }
         val detailLines = buildList {
-            add(context.getString(R.string.boot_detail_stage, stageText))
+            val unknown = report.stageUnknownReason
+            if (unknown != null) add(context.getString(R.string.boot_detail_stage_unknown, unknown))
+            else add(context.getString(R.string.boot_detail_stage, stageText))
             add(context.getString(R.string.boot_detail_end, endText))
             add(context.getString(
                 R.string.boot_detail_exit,
@@ -856,34 +868,36 @@ internal object AppOsRuntime {
             add(context.getString(R.string.boot_detail_frames, framesText))
             if (apk != null) add(context.getString(R.string.boot_detail_install, installText))
             addAll(prep)
-            if (init.stderr.contains("] init: critical process 'keystore2' exited 4 times before boot completed")) {
+            if (init?.stderr?.contains("] init: critical process 'keystore2' exited 4 times before boot completed") == true) {
                 add(context.getString(R.string.boot_detail_keystore_restarts))
             }
             if (report.end == EndReason.SIGNAL_KILL) {
-                val step = bootStep(init.stderr, source)
-                if (step in setOf(BootStep.BPF_FAILED, BootStep.BPF_JIT_FAILED,
-                        BootStep.BPF_HANDOFF_FAILED, BootStep.NETD_ABORTED)
+                if (report.evidence == BootStep.BPF_FAILED.name || report.evidence == BootStep.BPF_JIT_FAILED.name ||
+                    report.evidence == BootStep.BPF_HANDOFF_FAILED.name || report.evidence == BootStep.NETD_ABORTED.name
                 ) add(context.getString(R.string.boot_detail_network_init_failed))
                 else add(context.getString(R.string.boot_detail_sigkill_hint))
             }
-            val completed = init.stderr.lineSequence().any(completedAction::matches)
+            val completed = init?.stderr?.lineSequence()?.any(completedAction::matches) == true
             add(context.getString(
                 if (completed) R.string.boot_detail_boot_completed else R.string.boot_detail_boot_not_completed,
             ))
             frameReport()?.let { add(it) }
-            val events = displayEvents(init.stderr, id)
+            val events = report.events
             if (events.isNotEmpty()) {
                 add(context.getString(R.string.boot_detail_events) + "\n" + events.joinToString("\n"))
             }
         }
         val failed = report.end != EndReason.USER && report.end != EndReason.CANCELLED &&
             report.end != EndReason.RECLAIMED
-        if (!init.timedOut && !init.pipeIncomplete && session.canRememberGpu(gpuPosted, end)) onCleanGpuStop()
+        if (report.timedOut == false && report.pipeIncomplete == false &&
+            session.canRememberGpu(gpuPosted, end, cancelled = cancelledDuringInit)
+        ) onCleanGpuStop()
         update(UserspaceState(
             nativeStatus = stageSummary,
             result = detailLines.joinToString("\n"),
             notice = summary,
             error = if (failed) summary else "",
         ))
+        cancellation?.let { throw it }
     }
 }

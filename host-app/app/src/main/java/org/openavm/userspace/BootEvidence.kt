@@ -1,10 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 package org.openavm.userspace
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import java.io.File
 import java.io.IOException
-import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,8 +16,8 @@ internal enum class BootStage(val order: Int) {
     ZYGOTE(2),
     SYSTEM_SERVICES(3),
     FIRST_FRAME(4),
-    LOCK_SCREEN(5),
-    DESKTOP_READY(6),
+    BOOT_COMPLETED(5),
+    POST_BOOT_FRAME(6),
     APP_INSTALLED(7),
     APP_OPENED(8),
 }
@@ -34,39 +34,12 @@ internal data class BootReport(
     val stage: BootStage,
     val end: EndReason,
     val exitCode: Int?,
-    val timedOut: Boolean,
-    val pipeIncomplete: Boolean,
+    val timedOut: Boolean?,
+    val pipeIncomplete: Boolean?,
     val evidence: String? = null,
     val stageUnknownReason: String? = null,
+    val events: List<String> = emptyList(),
 )
-
-private val bootCompletedAction = Regex(
-    """(?:\[\s*[0-9]+\.[0-9]{6}]\s*|<6>)?init: processing action \(sys\.boot_completed=1\) """ +
-        """from \(/system/etc/init/hw/init\.rc:[0-9]+\)""",
-)
-private val bootAnimationStopped = Regex(
-    """(?:\[\s*[0-9]+\.[0-9]{6}]\s*|<6>)?init: Service 'bootanim' \(pid [1-9][0-9]*\) """ +
-        """exited with status 0(?: waiting took [0-9.]+ seconds| oneshot service took [0-9.]+ seconds in background)?""",
-)
-private const val STREAM_FIRST_FRAME = "appos-kernel: stream first frame"
-private val previewFrameLine = Regex(
-    """appos-kernel: preview [0-9a-f]{32} width=[0-9]{1,4} height=[0-9]{1,4} format=[12] """ +
-        """color=[0-9]{1,10} bytes=[0-9]{1,9} sha256=[a-f0-9]{64}""",
-)
-private const val TOUCH_REPORT_QUEUED = "appos-kernel: touch report queued"
-private const val NAVIGATION_KEY_QUEUED = "appos-kernel: Guest navigation key queued"
-private val kernelApex = Regex("""<6>apexd: Activated (44|39) packages\. duration=[0-9]+ms""")
-private val kernelZygoteStart = Regex("""<6>init: \.\.\. started service 'zygote' has pid [1-9][0-9]*""")
-private val kernelServerCaller = Regex(
-    """<6>servicemanager: Caller\(pid=[1-9][0-9]*,uid=1000,sid=u:r:system_server:s0\) """,
-)
-
-private fun String.withoutKernelLevel(): String = if (startsWith("<6>")) substring(3) else this
-
-private fun String.isFrameLine(): Boolean =
-    withoutKernelLevel() == STREAM_FIRST_FRAME || previewFrameLine.matches(withoutKernelLevel())
-
-internal fun bootFrameEvidence(log: String): Boolean = log.lineSequence().any { it.isFrameLine() }
 
 internal fun safeFailureReason(stderr: String): String? = when {
     stderr.lineSequence().any { it.startsWith("appos-kernel: first stage:") } -> "FIRST_STAGE"
@@ -93,118 +66,24 @@ internal fun endReason(end: AppOsSession.End?, timedOut: Boolean, exitCode: Int?
     }
 }
 
-/**
- * Only the run-scoped verdict tokens written by GuestInstall.kt are accepted:
- * install=VERIFIED (installed), install=OPEN_REQUESTED (installed and confirmed
- * foreground-open by the E receipt), install=OPEN_FAILED (installed, open not
- * confirmed). Package names and raw Guest output are never retained.
- */
+// GuestInstall emits exactly one final verdict after verifying the installed APK.
+// OPEN_REQUESTED requires its foreground receipt. An open failure still proves installation.
 internal fun installEvidence(log: String, runId: String): InstallEvidence {
-    var installed = false
-    var opened = false
-    val prefix = "run=$runId "
-    for (line in log.lineSequence()) {
-        if (!line.startsWith(prefix)) continue
-        val tokens = line.substring(prefix.length).split(' ', '\t').filter { it.isNotEmpty() }.toSet()
-        when {
-            "install=OPEN_REQUESTED" in tokens -> {
-                installed = true
-                opened = true
-            }
-            "install=VERIFIED" in tokens || "install=OPEN_FAILED" in tokens -> installed = true
-        }
+    val prefix = "run=$runId install="
+    val verdict = log.lineSequence().filter { it.startsWith(prefix) }.singleOrNull()
+    return when (verdict?.removePrefix(prefix)) {
+        "OPEN_REQUESTED" -> InstallEvidence(installed = true, opened = true)
+        "VERIFIED", "OPEN_FAILED" -> InstallEvidence(installed = true)
+        else -> InstallEvidence()
     }
-    return InstallEvidence(installed, opened)
 }
 
-/**
- * Advances only on ordered receipts. A session-wide frame count can prove that
- * some frame was delivered (FIRST_FRAME), but it cannot prove a post-boot frame:
- * lock screen and desktop stages require frame and input lines ordered after both
- * boot_completed and bootanim exit. Unknown ordering stays at the lower stage.
- */
-internal fun resolveBootStage(
-    log: String,
-    base: BootStage,
-    frameSeen: Boolean,
-    install: InstallEvidence = InstallEvidence(),
-): BootStage {
-    var stage = base
-    fun advance(next: BootStage) {
-        if (next.order > stage.order) stage = next
-    }
-    val lines = log.lines()
-    val frameIndexes = lines.withIndex().filter { it.value.isFrameLine() }.map { it.index }
-    if (frameSeen || frameIndexes.isNotEmpty()) advance(BootStage.FIRST_FRAME)
-    val bootIndex = lines.indexOfFirst { bootCompletedAction.matches(it) }
-    val animationIndex = lines.indexOfFirst { bootAnimationStopped.matches(it) }
-    if (bootIndex >= 0 && animationIndex >= 0) {
-        val readyAt = maxOf(bootIndex, animationIndex)
-        val postReadyFrame = frameIndexes.any { it > readyAt }
-        if (postReadyFrame) {
-            advance(BootStage.LOCK_SCREEN)
-            val inputAfterReady = lines.withIndex().any { (index, line) ->
-                index > readyAt && (line.withoutKernelLevel() == TOUCH_REPORT_QUEUED ||
-                    line.withoutKernelLevel() == NAVIGATION_KEY_QUEUED)
-            }
-            if (inputAfterReady) advance(BootStage.DESKTOP_READY)
-        }
-    }
-    if (install.installed) advance(BootStage.APP_INSTALLED)
-    if (install.opened) advance(BootStage.APP_OPENED)
-    return stage
-}
-
-internal data class StageSnapshot(val stage: BootStage, val unknownReason: String? = null)
-
-/** Bounded tail reader: keeps at most [limit] bytes and drops a partially cut first line. */
-internal fun readKernelTail(input: InputStream, limit: Int = 256 * 1024): String {
-    require(limit > 0)
-    var tail = ByteArray(0)
-    var truncated = false
-    val chunk = ByteArray(8192)
-    while (true) {
-        val read = input.read(chunk)
-        if (read < 0) break
-        if (read == 0) continue
-        if (tail.size + read <= limit) {
-            val next = ByteArray(tail.size + read)
-            System.arraycopy(tail, 0, next, 0, tail.size)
-            System.arraycopy(chunk, 0, next, tail.size, read)
-            tail = next
-        } else {
-            truncated = true
-            val fromChunk = minOf(read, limit)
-            val fromTail = limit - fromChunk
-            val next = ByteArray(limit)
-            if (fromTail > 0) System.arraycopy(tail, tail.size - fromTail, next, 0, fromTail)
-            System.arraycopy(chunk, read - fromChunk, next, fromTail, fromChunk)
-            tail = next
-        }
-    }
-    var text = String(tail, Charsets.UTF_8)
-    if (truncated) {
-        val newline = text.indexOf('\n')
-        text = if (newline >= 0) text.substring(newline + 1) else ""
-    }
-    return text
-}
-
-/** A missing kernel log is an explicit unknown snapshot, never a silent PREPARING result. */
-internal fun kernelStageSnapshot(kernel: String?, apexCount: Int, base: BootStage): StageSnapshot =
-    if (kernel == null) {
-        StageSnapshot(base, if (base == BootStage.PREPARING) "KMSG_UNAVAILABLE" else null)
-    } else {
-        StageSnapshot(kernelBootStage(kernel, apexCount, base), null)
-    }
 
 /** A per-run state machine. Terminal evidence is frozen and foreign run IDs are ignored. */
 internal class BootTracker(val runId: String) {
     var stage: BootStage = BootStage.PREPARING
         private set
     var install: InstallEvidence = InstallEvidence()
-        private set
-    var evidence: String? = null
         private set
     private var terminal: BootReport? = null
     val report: BootReport? get() = terminal
@@ -220,12 +99,6 @@ internal class BootTracker(val runId: String) {
     fun observeFrame(runId: String): Boolean = advance(runId, BootStage.FIRST_FRAME)
 
     @Synchronized
-    fun observeEvidence(runId: String, evidence: String?) {
-        if (runId != this.runId || terminal != null) return
-        this.evidence = evidence
-    }
-
-    @Synchronized
     fun observeInstall(runId: String, evidence: InstallEvidence): Boolean {
         if (runId != this.runId || terminal != null) return false
         val installed = install.installed || evidence.installed || evidence.opened
@@ -237,23 +110,17 @@ internal class BootTracker(val runId: String) {
     }
 
     @Synchronized
-    fun observeLog(runId: String, log: String, frameSeen: Boolean): BootStage? {
-        if (runId != this.runId || terminal != null) return null
-        val next = resolveBootStage(log, stage, frameSeen, install)
-        if (next.order > stage.order) stage = next
-        return stage
-    }
-
-    @Synchronized
     fun finish(
         runId: String, end: AppOsSession.End?, timedOut: Boolean, exitCode: Int?,
         pipeIncomplete: Boolean = false, evidence: String? = null,
+        cancelled: Boolean = false, events: List<String> = emptyList(),
     ): BootReport? {
         if (runId != this.runId) return null
         terminal?.let { return it }
         val report = BootReport(
-            this.runId, stage, endReason(end, timedOut, exitCode), exitCode,
-            timedOut, pipeIncomplete, evidence ?: this.evidence,
+            this.runId, stage,
+            if (cancelled && end == null) EndReason.CANCELLED else endReason(end, timedOut, exitCode),
+            exitCode, timedOut, pipeIncomplete, evidence, events = events,
         )
         terminal = report
         return report
@@ -264,35 +131,12 @@ internal class BootTracker(val runId: String) {
         if (runId != this.runId) return null
         terminal?.let { return it }
         val report = BootReport(
-            this.runId, stage, EndReason.CANCELLED, null, false, false,
+            this.runId, stage, EndReason.CANCELLED, null, null, null,
             stageUnknownReason = unknownReason,
         )
         terminal = report
         return report
     }
-}
-
-/** Kernel log fallback used only when init's stderr was lost during cancellation. */
-internal fun kernelBootStage(
-    log: String,
-    apexCount: Int,
-    base: BootStage = BootStage.PREPARING,
-    frameSeen: Boolean = false,
-    install: InstallEvidence = InstallEvidence(),
-): BootStage {
-    var stage = base
-    fun advance(next: BootStage) {
-        if (next.order > stage.order) stage = next
-    }
-    val lines = log.lines()
-    if (lines.any { kernelApex.matchEntire(it)?.groupValues?.get(1) == apexCount.toString() }) {
-        advance(BootStage.APEX)
-    }
-    if (stage >= BootStage.APEX && lines.any(kernelZygoteStart::matches)) advance(BootStage.ZYGOTE)
-    if (stage >= BootStage.ZYGOTE && lines.any { kernelServerCaller.containsMatchIn(it) }) {
-        advance(BootStage.SYSTEM_SERVICES)
-    }
-    return resolveBootStage(log, stage, frameSeen, install)
 }
 
 private val managerStart = Regex("""(?m)^<6>init: \.\.\. started service 'servicemanager' has pid ([1-9]\d{0,8})$""")

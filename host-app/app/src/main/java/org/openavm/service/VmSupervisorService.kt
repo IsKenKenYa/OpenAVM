@@ -3,7 +3,6 @@ package org.openavm.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
@@ -42,25 +41,17 @@ class VmSupervisorService : Service() {
     // 在主线程收到启停请求时更新，避免较早的异步加载或单核重试覆盖后来的操作。
     @Volatile
     private var latestLifecycleId = 0
-    @Volatile
-    private var nativeSessionActive = false
-    @Volatile
-    private var nativeSessionToken: String? = null
-    @Volatile
-    private var avfRequested = false
 
     override fun onCreate() {
         super.onCreate()
         avfController = AvfVmController(applicationContext, serviceScope)
-        ensureNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildStatusNotification("虚拟机监控进程运行中"))
+        ensureVmChannel()
+        startForeground(NOTIFICATION_ID, vmNotification("虚拟机监控进程运行中").build())
         serviceScope.launch {
             nativeReady.await().onFailure { err ->
                 Log.e("OpenAVM", "无法加载原生控制协议", err)
-                if (!nativeSessionActive) {
-                    updateNotification("无法加载原生控制协议：${err.message}")
-                    stopSelf()
-                }
+                updateNotification("无法加载原生控制协议：${err.message}")
+                stopSelf()
                 return@launch
             }
             startMemPressureMonitorLoop()
@@ -72,7 +63,6 @@ class VmSupervisorService : Service() {
             ACTION_START_AVF -> {
                 val launchSpecJson = intent.getStringExtra(EXTRA_LAUNCH_SPEC_JSON)
                 if (!launchSpecJson.isNullOrBlank()) {
-                    avfRequested = true
                     latestLifecycleId = startId
                     serviceScope.launch {
                         if (nativeReady.await().isFailure) return@launch
@@ -94,7 +84,6 @@ class VmSupervisorService : Service() {
             }
 
             ACTION_STOP_AVF -> {
-                avfRequested = false
                 latestLifecycleId = startId
                 serviceScope.launch {
                     lifecycleMutex.withLock {
@@ -103,42 +92,10 @@ class VmSupervisorService : Service() {
                     }
                     withContext(Dispatchers.Main.immediate) {
                         if (latestLifecycleId == startId) {
-                            if (nativeSessionActive) updateNativeNotification()
-                            else {
-                                stopForeground(STOP_FOREGROUND_REMOVE)
-                                stopSelf()
-                            }
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
                         }
                     }
-                }
-            }
-
-            ACTION_KEEP_NATIVE_ALIVE -> {
-                nativeSessionActive = true
-                nativeSessionToken = intent.getStringExtra(EXTRA_SESSION_TOKEN)
-                updateNativeNotification()
-            }
-
-            ACTION_STOP_NATIVE_ALIVE -> {
-                nativeSessionActive = false
-                nativeSessionToken = null
-                if (avfRequested) updateNotification("虚拟机监控进程运行中")
-                else {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            }
-
-            ACTION_STOP_NATIVE_SESSION -> {
-                val token = intent.getStringExtra(EXTRA_SESSION_TOKEN) ?: return START_STICKY
-                sendBroadcast(Intent(ACTION_STOP_NATIVE_SESSION).setPackage(packageName)
-                    .putExtra(EXTRA_SESSION_TOKEN, token))
-                nativeSessionActive = false
-                nativeSessionToken = null
-                if (avfRequested) updateNotification("虚拟机监控进程运行中")
-                else {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
                 }
             }
         }
@@ -186,9 +143,6 @@ class VmSupervisorService : Service() {
 
     override fun onDestroy() {
         latestLifecycleId = 0
-        nativeSessionActive = false
-        nativeSessionToken = null
-        avfRequested = false
         serviceScope.cancel()
         // AVF 的 stop 可能等待进行中的 connectVsock，避免阻塞服务主线程。
         Dispatchers.IO.asExecutor().execute { avfController.stop() }
@@ -243,48 +197,9 @@ class VmSupervisorService : Service() {
         }
     }
 
-    private fun ensureNotificationChannel() {
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "OpenAVM 虚拟机运行状态",
-            NotificationManager.IMPORTANCE_LOW,
-        )
-        nm.createNotificationChannel(channel)
-    }
-
-    private fun buildStatusNotification(text: String, stopToken: String? = null): Notification {
-        val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("OpenAVM")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setOngoing(true)
-        if (stopToken != null) {
-            val stop = PendingIntent.getService(
-                this,
-                0,
-                Intent(this, VmSupervisorService::class.java)
-                    .setAction(ACTION_STOP_NATIVE_SESSION)
-                    .putExtra(EXTRA_SESSION_TOKEN, stopToken),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            builder.addAction(0, getString(R.string.notification_stop), stop)
-        }
-        return builder.build()
-    }
-
     private fun updateNotification(text: String) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIFICATION_ID, buildStatusNotification(text))
-    }
-
-    private fun updateNativeNotification() {
-        val token = nativeSessionToken ?: return
-        val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(
-            NOTIFICATION_ID,
-            buildStatusNotification(getString(R.string.notification_native_running), token),
-        )
+        nm.notify(NOTIFICATION_ID, vmNotification(text).build())
     }
 
     companion object {
@@ -293,12 +208,24 @@ class VmSupervisorService : Service() {
         const val ACTION_START_AVF = "org.openavm.action.START_AVF"
         const val ACTION_STOP_AVF = "org.openavm.action.STOP_AVF"
         const val ACTION_RESIZE_DISPLAY = "org.openavm.action.RESIZE_DISPLAY"
-        const val ACTION_KEEP_NATIVE_ALIVE = "org.openavm.action.KEEP_NATIVE_ALIVE"
-        const val ACTION_STOP_NATIVE_ALIVE = "org.openavm.action.STOP_NATIVE_ALIVE"
-        const val ACTION_STOP_NATIVE_SESSION = "org.openavm.action.STOP_NATIVE_SESSION"
         const val EXTRA_LAUNCH_SPEC_JSON = "launch_spec_json"
         const val EXTRA_DISPLAY_WIDTH = "display_width"
         const val EXTRA_DISPLAY_HEIGHT = "display_height"
-        const val EXTRA_SESSION_TOKEN = "session_token"
     }
 }
+
+internal fun Service.ensureVmChannel() {
+    getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+        NotificationChannel(
+            VmSupervisorService.CHANNEL_ID, getString(R.string.notification_vm_channel),
+            NotificationManager.IMPORTANCE_LOW,
+        ),
+    )
+}
+
+internal fun Service.vmNotification(text: String): Notification.Builder =
+    Notification.Builder(this, VmSupervisorService.CHANNEL_ID)
+        .setContentTitle("OpenAVM")
+        .setContentText(text)
+        .setSmallIcon(R.drawable.ic_layers)
+        .setOngoing(true)

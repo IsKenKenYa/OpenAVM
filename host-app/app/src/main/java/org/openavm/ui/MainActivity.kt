@@ -1,10 +1,10 @@
 package org.openavm.ui
 
-import android.content.BroadcastReceiver
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.SharedPreferences
 import android.content.Intent
 import android.graphics.Bitmap
@@ -91,6 +91,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -100,6 +101,7 @@ import org.openavm.avf.MicrodroidCheck
 import org.openavm.nativebridge.NativeEnvelopeParser
 import org.openavm.nativebridge.OpenAvmNativeBridge
 import org.openavm.nativebridge.QuirkDecisionModel
+import org.openavm.service.NativeSessionService
 import org.openavm.service.VmSupervisorService
 import org.openavm.storage.ImageSlot
 import org.openavm.storage.RomSafImporter
@@ -167,6 +169,9 @@ class MainActivity : ComponentActivity() {
 
 private const val START_FULLSCREEN = "start_fullscreen"
 private const val SELECTED_OTA = "selected_ota_id"
+private const val NATIVE_SESSION_PREFS = "openavm_native_session"
+private const val ACTIVE_TOKEN = "active_token"
+private const val NOTIFICATION_ASKED = "notification_asked"
 
 @Composable
 private fun previewScreen(fullscreen: Boolean): AppOsScreen {
@@ -224,18 +229,10 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = ota?.id ?: "gsi"
     var userspace by remember(destination) { mutableStateOf(UserspaceState()) }
-    val sessionPrefs = remember(context) {
-        context.getSharedPreferences("openavm_native_session", Context.MODE_PRIVATE)
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // Android can run a foreground service without drawer access. In-app Stop stays available.
     }
     var reclaimed by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        val stale = withContext(Dispatchers.IO) {
-            sessionPrefs.getString("active_token", null)?.also {
-                sessionPrefs.edit().remove("active_token").apply()
-            }
-        }
-        if (stale != null) reclaimed = true
-    }
     LaunchedEffect(destination, reclaimed) {
         if (reclaimed && !userspace.running) {
             userspace = userspace.copy(notice = resources.getString(R.string.start_session_reclaimed))
@@ -247,10 +244,14 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var activeSession by remember { mutableStateOf<AppOsSession?>(null) }
     var trimCached by remember(destination, revision, activeSession) { mutableStateOf(false) }
     val savedGpu = remember { mutableStateMapOf<String, String>() }
-    var gpu by remember(destination, revision, activeSession, restoring) {
-        mutableStateOf(if (activeSession == null) GuestGpuSettings.read(savedGpu, destination) else null)
+    var cachedGpu by remember { mutableStateOf<GuestGpuSettings?>(null) }
+    // The pinned framework uses hardware-only wallpaper and blur effects, also
+    // when starting to install an APK. Other images retain their existing default.
+    val defaultGpu = cachedGpu.takeIf { ota?.pinnedFramework == true }
+    var gpu by remember(destination, revision, activeSession, restoring, defaultGpu) {
+        mutableStateOf(if (activeSession == null) GuestGpuSettings.read(savedGpu, destination, defaultGpu) else null)
     }
-    var rememberGpu by remember(destination, revision, activeSession, restoring) { mutableStateOf(gpu != null) }
+    var rememberGpu by remember(destination, revision, activeSession, restoring, defaultGpu) { mutableStateOf(gpu != null) }
     var networkPrefs by remember { mutableStateOf<SharedPreferences?>(null) }
     val networkChoices = remember { mutableStateMapOf<String, Boolean>() }
     val internet = GuestNetworkSettings.read(networkChoices, destination)
@@ -323,7 +324,11 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     }
     fun rememberGpuForSystem(enabled: Boolean) {
         rememberGpu = enabled
-        if (!enabled) forgetGpu(destination)
+        if (!enabled && defaultGpu != null) {
+            val key = GuestGpuSettings.key(destination)
+            savedGpu[key] = GuestGpuSettings.OFF
+            displaySettings?.edit { putString(key, GuestGpuSettings.OFF) }
+        } else if (!enabled) forgetGpu(destination)
     }
     // The launch switches are consumed before the first frame. Keep showing the mode
     // handed to the renderer until the session ends, including while importing an APK.
@@ -392,30 +397,38 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         guestCheck = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 if (native) {
-                    val session = AppOsSession(screen, gpuMode)
+                    val session = AppOsSession(screen, gpuMode, preparation = coroutineContext.job)
+                    NativeSessionService.start(context.applicationContext, session)
                     activeSession = session
                     nativeSession = session
                     reclaimed = false
-                    withContext(Dispatchers.IO) {
-                        if (!sessionPrefs.edit().putString("active_token", session.token).commit()) {
+                    val askPermission = withContext(Dispatchers.IO) {
+                        val prefs = context.getSharedPreferences(NATIVE_SESSION_PREFS, Context.MODE_PRIVATE)
+                        val ask = !prefs.getBoolean(NOTIFICATION_ASKED, false) &&
+                            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        if (!prefs.edit().putString(ACTIVE_TOKEN, session.token).commit()) {
                             Log.w("OpenAVM", "无法保存原生会话回收标记")
                         }
+                        ask
                     }
-                    runCatching {
-                        context.startForegroundService(Intent(context, VmSupervisorService::class.java)
-                            .setAction(VmSupervisorService.ACTION_KEEP_NATIVE_ALIVE)
-                            .putExtra(VmSupervisorService.EXTRA_SESSION_TOKEN, session.token))
-                    }.onFailure { Log.e("OpenAVM", "无法启动原生会话前台通知", it) }
+                    if (askPermission && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        withContext(Dispatchers.IO) {
+                            context.getSharedPreferences(NATIVE_SESSION_PREFS, Context.MODE_PRIVATE)
+                                .edit { putBoolean(NOTIFICATION_ASKED, true) }
+                        }
+                    }
                     if (gpuMode != null) {
                         gpu = null
                         rememberGpu = false
                     }
                     // Consume the previous success before starting the renderer, including across process death.
                     if (saveGpu != null) {
-                        savedGpu.remove(gpuKey)
+                        if (defaultGpu == null) savedGpu.remove(gpuKey) else savedGpu[gpuKey] = GuestGpuSettings.OFF
                         val prefs = requireNotNull(displaySettings)
                         val consumed = withContext(Dispatchers.IO) {
-                            !prefs.contains(gpuKey) || prefs.edit().remove(gpuKey).commit()
+                            if (defaultGpu != null) prefs.edit().putString(gpuKey, GuestGpuSettings.OFF).commit()
+                            else !prefs.contains(gpuKey) || prefs.edit().remove(gpuKey).commit()
                         }
                         check(consumed) {
                             resources.getString(R.string.settings_gpu_reset_failed)
@@ -467,14 +480,17 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 guestFrame = null
                 guestInput = null
                 activeSession = null
-                nativeSession?.let {
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        sessionPrefs.edit().remove("active_token").commit()
+                nativeSession?.let { session ->
+                    try {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            val prefs = context.getSharedPreferences(NATIVE_SESSION_PREFS, Context.MODE_PRIVATE)
+                            if (prefs.getString(ACTIVE_TOKEN, null) == session.token &&
+                                !prefs.edit().remove(ACTIVE_TOKEN).commit()
+                            ) Log.w("OpenAVM", "无法清除原生会话回收标记")
+                        }
+                    } finally {
+                        NativeSessionService.finish(context.applicationContext, session)
                     }
-                    runCatching {
-                        context.startForegroundService(Intent(context, VmSupervisorService::class.java)
-                            .setAction(VmSupervisorService.ACTION_STOP_NATIVE_ALIVE))
-                    }.onFailure { Log.e("OpenAVM", "无法停止原生会话前台通知", it) }
                 }
                 if (apk != null) {
                     val outcome = installStatus?.takeUnless { it == GuestInstallStatus.PENDING }
@@ -562,21 +578,6 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(c: Context?, intent: Intent?) {
-                val token = intent?.getStringExtra(VmSupervisorService.EXTRA_SESSION_TOKEN) ?: return
-                activeSession?.stopFrom(token)
-            }
-        }
-        context.registerReceiver(
-            receiver,
-            IntentFilter(VmSupervisorService.ACTION_STOP_NATIVE_SESSION),
-            Context.RECEIVER_NOT_EXPORTED,
-        )
-        onDispose { context.unregisterReceiver(receiver) }
-    }
-
     fun startMicrodroid(quickCheck: Boolean) {
         if (isBusy) return
         val stop = CompletableDeferred<Unit>()
@@ -638,6 +639,12 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     }
 
     LaunchedEffect(Unit) {
+        if (!NativeSessionService.active) {
+            reclaimed = withContext(Dispatchers.IO) {
+                val prefs = context.getSharedPreferences(NATIVE_SESSION_PREFS, Context.MODE_PRIVATE)
+                prefs.contains(ACTIVE_TOKEN).also { if (it) prefs.edit { remove(ACTIVE_TOKEN) } }
+            }
+        }
         val existing = withContext(Dispatchers.IO) {
             val imgDir = File(context.filesDir, "images")
             buildMap {
@@ -649,9 +656,9 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 }
             }
         }
-        val (prefs, saved, gpuAvailable) = withContext(Dispatchers.IO) {
+        val (prefs, saved, availableMode) = withContext(Dispatchers.IO) {
             val preferences = context.getSharedPreferences("guest_display_rates", Context.MODE_PRIVATE)
-            Triple(preferences, preferences.all, BuildConfig.GFX_DESKTOP && GuestGpuSettings.hasBaseDriver(context.cacheDir))
+            Triple(preferences, preferences.all, if (BuildConfig.GFX_DESKTOP) GuestGpuSettings.cachedMode(context.cacheDir) else null)
         }
         val (netPrefs, choices) = withContext(Dispatchers.IO) {
             val preferences = context.getSharedPreferences("guest_network", Context.MODE_PRIVATE)
@@ -662,9 +669,10 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
             if (value is Boolean) networkChoices[key] = value
         }
         displaySettings = prefs
+        cachedGpu = availableMode
         startFullscreen = saved[START_FULLSCREEN] == true
         for ((slot, value) in saved) {
-            if (gpuAvailable && slot.startsWith(GuestGpuSettings.PREFIX) && value is String) savedGpu[slot] = value
+            if (availableMode != null && slot.startsWith(GuestGpuSettings.PREFIX) && value is String) savedGpu[slot] = value
             AppOsFrameCap.entries.firstOrNull { it.name == value }?.let { frameCaps[slot] = it }
         }
         importedPaths.putAll(existing)

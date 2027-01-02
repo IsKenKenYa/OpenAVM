@@ -44,4 +44,20 @@ class GuestGpuSettingsTest {
         folder.newFolder("gles", "openavm-goldfish-17096306")
         assertTrue(GuestGpuSettings.hasBaseDriver(folder.root.resolve("gles")))
     }
+
+    @Test fun frameworkDefaultRequiresBaseDriverAndHonorsOptOutAndCrashGuard() {
+        val slot = "ota.framework"
+        val saved = mutableMapOf<String, String>()
+        assertNull(GuestGpuSettings.cachedMode(folder.root))
+        folder.newFolder("openavm-goldfish-17096306")
+        assertEquals(GuestGpuSettings.FITTED, GuestGpuSettings.cachedMode(folder.root))
+        folder.newFolder("openavm-goldfish-17096306-vulkan")
+        val mode = GuestGpuSettings.cachedMode(folder.root)
+        assertEquals(GuestGpuSettings.FITTED_VK, GuestGpuSettings.read(saved, slot, mode))
+        assertNull(GuestGpuSettings.read(saved, "gsi"))
+        saved[GuestGpuSettings.key(slot)] = GuestGpuSettings.OFF
+        assertNull(GuestGpuSettings.read(saved, slot, mode))
+        saved[GuestGpuSettings.key(slot)] = GuestGpuSettings.PHYSICAL.name
+        assertEquals(GuestGpuSettings.PHYSICAL, GuestGpuSettings.read(saved, slot, mode))
+    }
 }

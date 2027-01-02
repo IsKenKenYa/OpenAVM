@@ -18,7 +18,9 @@
     <string name="flow_probe_start">正在探测宿主虚拟化能力</string>
     <string name="flow_probe_stopped">检查已停止</string>
     <string name="flow_vm_ended">虚拟机会话已结束</string>
-    <string name="start_session_reclaimed">后台虚拟机已被系统回收，实例数据已保留。</string>
+    <string name="start_session_reclaimed">上次会话意外结束，请重新启动虚拟机。</string>
+    <string name="notification_vm_channel">虚拟机运行状态</string>
+    <string name="notification_service_failed">无法启动虚拟机前台服务。</string>
     <string name="notification_stop">停止</string>
     <string name="notification_native_running">虚拟机运行中</string>
     <string name="flow_probe_gsi_error">GSI 原生接口不可用 · %1$s</string>

@@ -40,10 +40,10 @@ class AppOsRuntimeTest {
         session.cancelAndJoin()
         assertTrue(session.isCancelled)
         assertTrue(AppOsRuntime.exclusiveSession { true })
-        assertEquals(prior + "run=a gpu hz=144 posted=true native_swaps=203\n" +
-            "run=a process=init stop=CANCELLED\n" +
+        assertEquals(prior + "run=a process=init stop=CANCELLED\n" +
             "run=a boot stage=PREPARING\n" +
-            "run=a end=CANCELLED exit=unknown timedOut=false pipeIncomplete=false\n", log.readText())
+            "run=a end=CANCELLED exit=unknown timedOut=unknown pipeIncomplete=unknown\n" +
+            "run=a gpu hz=144 posted=true native_swaps=203\n", log.readText())
     }
 
     @Test fun cancellationNeverDuplicatesAnOutcomeOrChangesTheNextRun() = runBlocking {
@@ -60,7 +60,7 @@ class AppOsRuntimeTest {
         repeat(2) { cancelInit() }
         assertEquals(prior + "run=a process=init stop=CANCELLED\n" +
             "run=a boot stage=PREPARING\n" +
-            "run=a end=CANCELLED exit=unknown timedOut=false pipeIncomplete=false\n", log.readText())
+            "run=a end=CANCELLED exit=unknown timedOut=unknown pipeIncomplete=unknown\n", log.readText())
         for (existing in listOf(
             prior + "run=a stage=init exit=0 valid=true\n",
             prior + "run=a process=init exit=0 timedOut=false\n" +
@@ -73,7 +73,7 @@ class AppOsRuntimeTest {
         }
     }
 
-    @Test fun cancellationAfterPreparationIsRecordedWithoutDuplicating() = runBlocking {
+    @Test fun cancellationDuringPreparationRecordsTheCurrentStep() = runBlocking {
         val log = folder.newFile()
         val prior = "run=a build=test slot=gsi\n" +
             "run=a process=loader exit=0 timedOut=false ms=1 valid=true stdout=0 stderr=0 pipeIncomplete=false\n" +
@@ -82,29 +82,29 @@ class AppOsRuntimeTest {
         val cancelled = CancellationException()
         val failure = runCatching {
             AppOsRuntime.withInitDiagnostics(
-                log, "a", { null }, { StageSnapshot(BootStage.SYSTEM_SERVICES) },
+                log, "a", { null }, step = { "linker" },
             ) { throw cancelled }
         }.exceptionOrNull()
         assertSame(cancelled, failure)
-        assertEquals(prior + "run=a process=init stop=CANCELLED\n" +
-            "run=a boot stage=SYSTEM_SERVICES\n" +
-            "run=a end=CANCELLED exit=unknown timedOut=false pipeIncomplete=false\n", log.readText())
+        assertEquals(prior + "run=a process=linker stop=CANCELLED\n" +
+            "run=a boot stage=PREPARING\n" +
+            "run=a end=CANCELLED exit=unknown timedOut=unknown pipeIncomplete=unknown\n", log.readText())
     }
 
-    @Test fun cancellationWithUnavailableKernelLogReportsUnknownStage() = runBlocking {
+    @Test fun cancellationWithUnavailableInitOutputReportsUnknownStage() = runBlocking {
         val log = folder.newFile()
         val prior = "run=a build=test slot=gsi\n"
         log.writeText(prior)
         val cancelled = CancellationException()
         val failure = runCatching {
             AppOsRuntime.withInitDiagnostics(
-                log, "a", { null }, { StageSnapshot(BootStage.PREPARING, "KMSG_UNAVAILABLE") },
+                log, "a", { null }, { BootTracker("a").cancel("a", "INIT_UNAVAILABLE")!! },
             ) { throw cancelled }
         }.exceptionOrNull()
         assertSame(cancelled, failure)
         assertEquals(prior + "run=a process=init stop=CANCELLED\n" +
-            "run=a boot stage=UNKNOWN reason=KMSG_UNAVAILABLE\n" +
-            "run=a end=CANCELLED exit=unknown timedOut=false pipeIncomplete=false\n", log.readText())
+            "run=a boot stage=UNKNOWN reason=INIT_UNAVAILABLE\n" +
+            "run=a end=CANCELLED exit=unknown timedOut=unknown pipeIncomplete=unknown\n", log.readText())
     }
 
     private val policyLoad = "[    0.402000] init: Loading SELinux policy"
@@ -155,64 +155,109 @@ class AppOsRuntimeTest {
 
     private fun bootedLog() = servicesLog() + "\n" + listOf(bootAnimationExit, bootCompleted).joinToString("\n")
 
-    @Test fun stageRequiresEvidenceAndNeverTreatsFrameOrBootCompletedAsDesktop() {
+    @Test fun bootStagesUseOrderedRecordsForTheCurrentProfile() {
         assertEquals(BootStage.PREPARING, AppOsRuntime.bootStage(preparationLog()))
         assertEquals(BootStage.APEX, AppOsRuntime.bootStage(apexLog()))
         assertEquals(BootStage.ZYGOTE, AppOsRuntime.bootStage(zygoteLog()))
         assertEquals(BootStage.SYSTEM_SERVICES, AppOsRuntime.bootStage(servicesLog()))
-        // boot_completed alone does not prove a visible lock screen or desktop.
-        assertEquals(BootStage.SYSTEM_SERVICES, AppOsRuntime.bootStage("${servicesLog()}\n$bootCompleted"))
-        // A session-wide frame count or a first frame alone is only FIRST_FRAME.
-        assertEquals(BootStage.FIRST_FRAME, AppOsRuntime.bootStage(servicesLog(), frameSeen = true))
-        assertEquals(BootStage.FIRST_FRAME, AppOsRuntime.bootStage("${servicesLog()}\n$streamFirstFrame"))
-        // Pre-boot frame/input and session totals cannot prove post-boot stages.
-        val software = "${servicesLog()}\n$streamFirstFrame\n$bootAnimationExit\n$bootCompleted\n$touchQueued"
-        assertEquals(BootStage.FIRST_FRAME, AppOsRuntime.bootStage(software, frameSeen = true))
-        assertEquals(BootStage.FIRST_FRAME, AppOsRuntime.bootStage(bootedLog(), frameSeen = true))
-        assertEquals(BootStage.LOCK_SCREEN, AppOsRuntime.bootStage(
-            "${servicesLog()}\n$touchQueued\n$bootAnimationExit\n$bootCompleted\n$previewFrame"))
-        // A frame after boot alone (fallback preview) proves the lock screen, not the desktop.
-        val fallback = "${bootedLog()}\n$previewFrame"
-        assertEquals(BootStage.LOCK_SCREEN, AppOsRuntime.bootStage(fallback))
-        // Wake key alone is not desktop interaction.
-        assertEquals(BootStage.LOCK_SCREEN, AppOsRuntime.bootStage("$fallback\n$wakeQueued"))
-        assertEquals(BootStage.DESKTOP_READY, AppOsRuntime.bootStage("$fallback\n$touchQueued"))
-        assertEquals(BootStage.DESKTOP_READY, AppOsRuntime.bootStage("$fallback\n$navigationQueued"))
-        // Both frame and input must be ordered after boot completion/bootanim exit.
-        assertEquals(BootStage.DESKTOP_READY, AppOsRuntime.bootStage("${bootedLog()}\n$touchQueued\n$previewFrame"))
-        assertEquals(BootStage.APP_INSTALLED,
-            AppOsRuntime.bootStage(bootedLog(), install = InstallEvidence(true, false)))
-        assertEquals(BootStage.APP_OPENED,
-            AppOsRuntime.bootStage(bootedLog(), install = InstallEvidence(true, true)))
+        assertEquals(BootStage.APEX, AppOsRuntime.bootStage("$serverQuery\n$zygoteStart\n$apexActivated"))
+        assertEquals(BootStage.APEX, AppOsRuntime.bootStage("$apexActivated\n$serverQuery"))
+        val framework = AppOsSource.Ota("cp", framework = true)
+        val cpLog = servicesLog().replace("44 packages", "39 packages").replace("889797", "1173233")
+        assertEquals(BootStage.SYSTEM_SERVICES, AppOsRuntime.bootStage(cpLog, framework))
+        assertEquals(BootStage.PREPARING, AppOsRuntime.bootStage(cpLog))
+        assertEquals(BootStage.PREPARING, AppOsRuntime.bootStage(servicesLog(), framework))
+        assertEquals(BootStage.PREPARING, AppOsRuntime.bootStage("sys.boot_completed=1\n<6>$bootCompleted"))
     }
 
-    @Test fun kernelFallbackStagesRequireOrderedEvidenceAndUnknownOnMissingLog() {
-        val apex = "<6>apexd: Activated 44 packages. duration=100ms"
-        assertEquals(BootStage.PREPARING, kernelBootStage(apex, 39))
-        assertEquals(BootStage.APEX, kernelBootStage(apex, 44))
-        val zygote = "<6>init: ... started service 'zygote' has pid 300"
-        assertEquals(BootStage.ZYGOTE, kernelBootStage("$apex\n$zygote", 44))
-        val server = "<6>servicemanager: Caller(pid=400,uid=1000,sid=u:r:system_server:s0) " +
-            "Could not find android.hardware.health.IHealth/default in the VINTF manifest."
-        assertEquals(BootStage.SYSTEM_SERVICES, kernelBootStage("$apex\n$zygote\n$server", 44))
-        // System services without a proven Zygote start stay at APEX.
-        assertEquals(BootStage.APEX, kernelBootStage("$apex\n$server", 44))
-        assertEquals(StageSnapshot(BootStage.PREPARING, "KMSG_UNAVAILABLE"),
-            kernelStageSnapshot(null, 44, BootStage.PREPARING))
-        assertEquals(StageSnapshot(BootStage.APEX), kernelStageSnapshot(null, 44, BootStage.APEX))
-        assertEquals(StageSnapshot(BootStage.SYSTEM_SERVICES),
-            kernelStageSnapshot("$apex\n$zygote\n$server", 44, BootStage.PREPARING))
-        val longLog = buildString {
-            append("BEGIN\n")
-            repeat(200_000) { append("x\n") }
-            append("<6>apexd: Activated 44 packages. duration=1ms\n")
+    @Test fun framesAndQueuedInputNeverProveTheContentsOfTheScreen() {
+        val id = "12345678-90ab-cdef-1234-567890abcdef"
+        val boot = bootedLog()
+        assertEquals(BootStage.FIRST_FRAME, AppOsRuntime.bootStage(streamFirstFrame))
+        assertEquals(BootStage.FIRST_FRAME, AppOsRuntime.bootStage(servicesLog(), frameSeen = true))
+        assertEquals(BootStage.BOOT_COMPLETED, AppOsRuntime.bootStage(boot, frameSeen = true))
+        assertEquals(BootStage.BOOT_COMPLETED, AppOsRuntime.bootStage("$streamFirstFrame\n$boot"))
+        assertEquals(BootStage.POST_BOOT_FRAME, AppOsRuntime.bootStage("$boot\n$streamFirstFrame"))
+        val preview = "$boot\n$previewFrame"
+        assertEquals(BootStage.BOOT_COMPLETED, AppOsRuntime.bootStage(preview))
+        assertEquals(BootStage.BOOT_COMPLETED, AppOsRuntime.bootStage(preview, runId = "other"))
+        assertEquals(BootStage.POST_BOOT_FRAME, AppOsRuntime.bootStage(preview, runId = id))
+        for (input in listOf(touchQueued, navigationQueued, wakeQueued)) {
+            assertEquals(BootStage.BOOT_COMPLETED, AppOsRuntime.bootStage("$boot\n$input"))
+            assertEquals(BootStage.POST_BOOT_FRAME, AppOsRuntime.bootStage("$preview\n$input", runId = id))
         }
-        assertTrue(longLog.length > 256 * 1024)
-        val tail = readKernelTail(longLog.byteInputStream())
-        assertFalse("BEGIN" in tail)
-        assertTrue(tail.length <= 256 * 1024)
-        assertTrue("<6>apexd: Activated 44 packages. duration=1ms" in tail)
-        assertEquals(BootStage.APEX, kernelBootStage(tail, 44))
+        assertEquals(BootStage.APP_INSTALLED,
+            AppOsRuntime.bootStage(boot, install = InstallEvidence(true, false)))
+        assertEquals(BootStage.APP_OPENED,
+            AppOsRuntime.bootStage(boot, install = InstallEvidence(true, true)))
+    }
+
+    @Test fun cancellationAfterUserStopRetainsTheFinalExitAndFilteredNetworkRecords() = runBlocking {
+        val log = folder.newFile().apply { writeText("run=a build=test slot=gsi\n") }
+        val tracker = BootTracker("a")
+        val cancelled = CancellationException()
+        val diagnostics = bootedLog() + "\nappos-kernel: openavm-dns: ndk-answer\n" +
+            "appos-kernel: openavm-outbound: dial-timeout\n" +
+            "appos-kernel: openavm-dns: ndk-answer private.example"
+        val failure = runCatching {
+            AppOsRuntime.withInitDiagnostics(log, "a", { "gpu invalid" }, { tracker.cancel("a")!! }) {
+                AppOsRuntime.recordInit(
+                    log, tracker, AppOsSource.Gsi, GuestOutput(143, "", false, diagnostics, pipeIncomplete = true),
+                    AppOsSession.End.USER, 100, frameSeen = true, counters = "gpu hz=144 posted=true",
+                    cancelled = false, requestedInstall = false,
+                )
+                throw cancelled
+            }
+        }.exceptionOrNull()
+        assertSame(cancelled, failure)
+        val report = tracker.cancel("a")!!
+        assertEquals(BootStage.BOOT_COMPLETED, report.stage)
+        assertEquals(EndReason.USER, report.end)
+        assertEquals(143, report.exitCode)
+        assertEquals(true, report.pipeIncomplete)
+        assertTrue("openavm-dns: ndk-answer" in report.events)
+        assertTrue("openavm-outbound: dial-timeout" in report.events)
+        val lines = log.readLines()
+        assertEquals("run=a end=USER exit=143 timedOut=false pipeIncomplete=true",
+            lines.single { it.startsWith("run=a end=") })
+        assertEquals("run=a gpu hz=144 posted=true", lines.single { it.startsWith("run=a gpu ") })
+        assertTrue("run=a openavm-outbound: dial-timeout" in lines)
+        assertFalse(lines.any { "private.example" in it })
+    }
+
+    @Test fun cancellationCanFlushAnAlreadyFrozenTimeoutWithoutChangingIt() = runBlocking {
+        val log = folder.newFile().apply { writeText("run=a build=test slot=gsi\n") }
+        val tracker = BootTracker("a")
+        val frozen = tracker.finish("a", null, timedOut = true, exitCode = 143,
+            pipeIncomplete = true, events = listOf("openavm-dns: ndk-failure"))!!
+        val cancelled = CancellationException()
+        val failure = runCatching {
+            AppOsRuntime.withInitDiagnostics(log, "a", { null }, { tracker.cancel("a")!! }) {
+                throw cancelled
+            }
+        }.exceptionOrNull()
+        assertSame(cancelled, failure)
+        assertSame(frozen, tracker.report)
+        assertTrue("run=a end=TIMEOUT exit=143 timedOut=true pipeIncomplete=true" in log.readLines())
+        assertTrue("run=a openavm-dns: ndk-failure" in log.readLines())
+    }
+
+    @Test fun cancellationDuringInitKeepsTheReapedExitCodeAndInstallReceipt() {
+        val log = folder.newFile().apply { writeText("run=a build=test slot=ota\nrun=a install=OPEN_FAILED\n") }
+        val tracker = BootTracker("a")
+        val report = AppOsRuntime.recordInit(
+            log, tracker, AppOsSource.Ota("cp", framework = true),
+            GuestOutput(137, "", false, "appos-kernel: openavm-ethernet: configured"),
+            null, 200, frameSeen = false, counters = null, cancelled = true, requestedInstall = true,
+        )
+        assertEquals(EndReason.CANCELLED, report.end)
+        assertEquals(137, report.exitCode)
+        assertEquals(false, report.timedOut)
+        assertEquals(false, report.pipeIncomplete)
+        assertEquals(BootStage.APP_INSTALLED, report.stage)
+        assertTrue("openavm-ethernet: configured" in report.events)
+        assertSame(report, tracker.cancel("a"))
+        assertTrue("run=a end=CANCELLED exit=137 timedOut=false pipeIncomplete=false" in log.readLines())
     }
 
     @Test fun endReasonSeparatesUserStopTimeoutSignalAndCrash() {
@@ -233,7 +278,7 @@ class AppOsRuntimeTest {
 
     @Test fun trackerFreezesVerifiedUserStopAndIgnoresLateOrForeignEvents() {
         val tracker = BootTracker("run-1")
-        assertTrue(tracker.advance("run-1", BootStage.DESKTOP_READY))
+        assertTrue(tracker.advance("run-1", BootStage.POST_BOOT_FRAME))
         assertFalse(tracker.advance("old-run", BootStage.APP_OPENED))
         assertFalse(tracker.observeFrame("old-run"))
         assertFalse(tracker.observeInstall("old-run", InstallEvidence(true, true)))
@@ -241,10 +286,10 @@ class AppOsRuntimeTest {
             "run-1", AppOsSession.End.USER, timedOut = false, exitCode = 143,
             pipeIncomplete = false, evidence = "SERVER_HAL_QUERY",
         )!!
-        assertEquals(BootStage.DESKTOP_READY, report.stage)
+        assertEquals(BootStage.POST_BOOT_FRAME, report.stage)
         assertEquals(EndReason.USER, report.end)
         assertEquals(143, report.exitCode)
-        assertFalse(report.timedOut)
+        assertEquals(false, report.timedOut)
         assertEquals("SERVER_HAL_QUERY", report.evidence)
         // Old stage/end events cannot overwrite the verified user stop.
         assertFalse(tracker.advance("run-1", BootStage.SYSTEM_SERVICES))
@@ -252,7 +297,7 @@ class AppOsRuntimeTest {
         assertFalse(tracker.observeInstall("run-1", InstallEvidence(true, true)))
         assertEquals(report, tracker.finish("run-1", null, timedOut = false, exitCode = 1))
         assertEquals(report, tracker.cancel("run-1"))
-        assertEquals(BootStage.DESKTOP_READY, tracker.stage)
+        assertEquals(BootStage.POST_BOOT_FRAME, tracker.stage)
         assertNull(tracker.finish("old-run", AppOsSession.End.USER, timedOut = false, exitCode = 143))
         assertNull(tracker.cancel("old-run"))
     }
@@ -280,19 +325,21 @@ class AppOsRuntimeTest {
         assertEquals(EndReason.CANCELLED, cancelled.end)
         assertEquals(BootStage.APEX, cancelled.stage)
         assertNull(cancelled.exitCode)
+        assertNull(cancelled.timedOut)
+        assertNull(cancelled.pipeIncomplete)
         assertNull(cancelled.evidence)
         assertNull(cancelled.stageUnknownReason)
-        assertFalse(cancel.advance("k", BootStage.DESKTOP_READY))
+        assertFalse(cancel.advance("k", BootStage.POST_BOOT_FRAME))
         assertEquals(cancelled, cancel.finish("k", AppOsSession.End.USER, timedOut = false, exitCode = 0))
 
-        val unknown = BootTracker("u").cancel("u", "KMSG_UNAVAILABLE")!!
+        val unknown = BootTracker("u").cancel("u", "INIT_UNAVAILABLE")!!
         assertEquals(BootStage.PREPARING, unknown.stage)
         assertEquals(EndReason.CANCELLED, unknown.end)
-        assertEquals("KMSG_UNAVAILABLE", unknown.stageUnknownReason)
+        assertEquals("INIT_UNAVAILABLE", unknown.stageUnknownReason)
     }
 
     @Test fun consecutiveRunsAndInstanceSwitchesKeepEvidenceSeparate() {
-        val stages = listOf(BootStage.APEX, BootStage.SYSTEM_SERVICES, BootStage.DESKTOP_READY)
+        val stages = listOf(BootStage.APEX, BootStage.SYSTEM_SERVICES, BootStage.POST_BOOT_FRAME)
         for ((index, expected) in stages.withIndex()) {
             val id = "run-$index"
             val tracker = BootTracker(id)
@@ -308,7 +355,7 @@ class AppOsRuntimeTest {
         }
         // Only the real GuestInstall.kt verdict tokens are accepted.
         val log = "run=gsi install=VERIFIED\n" +
-            "run=ota install=OPEN_REQUESTED package=com.example\n" +
+            "run=ota install=OPEN_REQUESTED\n" +
             "run=fail install=OPEN_FAILED\n" +
             "run=mis install=MISMATCH\n"
         assertEquals(InstallEvidence(true, false), installEvidence(log, "gsi"))
@@ -316,6 +363,8 @@ class AppOsRuntimeTest {
         assertEquals(InstallEvidence(true, false), installEvidence(log, "fail"))
         assertEquals(InstallEvidence(false, false), installEvidence(log, "mis"))
         assertEquals(InstallEvidence(false, false), installEvidence(log, "other"))
+        assertEquals(InstallEvidence(), installEvidence(log + log, "ota"))
+        assertEquals(InstallEvidence(), installEvidence("run=ota install=OPEN_REQUESTED extra", "ota"))
     }
 
     @Test fun failureReceiptsDoNotCopyPrivatePathsOrSerialNumbers() {
@@ -450,6 +499,11 @@ class AppOsRuntimeTest {
         val fallback = "Goldfish Vulkan verification failed (13), using GLES"
         val old = "Guest Goldfish 17096306 graphics verified"
         val ring = "$selected asg=true"
+        val current = "$ring mesa=true gralloc_pair=true"
+        assertEquals(
+            listOf(current),
+            AppOsRuntime.displayEvents("appos-kernel: $current\nappos-kernel: $current fd=4", "a".repeat(32)),
+        )
         val pipe = "$old vulkan=false asg=false"
         val log = listOf(old, selected, signal, ring, pipe, "$signal fd=52", fallback, "$selected /private/file",
             "$selected asg=unknown", "$old vulkan=false asg=true", "$ring fd=54",
