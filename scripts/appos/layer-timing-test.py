@@ -21,6 +21,7 @@ POLL_TS = [
 METRIC_STEPS = {
     "sessions": 1, "compose_posts": 2, "native_swaps": 2,
     "gl_read_bytes": 1024, "ahb_read_bytes": 2048, "display_reads": 1,
+    "ahb_cpu_rgba": 1, "ahb_cpu_565": 0, "ahb_cpu_fallbacks": 0, "ahb_import_fails": 0,
     "vk_staged_bytes": 4096, "gl_to_vk_bytes": 512, "vk_to_gl_bytes": 256,
 }
 
@@ -45,7 +46,7 @@ def build_fixture(*, start=0, end=40_000_000_000,
                   poll_ts=None, frames=None, modes=None, regress=None, omit=()):
     poll_ts = POLL_TS if poll_ts is None else poll_ts
     frames = default_frames() if frames is None else frames
-    modes = [("host_vote_hz", 3_000_000_005, 144), ("app_hz", 3_500_000_000, 120)] if modes is None else modes
+    modes = [("host_vote_hz", 3_500_000_005, 144), ("app_hz", 3_500_000_005, 120)] if modes is None else modes
     track_names = ["sessions"] + [name for name in METRIC_STEPS if name != "sessions" and name not in omit]
     track_names += [name for name, _, _ in modes if name not in track_names]
     track_ids = {name: index for index, name in enumerate(track_names, 1)}
@@ -202,6 +203,16 @@ class FramePresentationTest(unittest.TestCase):
                 self.assertEqual(row["frame_id_span"], "[NULL]")
                 self.assertEqual(row["id_step_1"], "[NULL]")
                 self.assertEqual(row["queue_to_present_p50_ms"], "[NULL]")
+
+    def test_refresh_samples_do_not_leak_across_phases(self):
+        report = self.report(build_fixture(modes=[
+            ("host_vote_hz", 1_000_000_000, 144), ("app_hz", 2_000_000_000, 144),
+            ("app_hz", 6_000_000_000, 60), ("app_hz", 12_000_000_000, 120),
+        ]))
+        rows = {row["sample"]: row for row in report["presentation"]}
+        self.assertEqual(rows["steady"]["request_hz"], "unknown")
+        self.assertEqual(rows["steady"]["actual_hz"], "60,120")
+        self.assertEqual(rows["stop"]["actual_hz"], "unknown")
 
     def test_single_command_table_and_phase_counter_deltas(self):
         report = self.report(build_fixture(), phases=[("animation", 3.5, 4.5)])
@@ -368,6 +379,7 @@ class CompareReportTest(unittest.TestCase):
             "device": "synthetic-device", "apk_sha256": "synthetic-sha256",
             "driver": "synthetic-driver", "resolution": "1000x2000", "quality": "default", "thermal": "warm",
             "requested_hz": 144, "actual_hz": 120, "sustained_new_frames": False, "whole_device": False,
+            "sustained_fps": 144.0,
             "metrics": [
                 {"name": "offscreen_hwui", "kind": "throughput", "unit": "ops/s", "rounds": [
                     {"round": 1, "order": ["native", "guest"], "native": 100.0, "guest": 60.0},
@@ -422,6 +434,15 @@ class CompareReportTest(unittest.TestCase):
                 claim = REPORT["compare_report"](data)["claims"]["fps_144"]
                 self.assertEqual(claim["status"], "not_verified")
                 self.assertIn(reason, claim["reasons"])
+
+    def test_mode_or_checkbox_without_measured_frames_cannot_claim_144(self):
+        data = self.base()
+        data.update(actual_hz=144, sustained_new_frames=True, whole_device=True)
+        for rate in (None, 113.62, True, float("nan"), float("inf"), 180):
+            data["sustained_fps"] = rate
+            self.assertEqual(REPORT["compare_report"](data)["claims"]["fps_144"]["status"], "not_verified")
+        data.update(sustained_fps=144, actual_hz=float("nan"))
+        self.assertEqual(REPORT["compare_report"](data)["claims"]["fps_144"]["status"], "not_verified")
 
     def test_rejects_non_alternating_short_and_incomplete_rounds(self):
         short = self.base()

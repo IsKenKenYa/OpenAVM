@@ -293,7 +293,6 @@ internal fun GuestPreview(
             input.desktopPosts.filterNotNull().first { sample ->
                 val active = host.hasWindowFocus() && host.isShown && input.displaySurface != null
                 val appHz = if (active) reportedHz(host.display?.refreshRate ?: 0f) else 0
-                if (Trace.isEnabled()) Trace.setCounter("OpenAVM.app_hz", appHz.toLong())
                 trial.ready(sample, appHz)
             }
             retried = true
@@ -301,6 +300,18 @@ internal fun GuestPreview(
         val retry = retried && retryRate > 0f
         val rate = if (retry) retryRate else windowRate
         val modeId = if (retry) 0 else peakModeId
+        // A trace can start long after the peak-rate trial. Sample with the renderer
+        // counters, including after a mode change or a return from the background.
+        LaunchedEffect(host, input, frame.runId, rate) {
+            input?.desktopPosts?.filterNotNull()?.collect {
+                if (Trace.isEnabled()) {
+                    val active = host.hasWindowFocus() && host.isShown && input.displaySurface != null
+                    val hz = if (active) reportedHz(host.display?.refreshRate ?: 0f) else 0
+                    Trace.setCounter("OpenAVM.app_hz", hz.toLong())
+                    Trace.setCounter("OpenAVM.host_vote_hz", reportedHz(rate).toLong())
+                }
+            }
+        }
         DisposableEffect(window, rate, modeId) {
             window?.let { WindowCompat.enableEdgeToEdge(it) }
             val oldMode = window?.attributes?.preferredDisplayModeId
@@ -308,7 +319,6 @@ internal fun GuestPreview(
             val balanced = if (Build.VERSION.SDK_INT >= 35 && modeId != 0)
                 window?.attributes?.isFrameRatePowerSavingsBalanced else null
             if (window != null && rate > 0f) {
-                if (Trace.isEnabled()) Trace.setCounter("OpenAVM.host_vote_hz", reportedHz(rate).toLong())
                 window.attributes = window.attributes.apply {
                     preferredDisplayModeId = modeId
                     preferredRefreshRate = rate

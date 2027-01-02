@@ -10,10 +10,11 @@ per item, and refuses to claim 144 FPS or whole-device loss <30% without evidenc
 parse extracts metrics from the existing guest-smoke offscreen replay and DriverLab logs.
 
 compare input JSON: device, apk_sha256, driver, resolution, quality, thermal,
-requested_hz, actual_hz, sustained_new_frames, whole_device, metrics[{name, kind:
+requested_hz, actual_hz, sustained_new_frames, sustained_fps, whole_device, metrics[{name, kind:
 "throughput"|"duration", unit?, rounds[{order:["native","guest"]|["guest","native"],
-native, guest}]}]. The evidence flags are caller-attested; the tool only enforces
-that they are present and consistent before allowing a claim.
+native, guest}]}]. Caller-attested sustained_fps is the lowest sustained rate of
+distinct new frames presented over the measured runs, never a display mode or
+an offscreen benchmark. No evidence is inferred from the requested rate.
 """
 import argparse
 import csv
@@ -326,7 +327,7 @@ def trace_report(trace, processor=None, phases=(), fixture=None):
     )
     time_base = presentation[0].get("time_base") if presentation else None
     notes = [
-        "request_hz=OpenAVM.host_vote_hz; actual_hz=OpenAVM.app_hz (host-reported display refresh rate emitted during peak-rate trial, not independent physical-mode proof); absent -> unknown.",
+        "request_hz=OpenAVM.host_vote_hz; actual_hz=OpenAVM.app_hz (phase-local host display reports, not independent physical-mode proof); absent -> unknown.",
         "guest_submit=gfxstream compose_posts delta; host_recv=host SurfaceFlinger Queue events (queued_frames); swaps=native_swaps delta; presented=paired distinct PresentFenceSignaled timestamps.",
         "Native host traces have no OpenAVM Guest counters; guest_submit and swaps are reported as unknown rather than zero.",
         "cold_start=first 3.5 s (cold start/warm-up); steady=fixed animation/list window (its seconds column is the steady duration); stop=last 4 s (active stop); desktop=poll-aligned window; custom phases are seconds from capture start.",
@@ -414,12 +415,19 @@ def compare_report(data):
     requested_hz = data.get("requested_hz")
     actual_hz = data.get("actual_hz")
     sustained = data.get("sustained_new_frames")
+    sustained_fps = data.get("sustained_fps")
     whole = data.get("whole_device")
     fps_reasons = []
-    if isinstance(actual_hz, bool) or not isinstance(actual_hz, (int, float)) or actual_hz < 144:
+    if (isinstance(actual_hz, bool) or not isinstance(actual_hz, (int, float))
+            or not math.isfinite(actual_hz) or actual_hz < 144):
         fps_reasons.append("no compatible 144 Hz actual mode")
-    if sustained is not True:
+    if (sustained is not True or isinstance(sustained_fps, bool)
+            or not isinstance(sustained_fps, (int, float)) or not math.isfinite(sustained_fps)):
         fps_reasons.append("no sustained new-frame evidence")
+    elif sustained_fps < 144:
+        fps_reasons.append("sustained new-frame rate below 144 FPS")
+    elif not fps_reasons and sustained_fps > actual_hz:
+        fps_reasons.append("new-frame rate exceeds actual mode")
     if whole is not True:
         fps_reasons.append("no whole-device load evidence")
     loss_reasons = list(fps_reasons)
@@ -437,6 +445,7 @@ def compare_report(data):
         "requested_hz": requested_hz,
         "actual_hz": actual_hz,
         "sustained_new_frames": sustained,
+        "sustained_fps": sustained_fps,
         "whole_device": whole,
         "metrics": results,
         "claims": {
@@ -454,7 +463,7 @@ def render_compare(report):
     lines.append(
         f"evidence (caller-supplied): requested_hz={fmt(report['requested_hz'])} "
         f"actual_hz={fmt(report['actual_hz'])} sustained_new_frames={fmt(report['sustained_new_frames'])} "
-        f"whole_device={fmt(report['whole_device'])}"
+        f"sustained_fps={fmt(report['sustained_fps'])} whole_device={fmt(report['whole_device'])}"
     )
     rows = []
     for metric in report["metrics"]:

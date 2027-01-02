@@ -55,8 +55,8 @@ FROM measured;
 -- Start the workload 0.75 s into a 35 s trace. Never trim to observed frames.
 -- cold_start is the first 3.5 s (cold start/warmup), steady the fixed 27.5 s
 -- comparison window, stop the last 4 s (active stop). Request/actual refresh
--- come from OpenAVM.host_vote_hz / OpenAVM.app_hz; when absent the value is
--- reported as unknown, never guessed.
+-- come from OpenAVM.host_vote_hz / OpenAVM.app_hz. List all positive rates
+-- within the phase. Never carry a trial or another phase into a missing sample.
 WITH windows AS (
   SELECT 'desktop' AS sample,lo,hi,time_base,start_ts,end_ts FROM openavm_window
   UNION ALL
@@ -67,14 +67,11 @@ WITH windows AS (
   SELECT 'stop',end_ts-4000000000,end_ts,time_base,start_ts,end_ts FROM openavm_window
   /* OPENAVM_EXTRA_WINDOWS */
 ), mode_points AS (
-  SELECT sample,name,v FROM (
-    SELECT w.sample,t.name AS name,CAST(c.value AS INTEGER) AS v,
-      row_number() OVER (PARTITION BY w.sample,t.name ORDER BY c.ts DESC) AS rn
-    FROM windows w
-    JOIN process_counter_track t ON t.name IN ('OpenAVM.host_vote_hz','OpenAVM.app_hz')
-    JOIN counter c ON c.track_id=t.id
-    WHERE c.value>0 AND c.ts>=w.start_ts AND c.ts<=w.hi AND w.hi>w.lo
-  ) WHERE rn=1
+  SELECT w.sample,t.name AS name,CAST(c.value AS INTEGER) AS v
+  FROM windows w
+  JOIN process_counter_track t ON t.name IN ('OpenAVM.host_vote_hz','OpenAVM.app_hz')
+  JOIN counter c ON c.track_id=t.id
+  WHERE c.value>0 AND c.ts>=w.lo AND c.ts<w.hi
 ), window_modes AS (
   SELECT sample,
     group_concat(DISTINCT CASE WHEN name='OpenAVM.host_vote_hz' THEN v END ORDER BY v) AS request_hz,
@@ -227,6 +224,7 @@ WITH extra_windows AS (
     ('ahb_import'),('ahb_fallback'),('display_reads'),('buffer_reads'),
     ('read_pixels'),('gl_read_bytes'),('gl_read_565'),('gl_read_repacks'),('gl_read_us'),
     ('ahb_read_bytes'),('ahb_read_us'),('ahb_read_fails'),
+    ('ahb_cpu_rgba'),('ahb_cpu_565'),('ahb_cpu_fallbacks'),('ahb_import_fails'),
     ('vk_shared'),('vk_unshared'),('vk_to_gl_bytes'),('gl_to_vk_bytes'),
     ('vk_blocks'),('vk_maps'),('vk_map_errors'),('vk_linear_in'),('vk_linear_out'),
     ('vk_native_releases'),('vk_staged_releases'),('vk_staged_bytes'),

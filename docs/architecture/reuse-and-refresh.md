@@ -240,8 +240,26 @@ adb -s "$serial" shell -T "sh -s -- '$layer' 150" < scripts/appos/sample-layer.s
 python3 scripts/appos/layer-timing.py target/timing/layer.txt
 adb -s "$serial" shell -T perfetto --txt -c - -o - < scripts/appos/frame-presentation.textproto > target/timing/gfx.pftrace
 trace_processor query -f scripts/appos/frame-presentation.sql target/timing/gfx.pftrace
+python3 scripts/appos/frame-report.py trace target/timing/gfx.pftrace
 ```
 
 用 Bash 运行以上命令。Perfetto 跟踪可能包含其他图层信息，仅在本地保留。用 trace_processor v60 读取录制起止时间，在中间约 30 秒内对齐宿主计数轮询。按同一 SurfaceView 的帧号配对 Queue 与 PresentFenceSignaled，对呈现时刻去重。短录制、计数缺失、多个活动图层或数据丢失时不报告呈现率。检查丢失、重复和解析统计，计数缺失不可按零处理。
+
+窗口内的 `request_hz` 是宿主请求，`actual_hz` 是应用收到的 Display 刷新率。一个窗口中出现多种值时全部列出，缺值时显示 unknown。二者都不能证明屏幕持续呈现不同内容。另核对 `guest_submit`、`host_recv`、`swaps` 和 `presented`，用固定窗口的 `present_s` 衡量配对呈现率。
+
+用 `python3 scripts/appos/frame-report.py compare rounds.json` 对比同机同负载的至少三轮样本，每轮交换原生与 Guest 的运行顺序。输入字段见[报告脚本](../../scripts/appos/frame-report.py)。只有实际模式、持续新帧与整机负载均有证据时才评估联合目标。`sustained_fps` 应填写各轮实际持续新帧率的最低值，无法判断内容是否重复时留空。离屏吞吐不能填入该字段。
+
+### 共享缓冲与会话回归
+
+以下为两台 4 KiB 页设备一次集成测试的结果。两台均请求跟随屏幕。PPG-AN00 的应用可见刷新率在 60 和 120 Hz 间切换，宿主请求从 144 降至 120 Hz。V2417A 在本次滚动中收到 120 Hz，热状态为 2。不同系统和温控条件不宜横向比较。
+
+| 系统与路径 | 稳态窗口 | 合成提交 | 宿主入队 | 成功交换 | 配对呈现 | 呈现率 | P95 间隔 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| PPG-AN00 · DP11 · Ranchu Vulkan 管道 | 27.5169 s | 3944 | 3121 | 3944 | 3121 | 113.42 FPS | 16.66 ms |
+| V2417A · CP2A · Mesa Vulkan ASG | 27.5774 s | 2732 | 2750 | 2731 | 2750 | 99.72 FPS | 16.53 ms |
+
+两个滚动窗口内 GL 和 AHB 读取字节增量均为 0。计数器按轮询采样，统计边界与图层事件并不完全一致。CP2A 切换任务的独立采样中，AHB 读取 3,528,000 字节，恰为一帧 630 × 1400 RGBA，另有 34,596 字节 GL 读取。运行期间仍有 CPU 复制。PPG-AN00 在包含多次切换应用的整段会话中有 5559 次成功交换和 1 次交换失败，返回后可继续交互。
+
+PPG-AN00 上，使用哈希相同的测试应用做 1080 × 2400 HWUI 离屏列表回放，热状态为 0。按 Guest 先跑、原生先跑、Guest 先跑的顺序，原生为 416.88、449.18、392.47 帧/秒，Guest 为 178.72、182.88、182.73 帧/秒。两组中位数计算的吞吐损失为 56.17%。该单项未达标，整机损失仍待测。
 
 [采样脚本](../../scripts/appos/sample-layer.sh)先排除旧记录，再每隔约 180 ms 取样。用第二列实际呈现时间去重，排除 0 和待定值。分母按手机端经过时间计算，间隔分位数取最近秩。首行刷新周期仅供核对，采样不验证每次内容都不同。[Perfetto](https://developer.android.com/tools/perfetto) 可查看各阶段累计计数，比较同一稳定区间的增量。144 FPS 要求屏幕实际运行在足够高的模式，并持续呈现对应数量的独立新帧。同负载吞吐损失按 `1 − Guest 吞吐 / 宿主吞吐` 计算，必须严格低于 30%。受刷新率封顶的单个 UI 负载不能代表整机损失。
