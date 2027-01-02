@@ -46,6 +46,8 @@ internal data class RomPackageReport(
     val declaredSdk: Int? = null,
     private val auditBlocked: Boolean = false,
     val embeddedCertificateSha256: String? = null,
+    val hasEmbeddedCertificate: Boolean = false,
+    val signatureChecked: Boolean = false,
 ) {
     val type = when {
         incremental -> RomPackageType.INCREMENTAL
@@ -165,10 +167,14 @@ internal fun readRomPackage(
             readOta(it, payload.size, props, ota, verifyPayload, consume, payload.crc)
         }
         val certificate = entries["META-INF/com/android/otacert"]
-        if (verifyZip == null || certificate == null) return@use result
+        val withCertificate = if (certificate != null) result.copy(hasEmbeddedCertificate = true) else result
+        if (verifyZip == null || certificate == null) return@use withCertificate
         checkRomCancellation()
         try {
-            result.copy(embeddedCertificateSha256 = verifyZip(zip.smallEntry(certificate)))
+            withCertificate.copy(
+                embeddedCertificateSha256 = verifyZip(zip.smallEntry(certificate)),
+                signatureChecked = true,
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

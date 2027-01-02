@@ -4,6 +4,7 @@ package org.openavm.ui
 import android.content.Context
 import android.icu.text.ListFormatter
 import android.net.Uri
+import android.os.StatFs
 import android.text.format.Formatter
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
@@ -75,8 +76,13 @@ import org.openavm.storage.OtaProgress
 import org.openavm.storage.OtaSignatureFailure
 import org.openavm.storage.PartitionAudit
 import org.openavm.storage.PreparedRom
+import org.openavm.storage.RomDigest
+import org.openavm.storage.RomIssue
 import org.openavm.storage.RomPackageReport
 import org.openavm.storage.RomPackageType
+import org.openavm.storage.RomSignature
+import org.openavm.storage.RomTarget
+import org.openavm.storage.auditFindings
 import org.openavm.storage.auditPreparedRom
 import org.openavm.storage.auditRequiredBytes
 import org.openavm.storage.auditRomDocument
@@ -85,6 +91,10 @@ import org.openavm.storage.discardPreparedRom
 import org.openavm.storage.frameworkCandidate
 import org.openavm.storage.inspectRomDocument
 import org.openavm.storage.prepareRomDocument
+import org.openavm.storage.preflightRom
+import org.openavm.storage.romDirectory
+import org.openavm.storage.target
+import org.openavm.storage.trust
 
 private enum class RomAction(
     @StringRes val label: Int,
@@ -116,8 +126,19 @@ internal class RomPanelState(
     val storageError get() = slots.values.any { it.isFailure }
     fun unavailable(framework: Boolean) = slots[framework]?.isFailure != false
     fun saved(framework: Boolean) = slots[framework]?.getOrNull()
+    fun availableBytes(framework: Boolean): Long? {
+        val directory = context.romDirectory(framework)
+        val probe = if (directory.exists()) directory else context.noBackupFilesDir
+        return try {
+            StatFs(probe.path).availableBytes
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
     var pendingRemoval by mutableStateOf<PreparedRom?>(null)
     var auditResult by mutableStateOf<PartitionAudit?>(null)
+        private set
+    var auditTarget by mutableStateOf(RomTarget.UNVERIFIED)
         private set
     var status by mutableStateOf("")
         private set
@@ -168,6 +189,11 @@ internal class RomPanelState(
         if (this.saved(saved.pinnedFramework)?.id != saved.id) return
         start(RomAction.AUDIT) {
             auditResult = auditPreparedRom(context, saved.id, saved.pinnedFramework)
+            auditTarget = when {
+                saved.pinnedFramework -> RomTarget.FRAMEWORK_CP2A
+                saved.pinnedDp11 -> RomTarget.DP11
+                else -> RomTarget.UNVERIFIED
+            }
             status = ""
         }
     }
@@ -180,6 +206,7 @@ internal class RomPanelState(
             val (verified, result) = auditRomDocument(context, uri, checked) { phase = it }
             selected = uri to verified
             status = context.getString(R.string.rom_temp_released)
+            auditTarget = verified.target
             auditResult = result
         }
     }
@@ -433,7 +460,7 @@ internal fun RomPackagePanel(
             }
         }
     }
-    state.auditResult?.let { RomAuditResult(it, state::closeResult) }
+    state.auditResult?.let { RomAuditResult(it, state.auditTarget, state::closeResult) }
 }
 
 @Composable
@@ -462,6 +489,11 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
     var expanded by remember(report) { mutableStateOf(false) }
     val scanOnly = !report.fullSystemCandidate && report.canAuditIndependently
     val framework = report.frameworkCandidate
+    val occupied = state.saved(framework) != null
+    val temporary = (occupied || scanOnly) && report.canAuditIndependently &&
+        BuildConfig.DEBUG && BuildConfig.APPOS_RUNTIME
+    val available = remember(report, framework, occupied, temporary, busy) { state.availableBytes(framework) }
+    val preflight = preflightRom(report, availableBytes = available, temporary = temporary)
     val title = if (framework) R.string.rom_framework_title else if (scanOnly) R.string.rom_report_partial else when (report.type) {
         RomPackageType.FULL_CANDIDATE -> R.string.rom_report_full
         RomPackageType.INCREMENTAL -> R.string.rom_report_incremental
@@ -469,10 +501,10 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
         RomPackageType.MISSING_SYSTEM -> R.string.rom_report_missing
         RomPackageType.EMPTY_SYSTEM -> R.string.rom_report_empty
     }
-    val payload = when {
-        report.checkedPayloadHash -> R.string.rom_report_payload_match
-        report.payloadSha256 == null -> R.string.rom_report_payload_unchecked
-        else -> R.string.rom_report_payload_unconfirmed
+    val payload = when (preflight.trust.payloadDigest) {
+        RomDigest.MATCHED -> R.string.rom_report_payload_match
+        RomDigest.UNCHECKED -> R.string.rom_report_payload_unchecked
+        RomDigest.COMPUTED -> R.string.rom_report_payload_unconfirmed
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -487,15 +519,29 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
                 Text(stringResource(if (expanded) R.string.rom_report_hide else R.string.rom_report_details))
             }
         }
-        val summary = if (report.embeddedCertificateSha256 == null) R.string.rom_report_status
-            else R.string.rom_report_signed
+        val summary = when (preflight.trust.signature) {
+            RomSignature.EMBEDDED_CERTIFICATE_MATCHED -> R.string.rom_report_signed
+            RomSignature.NOT_CHECKED -> R.string.rom_report_cert_unchecked
+            RomSignature.NO_EMBEDDED_CERTIFICATE -> R.string.rom_report_status
+        }
         Text(stringResource(summary, stringResource(payload)),
             style = type.bodySmall, color = colors.onSurfaceVariant)
-        if (expanded) RomTechnicalDetails(report)
+        if (RomIssue.MISSING_REQUIRED_PARTITION in preflight.blockers &&
+            report.type != RomPackageType.MISSING_SYSTEM) {
+            Text(stringResource(R.string.rom_report_missing_parts, partitionNames(preflight.missingPartitions)),
+                style = type.bodySmall, color = colors.error)
+        }
+        if (RomIssue.INCOMPLETE_FRAMEWORK in preflight.blockers) {
+            Text(stringResource(R.string.rom_report_framework_incomplete), style = type.bodySmall, color = colors.error)
+        }
+        if (RomIssue.INSUFFICIENT_SPACE in preflight.blockers) {
+            preflight.requiredBytes?.let { need ->
+                Text(stringResource(R.string.rom_insufficient_space, Formatter.formatFileSize(context, need)),
+                    style = type.bodySmall, color = colors.error)
+            }
+        }
+        if (expanded) RomTechnicalDetails(report, preflight.target)
     }
-    val occupied = state.saved(framework) != null
-    val temporary = (occupied || scanOnly) && report.canAuditIndependently &&
-        BuildConfig.DEBUG && BuildConfig.APPOS_RUNTIME
     if (!report.fullSystemCandidate && !(temporary && scanOnly)) return
     val selection = report.manifest.extraction
     val required = if (temporary) selection.auditRequiredBytes() else selection.requiredBytes
@@ -543,14 +589,21 @@ private fun RomInspectionResult(report: RomPackageReport, state: RomPanelState, 
 }
 
 @Composable
-private fun RomTechnicalDetails(report: RomPackageReport) {
+private fun RomTechnicalDetails(report: RomPackageReport, target: RomTarget) {
     val manifest = report.manifest
     val size = Formatter.formatFileSize(LocalContext.current, manifest.expandedBytes)
     val type = MaterialTheme.typography
     var showAll by remember(report) { mutableStateOf(false) }
+    val trust = report.trust
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!report.frameworkCandidate) report.build?.let { RomField(R.string.rom_report_build, it) }
+            val profile = when (target) {
+                RomTarget.DP11 -> R.string.rom_profile_dp11
+                RomTarget.FRAMEWORK_CP2A -> R.string.rom_profile_framework
+                RomTarget.UNVERIFIED -> R.string.rom_profile_unverified
+            }
+            RomField(R.string.rom_report_profile, stringResource(profile))
             if (manifest.dynamicPartitions) Text(stringResource(R.string.rom_report_dynamic), style = type.labelLarge)
             Text(stringResource(R.string.rom_report_layout, manifest.partitions.size, size, manifest.blockSize),
                 style = type.bodySmall)
@@ -569,6 +622,13 @@ private fun RomTechnicalDetails(report: RomPackageReport) {
             RomField(R.string.rom_report_metadata_hash, report.metadataSha256, digest = true)
             report.payloadSha256?.let { RomField(R.string.rom_report_payload_hash, it, digest = true) }
             report.embeddedCertificateSha256?.let { RomField(R.string.rom_certificate_hash, it, digest = true) }
+            val signature = when (trust.signature) {
+                RomSignature.EMBEDDED_CERTIFICATE_MATCHED -> R.string.rom_signature_matched
+                RomSignature.NOT_CHECKED -> R.string.rom_signature_unchecked
+                RomSignature.NO_EMBEDDED_CERTIFICATE -> R.string.rom_signature_no_cert
+            }
+            RomField(R.string.rom_report_signature_state, stringResource(signature))
+            RomField(R.string.rom_report_vendor_identity, stringResource(R.string.rom_vendor_unverified))
         }
     }
 }
@@ -585,9 +645,10 @@ private fun RomField(@StringRes label: Int, value: String, digest: Boolean = fal
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun RomAuditResult(report: PartitionAudit, dismiss: () -> Unit) {
+private fun RomAuditResult(report: PartitionAudit, target: RomTarget, dismiss: () -> Unit) {
     val type = MaterialTheme.typography
     val colors = MaterialTheme.colorScheme
+    val issues = auditFindings(target, report)
     AlertDialog(
         onDismissRequest = dismiss,
         title = {
@@ -595,6 +656,8 @@ private fun RomAuditResult(report: PartitionAudit, dismiss: () -> Unit) {
                 Text(stringResource(R.string.rom_audit_title), style = type.titleMediumEmphasized)
                 Text(stringResource(R.string.rom_audit_platform, report.api, report.entries),
                     style = type.bodySmall, color = colors.onSurfaceVariant)
+                val system = listOfNotNull(report.abi, report.build).joinToString(" · ")
+                if (system.isNotEmpty()) Text(system, style = type.bodySmall, color = colors.onSurfaceVariant)
             }
         },
         text = {
@@ -613,14 +676,38 @@ private fun RomAuditResult(report: PartitionAudit, dismiss: () -> Unit) {
                         Text(stringResource(R.string.rom_audit_apex, report.apex), style = type.titleSmall)
                         if (report.pending > 0) Text(stringResource(R.string.rom_audit_candidates, report.pending),
                             style = type.bodySmall)
-                        when (val count = report.overlappingLibs) {
-                            null -> Text(stringResource(R.string.rom_audit_libs_unknown), style = type.bodySmall)
-                            0 -> Unit
-                            else -> Text(stringResource(R.string.rom_audit_libs_overlap, count),
+                        report.duplicateApex?.takeIf { it > 0 }?.let {
+                            Text(stringResource(R.string.rom_audit_apex_duplicate, it),
                                 style = type.bodySmall, color = colors.error)
+                        }
+                        report.artContainers?.takeIf { it > 1 }?.let {
+                            val error = RomIssue.DUPLICATE_ART in issues
+                            Text(stringResource(R.string.rom_audit_art_pair, it), style = type.bodySmall,
+                                color = if (error) colors.error else colors.onSurfaceVariant)
+                        }
+                        if (RomIssue.ART_UNKNOWN in issues) Text(stringResource(R.string.rom_audit_art_unknown),
+                            style = type.bodySmall, color = colors.error)
+                        when (val count = report.overlappingLibs) {
+                            null -> Text(stringResource(R.string.rom_audit_libs_unknown), style = type.bodySmall,
+                                color = if (RomIssue.APEX_UNKNOWN in issues) colors.error else colors.onSurfaceVariant)
+                            0 -> Unit
+                            else -> if (RomIssue.APEX_OVERLAP in issues) {
+                                Text(stringResource(R.string.rom_audit_libs_overlap, count),
+                                    style = type.bodySmall, color = colors.error)
+                            } else if (target == RomTarget.FRAMEWORK_CP2A) {
+                                Text(stringResource(R.string.rom_audit_libs_overlap, count),
+                                    style = type.bodySmall, color = colors.onSurfaceVariant)
+                            }
                         }
                     }
                 }
+                if (RomIssue.ABI_UNSUPPORTED in issues) Text(
+                    stringResource(R.string.rom_audit_abi_unsupported, report.abi.orEmpty()),
+                    style = type.bodySmall, color = colors.error)
+                if (RomIssue.ABI_UNKNOWN in issues) Text(stringResource(R.string.rom_audit_abi_unknown),
+                    style = type.bodySmall, color = colors.error)
+                if (RomIssue.BUILD_MISMATCH in issues || RomIssue.API_UNSUPPORTED in issues) Text(
+                    stringResource(R.string.rom_audit_version_mismatch), style = type.bodySmall, color = colors.error)
                 for ((name, found) in listOf(R.string.rom_audit_policy to report.policy, R.string.rom_audit_vintf to report.vintf)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(stringResource(name), Modifier.weight(1f), style = type.bodyMedium)

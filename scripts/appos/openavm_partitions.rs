@@ -82,6 +82,10 @@ pub struct Summary {
     pub pending: usize,
     pub overlapping_libs: Option<usize>,
     pub api: u32,
+    pub abi: String,
+    pub build: String,
+    pub duplicate_apex: usize,
+    pub art_containers: usize,
     pub policy: bool,
     pub vintf: bool,
 }
@@ -89,10 +93,11 @@ pub struct Summary {
 impl Summary {
     pub fn report(&self) -> String {
         format!(
-            "OPENAVM_PARTITIONS_V2 partitions={} erofs={} entries={} apex={} pending={} api={} policy={} vintf={} overlaps={}",
+            "OPENAVM_PARTITIONS_V3 partitions={} erofs={} entries={} apex={} pending={} api={} policy={} vintf={} overlaps={} abi={} build={} dups={} art={}",
             self.partitions, self.erofs, self.entries, self.apex, self.pending, self.api,
             u8::from(self.policy), u8::from(self.vintf),
             self.overlapping_libs.map_or_else(|| "na".into(), |n| n.to_string()),
+            self.abi, self.build, self.duplicate_apex, self.art_containers,
         )
     }
 }
@@ -207,7 +212,86 @@ fn framework_overlaps(store: &Store, modules: &[facts::ApexFact]) -> Result<Opti
     ))
 }
 
-fn system_version(store: &Store) -> Result<(String, u32)> {
+// scan_extra repeats containers outside /system/apex that extract_selected
+// already expanded. Join both views by container path before counting names;
+// otherwise one file is counted twice and positive images report duplicates.
+fn unique_apex_modules<'a>(
+    expanded: &'a [facts::ApexFact],
+    extra: &'a [facts::ExtraApexFact],
+) -> Vec<(&'a str, &'a str)> {
+    let mut by_file: BTreeMap<&str, &str> = BTreeMap::new();
+    for module in expanded {
+        by_file.insert(module.file.as_str(), module.name.as_str());
+    }
+    for module in extra {
+        by_file
+            .entry(module.file.as_str())
+            .or_insert(module.name.as_str());
+    }
+    by_file.into_iter().collect()
+}
+
+// Duplicate module names cannot both be activated. Count extra containers so a
+// single-name group of two is one duplicate, not two. Device HAL alternatives
+// that are deliberately left pending are included in the same count.
+fn duplicate_apex_names(expanded: &[facts::ApexFact], extra: &[facts::ExtraApexFact]) -> usize {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, name) in unique_apex_modules(expanded, extra) {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+        .values()
+        .filter(|count| **count > 1)
+        .map(|count| count - 1)
+        .sum()
+}
+
+// CP2A ships two ART containers. The verified framework profile removes the
+// old compatible one before expansion; the diagnostic inventory keeps both.
+fn art_containers(expanded: &[facts::ApexFact], extra: &[facts::ExtraApexFact]) -> usize {
+    let is_art = |name: &str, file: &str| {
+        name == "com.android.art"
+            || name.starts_with("com.android.art.")
+            || file
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with("com.android.art"))
+    };
+    unique_apex_modules(expanded, extra)
+        .iter()
+        .filter(|(file, name)| is_art(name, file))
+        .count()
+}
+
+// ABI is a system property hint, not proof that every ELF is executable.
+// Missing or unusual values stay unknown instead of failing the file audit.
+fn valid_abi(value: &str) -> Option<String> {
+    let abi = value.trim();
+    if abi.is_empty()
+        || abi.len() > 32
+        || !abi
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        None
+    } else {
+        Some(abi.to_string())
+    }
+}
+
+fn system_abi(props: &str) -> String {
+    facts::parse_build_prop_single(props, "ro.product.cpu.abi")
+        .ok()
+        .and_then(|value| valid_abi(&value))
+        .or_else(|| {
+            facts::parse_build_prop_single(props, "ro.product.cpu.abilist")
+                .ok()
+                .and_then(|list| list.split(',').next().and_then(valid_abi))
+        })
+        .unwrap_or_else(|| "na".into())
+}
+
+fn system_version(store: &Store) -> Result<(String, u32, String)> {
     let entry = store
         .entries
         .get("/system/build.prop")
@@ -230,7 +314,7 @@ fn system_version(store: &Store) -> Result<(String, u32)> {
     if !facts::valid_build_id(&build) || !(1..=999).contains(&api) {
         return Err(bad("invalid system build"));
     }
-    Ok((build, api))
+    Ok((build, api, system_abi(&props)))
 }
 
 // The pinned framework contains two implementations with the same linker
@@ -397,8 +481,8 @@ pub fn assemble(
             store.entries.len()
         );
     }
-    let (build, api) = system_version(&store)?;
-    store.header.build = build;
+    let (build, api, abi) = system_version(&store)?;
+    store.header.build = build.clone();
     if mode == Mode::Framework {
         if api != 37 || store.header.build != FRAMEWORK_BUILD || erofs != partitions {
             return Err(bad("unexpected framework build"));
@@ -418,6 +502,8 @@ pub fn assemble(
         return Err(bad("duplicate APEX name across partitions"));
     }
     let overlapping_libs = framework_overlaps(&store, &expanded)?;
+    let duplicate_apex = duplicate_apex_names(&expanded, &extra);
+    let art_containers = art_containers(&expanded, &extra);
     let apex = expanded.len();
     if mode == Mode::Framework {
         if !pending.is_empty() || overlapping_libs != Some(0) || apex != 39 {
@@ -442,6 +528,10 @@ pub fn assemble(
         pending: pending.len(),
         overlapping_libs,
         api,
+        abi,
+        build,
+        duplicate_apex,
+        art_containers,
         policy: has_file("/system/etc/selinux/plat_sepolicy.cil"),
         vintf: has_file("/system/etc/vintf/manifest.xml"),
     })
@@ -608,5 +698,116 @@ mod tests {
         assert!(factory_apex("/system/system_ext/apex/module.apex"));
         assert!(!factory_apex("/data/apex/module.apex"));
         assert!(!factory_apex("/system/apex/backup/module.apex"));
+    }
+
+    #[test]
+    fn count_duplicate_apex_names_and_art_containers() {
+        let item = |partition: &str, name: &str, file: &str| facts::ApexFact {
+            file: format!("/{partition}/apex/{file}"),
+            name: name.into(),
+            version: 1,
+        };
+        let expanded = vec![
+            item("system", "com.android.art", "com.android.art.capex"),
+            item(
+                "system_ext",
+                "com.android.art.compatible",
+                "com.android.art.compatible.apex",
+            ),
+            item("product", "com.example", "example.apex"),
+        ];
+        let extra = vec![facts::ExtraApexFact {
+            partition: "vendor".into(),
+            file: "/vendor/apex/com.example.apex".into(),
+            name: "com.example".into(),
+            version: 1,
+        }];
+        assert_eq!(art_containers(&expanded, &extra), 2);
+        assert_eq!(duplicate_apex_names(&expanded, &extra), 1);
+        let unique = vec![item("system", "com.android.art", "com.android.art.capex")];
+        assert_eq!(art_containers(&unique, &[]), 1);
+        assert_eq!(duplicate_apex_names(&unique, &[]), 0);
+        // scan_extra repeats containers outside /system/apex. The same file
+        // must not count as a second module or a second ART container.
+        let repeated_art = vec![item(
+            "system_ext",
+            "com.android.art.compatible",
+            "com.android.art.compatible.apex",
+        )];
+        let repeated_extra = vec![facts::ExtraApexFact {
+            partition: "system_ext".into(),
+            file: "/system_ext/apex/com.android.art.compatible.apex".into(),
+            name: "com.android.art.compatible".into(),
+            version: 1,
+        }];
+        assert_eq!(art_containers(&repeated_art, &repeated_extra), 1);
+        assert_eq!(duplicate_apex_names(&repeated_art, &repeated_extra), 0);
+        // A whole repeated set must stay at zero duplicates, not six.
+        let repeated_set: Vec<_> = (0..6)
+            .map(|i| {
+                item(
+                    "system_ext",
+                    &format!("com.example{i}"),
+                    &format!("com.example{i}.apex"),
+                )
+            })
+            .collect();
+        let repeated_set_extra: Vec<_> = (0..6)
+            .map(|i| facts::ExtraApexFact {
+                partition: "system_ext".into(),
+                file: format!("/system_ext/apex/com.example{i}.apex"),
+                name: format!("com.example{i}"),
+                version: 1,
+            })
+            .collect();
+        assert_eq!(duplicate_apex_names(&repeated_set, &repeated_set_extra), 0);
+        // CP2A has two ART containers; scan_extra repeating one stays at two.
+        let art_pair = vec![
+            item("system", "com.android.art", "com.android.art.capex"),
+            item(
+                "system_ext",
+                "com.android.art.compatible",
+                "com.android.art.compatible.apex",
+            ),
+        ];
+        assert_eq!(art_containers(&art_pair, &repeated_extra), 2);
+        assert_eq!(duplicate_apex_names(&art_pair, &repeated_extra), 0);
+        let repeated_other = vec![item("product", "com.example", "example.apex")];
+        let repeated_other_extra = vec![facts::ExtraApexFact {
+            partition: "product".into(),
+            file: "/product/apex/example.apex".into(),
+            name: "com.example".into(),
+            version: 1,
+        }];
+        assert_eq!(
+            duplicate_apex_names(&repeated_other, &repeated_other_extra),
+            0
+        );
+    }
+
+    #[test]
+    fn abi_prefers_the_single_value_and_keeps_unknown_safe() {
+        assert_eq!(system_abi("ro.product.cpu.abi=arm64-v8a\n"), "arm64-v8a");
+        assert_eq!(
+            system_abi("ro.product.cpu.abilist=arm64-v8a,armeabi-v7a\n"),
+            "arm64-v8a"
+        );
+        assert_eq!(system_abi("ro.product.cpu.abi=x86_64\n"), "x86_64");
+        assert_eq!(
+            system_abi("ro.product.cpu.abi=arm64-v8a\nro.product.cpu.abilist=x86_64\n"),
+            "arm64-v8a"
+        );
+        assert_eq!(system_abi(""), "na");
+        assert_eq!(system_abi("ro.product.cpu.abi=bad value\n"), "na");
+        assert_eq!(
+            system_abi(
+                "ro.product.cpu.abi=bad value\nro.product.cpu.abilist=arm64-v8a,armeabi-v7a\n"
+            ),
+            "arm64-v8a"
+        );
+        assert_eq!(
+            system_abi(&format!("ro.product.cpu.abi={}\n", "a".repeat(33))),
+            "na"
+        );
     }
 }

@@ -87,7 +87,18 @@ def operations(image: bytes, data: bytearray) -> bytes:
     return b"".join(encoded[kind] for kind in (REPLACE, ZERO, XZ, BZ))
 
 
-def fixture(parts: dict[str, tuple[bytes, bytes]], data: bytes, bad: bool) -> bytes:
+def fixture(
+    parts: dict[str, tuple[bytes, bytes]], data: bytes, bad: bool, *,
+    metadata_extra: bytes = b"", duplicate_system: bool = False, partial: bool = False,
+    corrupt: bool = False,
+) -> bytes:
+    if corrupt:
+        # Recompute the outer hashes after flipping one byte in the last raw
+        # replacement. The manifest still carries the original per-operation
+        # digest, so full inspection passes but extraction rejects the block.
+        damaged = bytearray(data)
+        damaged[-1] ^= 1
+        data = bytes(damaged)
     metadata_sig = field(1, field(2, b"TEST ONLY metadata"))
     payload_sig = field(1, field(2, b"TEST ONLY payload"))
     manifest = field(3, BLOCK) + field(4, len(data)) + field(5, len(payload_sig))
@@ -99,6 +110,12 @@ def fixture(parts: dict[str, tuple[bytes, bytes]], data: bytes, bad: bool) -> by
     group = field(1, b"test_dynamic") + field(2, 5 * BLOCK * 256)
     group += b"".join(field(3, p.encode("ascii")) for p in PARTITIONS if p != "boot")
     manifest += field(15, field(1, group) + field(2, 1))
+    if duplicate_system:
+        digest, steps = parts["system"]
+        info = field(1, BLOCK * 256) + field(2, digest)
+        manifest += field(13, field(1, b"system") + field(7, info) + steps)
+    if partial:
+        manifest += field(12, 7) + field(16, 1)
     metadata = struct.pack(">4sQQI", b"CrAU", 2, len(manifest), len(metadata_sig)) + manifest
     payload = metadata + metadata_sig + data + payload_sig
     props = b""
@@ -111,7 +128,7 @@ def fixture(parts: dict[str, tuple[bytes, bytes]], data: bytes, bad: bool) -> by
             ("payload.bin", payload),
             ("payload_properties.txt", props),
             ("META-INF/com/android/metadata",
-             b"ota-type=AB\npre-device=openavm_lab\npost-build-incremental=TEST_ONLY\n"),
+             b"ota-type=AB\npre-device=openavm_lab\npost-build-incremental=TEST_ONLY\n" + metadata_extra),
         ):
             entry = zipfile.ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0))
             entry.create_system = 3
@@ -195,19 +212,31 @@ def main() -> None:
     if args.dp11:
         large_fixture(args.dp11)
         return
-    parts = {}
-    data = bytearray()
-    for name in PARTITIONS:
-        image = b"".join(pattern(name, i) for i in range(256))
-        parts[name] = sha(image), operations(image, data)
-    good = fixture(parts, bytes(data), False)
-    bad = fixture(parts, bytes(data), True)
+
+    def build(part_names: tuple[str, ...]) -> tuple[dict[str, tuple[bytes, bytes]], bytes]:
+        parts = {}
+        data = bytearray()
+        for name in part_names:
+            image = b"".join(pattern(name, i) for i in range(256))
+            parts[name] = sha(image), operations(image, data)
+        return parts, bytes(data)
+
+    parts, data = build(PARTITIONS)
+    good = fixture(parts, data, False)
+    bad = fixture(parts, data, True)
     with zipfile.ZipFile(io.BytesIO(good)) as a, zipfile.ZipFile(io.BytesIO(bad)) as b:
         # Only the system digest changes inside payload.bin. Both outer hashes
         # and the ZIP CRCs are recomputed, so this must fail at partition check.
         assert sum(x != y for x, y in zip(a.read("payload.bin"), b.read("payload.bin"), strict=True)) == 1
     save("OpenAVM-OTA-LAB.zip", good)
     save("OpenAVM-OTA-BAD.zip", bad)
+    save("OpenAVM-OTA-INCREMENTAL.zip", fixture(
+        parts, data, False, metadata_extra=b"pre-build-incremental=OLD_TEST\n"))
+    missing_parts, missing_data = build(tuple(p for p in PARTITIONS if p != "system"))
+    save("OpenAVM-OTA-NOSYSTEM.zip", fixture(missing_parts, missing_data, False))
+    save("OpenAVM-OTA-DUPLICATE.zip", fixture(parts, data, False, duplicate_system=True))
+    save("OpenAVM-OTA-PARTIAL.zip", fixture(parts, data, False, partial=True))
+    save("OpenAVM-OTA-OPDATA-BAD.zip", fixture(parts, data, False, corrupt=True))
     expected = "".join(f"{digest.hex()}  {name}.img\n" for name, (digest, _) in parts.items() if name != "boot")
     save("partitions.sha256", expected.encode("ascii"))
 

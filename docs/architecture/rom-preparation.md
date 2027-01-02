@@ -16,6 +16,18 @@
 - [存储](../../host-app/app/src/main/java/org/openavm/storage/PreparedRom.kt) 使用应用私有的 `no_backup/ota-images` 和 `no_backup/ota-framework`。每个槽位各保留一组结果。锁定后写入 `partial`，永久提取通过全部校验后，才在同一文件系统内原子改名为 `ready`。取消或失败时清理临时文件，进程异常退出后在下次读取时回收。通过「移除分区」二次确认释放，核对本次生成的标识，保留原始卡刷包、GSI 和 Guest 数据。
 - 重启时检查目录、普通文件、分区长度和回执以恢复清单。额外文件、符号链接或缺失的分区均会阻止使用。回执只用于识别候选，不能替代启动前的完整校验。
 
+### 导入前兼容性检查
+
+分区文件检查回执升级为 `OPENAVM_PARTITIONS_V3`，在原有字段后追加 `abi`、`build`、`dups`、`art`。`abi` 取自 `/system/build.prop` 的 `ro.product.cpu.abi`，缺失或格式无效时回退 `ro.product.cpu.abilist` 首项，仍不可用则记 `na`；`build` 是系统构建号。宿主同时接受 V2 回执，旧回执的 ABI、构建号和重复计数保持未知，不能当作零或已确认。当前只把 `arm64-v8a` 视为可启动 ABI；已适配配置还要求 API 37 与对应构建号。ABI 只是属性提示，不替代逐 ELF 检查或运行时验证。
+
+`dups` 统计重复 APEX 模块名多出的容器数，`art` 统计 ART 容器数，`overlaps` 仍是多个 APEX 声明同一原生库名的数量。`scan_extra` 与 `extract_selected` 会同时看到非 `/system/apex` 的容器，因此先按容器文件路径对两边去重，再按模块名和 ART 路径统计。CP2A 原始分区含两套 ART；去重后的检查模式预期为 `art=2` 与 `overlaps=7`，需用本机 CP2A 样本实测确认。只有固定六分区配置会在生成索引前排除 system_ext 的旧兼容包，因此这两项在该配置下不是错误。其他镜像出现重复 ART/APEX 时会在检查结果中明确列出，不会自动选择某个模块；ART 或库提供者清单未知时报告未知，不按零处理。缺分区、增量包、部分更新、无 system 数据、超出提取上限和空间不足分别给出原因；增量包仍需旧版分区，部分更新只按既有条件开放临时检查。
+
+包内摘要、签名一致性和厂商身份分开记录：`payloadSha256`/`METADATA_HASH` 是包内摘要；`hasEmbeddedCertificate` 与 `signatureChecked` 区分“无证书”“有证书但未验签”“与包内证书一致”；厂商身份始终不认证。`verifyPackage` 只核对 ZIP 与包内证书的一致性，不改变设备信任、不授予安装权限，也不替代启动前校验。
+
+重试同一份已校验卡刷包时，只有在分区行摘要一致，并且本次提供已声明或已计算的 payload 摘要且与已发布槽位匹配时，才复用该槽位，不重新解包、不覆盖；两者都未知或任何一项不一致的包在写入前拒绝。中断或取消仍只清理本次 `partial`，保留原 `ready`；两个槽位和 GSI 互不覆盖。只有选中的实例槽位会采用对应的固定配置。
+
+检查结果只代表导入前准备。新 ROM 要在指定设备上取得原桌面、真实系统效果、应用安装运行和重启保留数据的证据后，才能列为可用；没有实体镜像或设备时只报告上述准备结果。合成夹具与离线检查不能代替这些证据。
+
 ### CP2A 存储复用
 
 再次启动时，[校验程序](../../scripts/appos/openavm_gsi.rs)在同一把 AppOS 安装锁下检查两组独立输入。主线程校验六个原分区，一个 Rust 作用域线程校验已展开的元数据和全部 9,833 个内容文件。两组完整性检查均通过后才允许使用存储。只有一个可用处理器或无法创建线程时沿用串行检查。首次提取和 DP11 保持原路径。
@@ -120,7 +132,7 @@ V2417A 离线复用 DP11 的 AOSP `libvintf`。DP11 对照和上述两套 Androi
 
 ### APEX 原生库与启动依赖
 
-分区检查回执 `OPENAVM_PARTITIONS_V2` 的 `overlaps` 统计由两个或更多不同 APEX 模块声明提供的原生库名数。只检查 system、system_ext 和 product 中的模块，核对载荷内清单的名称与版本。同名模块的重复声明只计一次。清单不可用或超出读取预算时报告 `na`，不能当作零。此提示不会选择模块或改变启动条件。
+分区检查回执 `OPENAVM_PARTITIONS_V3` 的 `overlaps` 统计由两个或更多不同 APEX 模块声明提供的原生库名数。只检查 system、system_ext 和 product 中的模块，核对载荷内清单的名称与版本。同名模块的重复声明只计一次。清单不可用或超出读取预算时报告 `na`，不能当作零。此提示不会选择模块或改变启动条件。
 
 六分区 Android 17 样本中，两套 ART 声明了相同的 7 个库，DP11 对照为 0。在 V2417A 上用 DP11 的 AOSP 工具和临时目录模拟激活列表。把两套 ART 同时列为活动模块时，`linkerconfig` 因 `libandroidio.so` 冲突退出。各自单独列入时都生成 19 份配置，DP11 生成 20 份。严格模式在对照和样本上均报告缺失 `libdexfiled.so`。实际启用哪套 ART 仍需确认。
 
@@ -135,6 +147,16 @@ V2417A 离线复用 DP11 的 AOSP `libvintf`。DP11 对照和上述两套 Androi
 | OpenAVM-OTA-BAD.zip | 清单和容器均合法，故意改错 system 分区摘要。拒绝发布并清空临时目录 |
 | OpenAVM-OTA-LAB.zip | 混合四类操作、逆序目标与非连续区间。独立生成的五个 1 MiB 分区与 `partitions.sha256` 全部匹配。boot 未落盘。覆盖安装后仍可查看和移除 |
 | JVM ZIP64 | Windows NTFS 稀疏文件中识别 4 GiB + 4096 字节的替换操作，截短一字节的反例被拒绝。这项测试只在电脑读取清单 |
+
+以下新增负例只由 `python scripts/ota-fixture.py` 在主机生成，并在 JVM 解析测试中验证分类或失败路径；**未在 V2417A 上实测**，真机结果待验：
+
+| 样本 | 预期行为（主机 JVM 已验证，真机待验） |
+| --- | --- |
+| OpenAVM-OTA-INCREMENTAL.zip | 元数据声明旧版依赖，识别为增量包，不能提取或临时检查 |
+| OpenAVM-OTA-NOSYSTEM.zip | 缺少 system 分区，报告缺失原因且不能提取 |
+| OpenAVM-OTA-DUPLICATE.zip | 清单重复声明 system，在清单解析阶段拒绝 |
+| OpenAVM-OTA-PARTIAL.zip | minor 7 且直接覆盖全部目标块的部分更新，只允许临时检查 |
+| OpenAVM-OTA-OPDATA-BAD.zip | 外层摘要合法，单个操作数据被改错；提取在操作摘要处失败并清理临时目录 |
 
 若已有同一份 DP11 原镜像，可运行 `python scripts/ota-fixture.py --dp11 <system.img>` 将其封装为合成压缩包。该命令只接受固定大小和 SHA-256 的镜像，输出到同一测试目录，拒绝覆盖已有大包。只供本地检验，不分发用户镜像。
 

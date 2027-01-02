@@ -50,8 +50,12 @@ private fun ImageInspectModel.headerLabel() = when (format) {
 }
 
 // UI eligibility only. The native loader verifies the entire image against its own pin before use.
+internal const val DP11_BUILD = "DP11.261030.003"
+internal const val FRAMEWORK_BUILD = "CP2A.260605.016"
+internal const val dp11SystemRow =
+    "system 2133286912 2bc98fa49890e220e7b9b0a3386b07afccdbf6326208320985cc134007857554"
 internal fun isPinnedDp11(partitionRows: List<String>): Boolean =
-    partitionRows.singleOrNull() == "system 2133286912 2bc98fa49890e220e7b9b0a3386b07afccdbf6326208320985cc134007857554"
+    partitionRows.singleOrNull() == dp11SystemRow
 
 // Android 17 CP2A. Match the payload and all selected partitions in the same
 // fixed order used by OtaWriter. No image, filename or device name is a pin.
@@ -73,6 +77,10 @@ internal fun isPinnedFramework(payload: String, partitionRows: List<String>): Bo
 
 // This is a routing hint only. Publication requires the verified receipt
 // below, even if the ZIP declared exactly the expected hashes.
+internal val RomPackageReport.dp11Candidate: Boolean
+    get() = fullSystemCandidate && manifest.extraction.partitions == listOf("system") &&
+        isPinnedDp11(manifest.extraction.targetRows)
+
 internal val RomPackageReport.frameworkCandidate: Boolean
     get() = fullSystemCandidate && canAuditIndependently &&
         manifest.extraction.partitions == systemImages && manifest.extraction.targetRows == frameworkTargets &&
@@ -212,13 +220,44 @@ internal class PreparedRomStore(
     fun prepare(
         file: File, checked: RomPackageReport, progress: (OtaProgress) -> Unit = {},
     ): PreparedRom = locked {
+        require(checked.fullSystemCandidate) { "缺少完整系统，无法提取" }
         try {
+            // Retry of the same verified package reuses the published slot. A
+            // different package is refused before anything is overwritten.
+            existingReady(checked)?.let { return@locked it }
             val saved = extract(file, checked, progress, temporary = false)
             Files.move(staging.toPath(), ready.toPath(), ATOMIC_MOVE)
             saved
         } finally {
             cleanPartial()
         }
+    }
+
+    private fun existingReady(checked: RomPackageReport): PreparedRom? {
+        if (Files.notExists(ready.toPath(), NOFOLLOW_LINKS)) return null
+        if (framework != checked.frameworkCandidate) throw FrameworkMismatch()
+        val saved = readReady() ?: return null
+        if (matchesVerifiedReceipt(saved, checked)) return saved
+        throw IllegalArgumentException("已保留一组分区，请先确认移除")
+    }
+
+    // Bind reuse to the verified partition rows and, when known, the payload
+    // digest. A quick-checked retry still reuses only images whose row hashes
+    // match the manifest; an unverified different package is refused above.
+    private fun matchesVerifiedReceipt(saved: PreparedRom, checked: RomPackageReport): Boolean {
+        if (saved.partitions != checked.manifest.extraction.partitions) return false
+        if (ready.resolve(receipt).readLines().drop(2) != checked.manifest.extraction.targetRows) return false
+        val savedPayload = saved.payloadSha256 ?: return false
+        val computed = checked.payloadSha256
+        val declared = checked.declaredPayloadHash
+        // Target rows alone cannot bind a quick-checked package with no
+        // declared payload digest. Require at least one payload identity.
+        if (computed == null && declared == null) return false
+        if (computed != null && computed != savedPayload) return false
+        if (declared != null && Base64.getEncoder().encodeToString(savedPayload.hexToByteArray()) != declared) {
+            return false
+        }
+        return true
     }
 
     // Keep both locks across the interruptible SAF read and the native scan.
