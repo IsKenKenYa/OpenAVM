@@ -46,8 +46,10 @@ jobs:
           echo "sdkmanager=$SDKMANAGER ANDROID_HOME=${ANDROID_HOME:-}"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;36.0.0" "ndk;28.2.13676358"
-      - name: Add Rust aarch64-linux-android target
-        run: rustup target add aarch64-linux-android
+      - name: Use stable Rust with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
       - name: Build JNI and Microdroid payload (16 KiB page aligned)
         run: ./scripts/build-android-jni.sh
       - name: Build Guest agent (16 KiB page aligned)
