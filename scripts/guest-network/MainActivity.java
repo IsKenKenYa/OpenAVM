@@ -19,6 +19,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -33,7 +34,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 /** Guest-only checks. No external inputs, redirects, raw response text or device identifiers. */
 public final class MainActivity extends Activity {
@@ -42,14 +45,24 @@ public final class MainActivity extends Activity {
     private static final int[] LABELS = { R.string.network, R.string.dns, R.string.https,
             R.string.tcp, R.string.udp };
     private static final int SOCKET_MS = 3500;
-    private static final ExecutorService WORKERS = Executors.newFixedThreadPool(4);
+    // Cached threads keep a cancelled run from starving the next one while
+    // blocked socket calls unwind.
+    private static final ExecutorService WORKERS = Executors.newCachedThreadPool();
+    // One loopback run at a time: a new run waits for a cancelled old run to exit.
+    private static final ExecutorService LOOPBACK_WORKER = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Handler loopbackUi = new Handler(Looper.getMainLooper());
     private final Future<?>[] pending = new Future<?>[LABELS.length];
+    private final CancelRegistry cancels = new CancelRegistry(LABELS.length);
     private final TextView[] results = new TextView[LABELS.length];
     private Future<?> selecting;
+    private Future<?> loopback;
+    private LoopbackSample.Run loopbackRunState;
+    private int loopbackGeneration;
     private DnsCheck dns;
     private Button run;
-    private int generation;
+    private Button loopbackRun;
+    private TextView loopbackResult;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -71,6 +84,13 @@ public final class MainActivity extends Activity {
             row(page, getString(LABELS[i]), 15, 0xff155fc9).setPadding(0, pad / 2, 0, 0);
             results[i] = row(page, getString(R.string.not_run), 18, 0xff142a4b);
         }
+        row(page, getString(R.string.loopback_label), 15, 0xff155fc9).setPadding(0, pad, 0, 0);
+        loopbackResult = row(page, getString(R.string.not_run), 18, 0xff142a4b);
+        loopbackRun = new Button(this);
+        loopbackRun.setAllCaps(false);
+        loopbackRun.setText(R.string.run_loopback);
+        loopbackRun.setOnClickListener(v -> startLoopback());
+        page.addView(loopbackRun);
         run.setOnClickListener(v -> startChecks());
         scroll.addView(page);
         setContentView(scroll);
@@ -88,7 +108,7 @@ public final class MainActivity extends Activity {
     // Pin all checks to one Guest network. Offline boots never send probes.
     private void startChecks() {
         run.setEnabled(false);
-        int current = ++generation;
+        int current = cancels.cancelAndNext();
         for (TextView line : results) line.setText(R.string.checking);
         selecting = WORKERS.submit(() -> {
             try {
@@ -100,15 +120,15 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 ui.post(() -> {
-                    if (generation != current || selecting == null) return;
+                    if (cancels.generation() != current || selecting == null) return;
                     selecting = null;
                     // Network validation and each transport can have different outcomes.
                     check(0, 4000, () -> network(manager, active));
                     dns = new DnsCheck(active);
                     schedule(DNS, 6000, dns);
-                    check(2, 12000, () -> https(active));
-                    check(3, 8000, () -> tcp(active));
-                    check(4, 5000, () -> udp(active));
+                    check(2, 12000, () -> https(active, current));
+                    check(3, 8000, () -> tcp(active, current));
+                    check(4, 5000, () -> udp(active, current));
                 });
             } catch (RuntimeException e) {
                 String reason = failure(e);
@@ -119,7 +139,7 @@ public final class MainActivity extends Activity {
     }
 
     private void stopSelection(int current, String reason) {
-        if (generation != current || selecting == null) return;
+        if (cancels.generation() != current || selecting == null) return;
         selecting.cancel(true);
         selecting = null;
         for (TextView line : results) line.setText(reason);
@@ -127,7 +147,7 @@ public final class MainActivity extends Activity {
     }
 
     private void check(int index, int limit, Callable<String> probe) {
-        int current = generation;
+        int current = cancels.generation();
         schedule(index, limit, () -> {
             try {
                 String result = probe.call();
@@ -140,24 +160,29 @@ public final class MainActivity extends Activity {
     }
 
     private void schedule(int index, int limit, Runnable task) {
-        int current = generation;
+        int current = cancels.generation();
         pending[index] = WORKERS.submit(task);
         ui.postDelayed(() -> finishCheck(current, index, getString(R.string.timeout, limit / 1000)), limit);
     }
 
     private void clearCheck(int index) {
-        pending[index].cancel(true);
+        Future<?> task = pending[index];
         pending[index] = null;
+        if (task != null) task.cancel(true);
+        // Closing the active socket or connection unblocks a timeout/cancel
+        // promptly and releases its file descriptor.
+        cancels.cancel(index);
         if (index == DNS) {
             // The submission task can finish before the resolver replies. Cancel
             // that query too, without running its native cancellation on the UI.
-            WORKERS.execute(dns.signal::cancel);
+            DnsCheck check = dns;
             dns = null;
+            if (check != null) WORKERS.execute(check.signal::cancel);
         }
     }
 
     private void finishCheck(int current, int index, String text) {
-        if (generation != current || pending[index] == null) return;
+        if (cancels.generation() != current || pending[index] == null) return;
         clearCheck(index);
         results[index].setText(text);
         for (Future<?> task : pending) if (task != null) return;
@@ -166,16 +191,64 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
-        stopSelection(generation, getString(R.string.cancelled));
-        generation++;
+        int current = cancels.generation();
+        stopSelection(current, getString(R.string.cancelled));
+        cancels.cancelAndNext();
         ui.removeCallbacksAndMessages(null);
         for (int i = 0; i < pending.length; i++) {
             if (pending[i] == null) continue;
             clearCheck(i);
             results[i].setText(R.string.cancelled);
         }
+        if (loopback != null) {
+            loopbackGeneration++;
+            loopback.cancel(true);
+            loopback = null;
+            LoopbackSample.Run run = loopbackRunState;
+            loopbackRunState = null;
+            if (run != null) run.cancel();
+            loopbackUi.removeCallbacksAndMessages(null);
+            loopbackResult.setText(R.string.cancelled);
+            loopbackRun.setEnabled(true);
+        }
         run.setEnabled(true);
         super.onStop();
+    }
+
+    private void startLoopback() {
+        loopbackRun.setEnabled(false);
+        loopbackResult.setText(R.string.checking);
+        final int current = ++loopbackGeneration;
+        final LoopbackSample.Run run = new LoopbackSample.Run();
+        loopbackRunState = run;
+        loopback = LOOPBACK_WORKER.submit(() -> {
+            String text;
+            try {
+                LoopbackSample.Result r = LoopbackSample.run(run);
+                if (r.cancelled) {
+                    text = getString(R.string.cancelled);
+                } else {
+                    text = getString(R.string.loopback_result,
+                            getString(r.reconnect ? R.string.pass : R.string.fail),
+                            getString(r.tcpTimeout ? R.string.pass : R.string.fail),
+                            getString(r.udpTimeout ? R.string.pass : R.string.fail),
+                            getString(r.cancel ? R.string.pass : R.string.fail),
+                            r.fdChecked()
+                                    ? (r.fdDelta > 0 ? "+" : "") + r.fdDelta
+                                    : getString(R.string.unsupported));
+                }
+            } catch (Exception e) {
+                text = getString(R.string.loopback_failed, failure(e));
+            }
+            final String result = text;
+            loopbackUi.post(() -> {
+                if (loopbackGeneration != current || loopback == null) return;
+                loopback = null;
+                loopbackRunState = null;
+                loopbackResult.setText(result);
+                loopbackRun.setEnabled(true);
+            });
+        });
     }
 
     private String network(ConnectivityManager manager, Network active) {
@@ -191,7 +264,7 @@ public final class MainActivity extends Activity {
     // and upstream resolvers may still cache answers independently.
     final class DnsCheck implements Runnable, DnsResolver.Callback<List<InetAddress>> {
         final CancellationSignal signal = new CancellationSignal();
-        private final int current = generation;
+        private final int current = cancels.generation();
         private final Network active;
 
         DnsCheck(Network active) {
@@ -211,7 +284,7 @@ public final class MainActivity extends Activity {
         @Override public void onAnswer(List<InetAddress> addresses, int rcode) {
             int v4 = 0;
             for (InetAddress address : addresses) if (address instanceof Inet4Address) v4++;
-            report("RCODE " + rcode + " · IPv4 " + v4);
+            report(getString(R.string.dns_answer, rcode, v4));
         }
 
         @Override public void onError(DnsResolver.DnsException e) {
@@ -233,51 +306,89 @@ public final class MainActivity extends Activity {
         return code < 0 ? getString(R.string.unmatched) : getString(R.string.dns_reply, code);
     }
 
-    private String tcp(Network active) throws Exception {
+    private String tcp(Network active, int current) throws Exception {
         byte[] query = DnsSample.question();
         try (Socket socket = active.getSocketFactory().createSocket()) {
-            socket.connect(publicDns(), SOCKET_MS);
+            Runnable hook = () -> {
+                try { socket.close(); } catch (IOException ignored) {}
+            };
+            if (!cancels.watch(3, current, hook) || Thread.currentThread().isInterrupted()) {
+                return getString(R.string.cancelled);
+            }
             try {
-                socket.setSoTimeout(SOCKET_MS);
                 if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
-                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-                out.writeShort(query.length);
-                out.write(query);
-                out.flush();
-                DataInputStream in = new DataInputStream(socket.getInputStream());
-                byte[] reply = new byte[in.readUnsignedShort()];
-                in.readFully(reply);
-                return getString(R.string.connected, dnsReply(query, reply, reply.length));
-            } catch (Exception e) {
-                return getString(R.string.connected, failure(e));
+                socket.connect(publicDns(), SOCKET_MS);
+                try {
+                    socket.setSoTimeout(SOCKET_MS);
+                    if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
+                    DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                    out.writeShort(query.length);
+                    out.write(query);
+                    out.flush();
+                    DataInputStream in = new DataInputStream(socket.getInputStream());
+                    byte[] reply = new byte[in.readUnsignedShort()];
+                    in.readFully(reply);
+                    return getString(R.string.connected, dnsReply(query, reply, reply.length));
+                } catch (Exception e) {
+                    return getString(R.string.connected, failure(e));
+                }
+            } finally {
+                cancels.unwatch(3, current, hook);
             }
         }
     }
 
-    private String udp(Network active) throws Exception {
+    private String udp(Network active, int current) throws Exception {
         byte[] query = DnsSample.question();
         try (DatagramSocket socket = new DatagramSocket()) {
-            active.bindSocket(socket);
-            socket.connect(publicDns());
-            socket.setSoTimeout(SOCKET_MS);
-            if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
-            socket.send(new DatagramPacket(query, query.length));
-            byte[] bytes = new byte[513]; // No EDNS. Reject overlength responses, including truncation by receive().
-            DatagramPacket reply = new DatagramPacket(bytes, bytes.length);
-            socket.receive(reply);
-            return reply.getLength() > 512 ? getString(R.string.unmatched) : dnsReply(query, bytes, reply.getLength());
+            Runnable hook = () -> socket.close();
+            if (!cancels.watch(4, current, hook) || Thread.currentThread().isInterrupted()) {
+                return getString(R.string.cancelled);
+            }
+            try {
+                if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
+                active.bindSocket(socket);
+                socket.connect(publicDns());
+                socket.setSoTimeout(SOCKET_MS);
+                if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
+                socket.send(new DatagramPacket(query, query.length));
+                byte[] bytes = new byte[513]; // No EDNS. Reject overlength responses, including truncation by receive().
+                DatagramPacket reply = new DatagramPacket(bytes, bytes.length);
+                socket.receive(reply);
+                return reply.getLength() > 512 ? getString(R.string.unmatched) : dnsReply(query, bytes, reply.getLength());
+            } finally {
+                cancels.unwatch(4, current, hook);
+            }
         }
     }
 
-    private String https(Network active) throws Exception {
+    private String https(Network active, int current) throws Exception {
         HttpsURLConnection connection =
                 (HttpsURLConnection) active.openConnection(new URL("https://" + HOST + "/"));
+        final AtomicReference<Socket> tls = new AtomicReference<>();
+        Runnable hook = () -> {
+            connection.disconnect();
+            Socket socket = tls.get();
+            if (socket != null) {
+                try { socket.close(); } catch (IOException ignored) {}
+            }
+        };
+        if (!cancels.watch(2, current, hook) || Thread.currentThread().isInterrupted()) {
+            connection.disconnect();
+            return getString(R.string.cancelled);
+        }
         try {
+            if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
             connection.setConnectTimeout(5000);
             connection.setReadTimeout(5000);
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
             connection.setRequestProperty("User-Agent", "OpenAVM-Network-Test");
+            // OkHttp delegates TLS creation through this factory; watching the
+            // live SSLSocket lets cancel close it even before a response exists.
+            connection.setSSLSocketFactory(new WatchedTlsFactory(
+                    (SSLSocketFactory) SSLSocketFactory.getDefault(), cancels, current, tls));
+            if (Thread.currentThread().isInterrupted()) return getString(R.string.cancelled);
             int status = connection.getResponseCode();
             if (status != 200) return getString(R.string.title_unchecked, status);
             try (InputStream stream = connection.getInputStream()) {
@@ -292,9 +403,10 @@ public final class MainActivity extends Activity {
                         .contains("<title>Example Domain</title>");
                 return getString(matched ? R.string.title_matched : R.string.title_missing);
             } catch (Exception e) {
-                return "HTTP 200 · " + failure(e);
+                return getString(R.string.title_error, failure(e));
             }
         } finally {
+            cancels.unwatch(2, current, hook);
             connection.disconnect();
         }
     }

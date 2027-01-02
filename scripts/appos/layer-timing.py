@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Summarize repeated SurfaceFlinger --latency dumps of one layer, not app FPS."""
+"""Summarize repeated SurfaceFlinger --latency dumps of one layer, not app FPS.
+
+The reported Hz is the refresh period printed by the dump, not an independent
+verification of the physical display mode. Duplicate, pending and overlapping
+rows are counted explicitly; timestamp deduplication does not prove that every
+presented frame has different content.
+"""
 import argparse
 import json
 import math
@@ -20,6 +26,7 @@ def intervals(times):
 def summarize(lines):
     batches, modes = [], Counter()
     start = end = last = None
+    duplicates = pending = 0
     for line in lines:
         row = line.split()
         if not row:
@@ -41,7 +48,11 @@ def summarize(lines):
         elif batches and len(row) == 3 and all(part.lstrip("-").isdecimal() for part in row):
             # FrameTracker: desiredPresentTime, actualPresentTime, frameReadyTime.
             _, present, ready = map(int, row)
-            if 0 < present < PENDING:
+            if present == PENDING:
+                pending += 1
+            elif 0 < present < PENDING:
+                if present in batches[-1]:
+                    duplicates += 1
                 batches[-1][present] = ready
     if start is None or end is None or not (last <= end and 0 < end - start < math.inf):
         raise ValueError("incomplete measurement window")
@@ -50,15 +61,29 @@ def summarize(lines):
     gaps = [i for i in range(1, len(batches)) if batches[i - 1].keys().isdisjoint(batches[i])]
     frames = {t: r for batch in batches[1:] for t, r in batch.items() if t not in batches[0]}
     times = sorted(frames)
+    ready_ms = intervals([frames[t] for t in times])
+    reasons = []
+    if gaps:
+        reasons.append("lost_history")
+    if len(batches) - 1 < 2:
+        reasons.append("short_sample")
+    if duplicates:
+        reasons.append("duplicate_rows")
+    if ready_ms is None:
+        reasons.append("missing_ready")
     return {
         "seconds": round(end - start, 3),
         "samples": len(batches) - 1,
         "nonoverlapping_samples": gaps,
+        "pending_rows": pending,
+        "duplicate_rows": duplicates,
         "reported_hz_samples": dict(modes),
         "observed_presentations": len(times),
         "observed_per_second": round(len(times) / (end - start), 2),
         "present_ms": intervals(times),
-        "ready_ms": intervals([frames[t] for t in times]),
+        "ready_ms": ready_ms,
+        "status": "ok" if not reasons else "incomplete",
+        "reasons": reasons,
     }
 
 

@@ -55,6 +55,12 @@ internal fun GuestApkConfirmation(
     apk: GuestApk, source: AppOsSource, online: Boolean, onConfirm: (Boolean) -> Unit, onDismiss: () -> Unit,
 ) {
     val targetMatches = apk.source == source
+    val launcherMode = when (apk.launcherCount) {
+        0 -> 0
+        1, null -> 1
+        else -> 2
+    }
+    val canOpen = launcherMode == 1
     var openAfterInstall by rememberSaveable(apk.token) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
@@ -82,12 +88,12 @@ internal fun GuestApkConfirmation(
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                         ApkDetails(apk)
                         HorizontalDivider(color = colors.outlineVariant)
-                        ApkDigest(apk.sha256)
+                        ApkDigest(apk.setDigest)
                     }
                 }
                 if (!targetMatches) {
                     Text(stringResource(R.string.flow_apk_target), color = colors.error, style = type.bodyMedium)
-                } else {
+                } else if (canOpen) {
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
                             value = openAfterInstall, role = Role.Checkbox,
@@ -99,6 +105,13 @@ internal fun GuestApkConfirmation(
                         Checkbox(checked = openAfterInstall, onCheckedChange = null)
                         Text(stringResource(R.string.apk_open_after_install), style = type.bodyLarge)
                     }
+                } else {
+                    Text(
+                        stringResource(
+                            if (launcherMode == 0) R.string.apk_no_launcher else R.string.apk_multiple_launchers,
+                        ),
+                        style = type.bodyMedium, color = colors.onSurfaceVariant,
+                    )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(painterResource(R.drawable.ic_info), null, Modifier.size(18.dp))
@@ -107,7 +120,7 @@ internal fun GuestApkConfirmation(
             }
         },
         confirmButton = {
-            Button(onClick = { onConfirm(openAfterInstall) }, enabled = targetMatches, shapes = ButtonDefaults.shapes()) {
+            Button(onClick = { onConfirm(canOpen && openAfterInstall) }, enabled = targetMatches, shapes = ButtonDefaults.shapes()) {
                 Text(stringResource(R.string.flow_apk_confirm))
             }
         },
@@ -133,6 +146,9 @@ private fun ApkDetails(apk: GuestApk) {
         val version = apk.versionName?.let { stringResource(R.string.apk_named_version, it, apk.version) }
             ?: stringResource(R.string.flow_apk_version, apk.version)
         Text(stringResource(R.string.apk_version_and_size, version, size), style = type.bodySmall)
+        if (apk.splits.isNotEmpty()) {
+            Text(stringResource(R.string.apk_split_count, apk.splits.size), style = type.bodySmall)
+        }
         apk.change?.let { change ->
             val action = when (change) {
                 GuestApk.Change.UPDATE -> R.string.apk_update

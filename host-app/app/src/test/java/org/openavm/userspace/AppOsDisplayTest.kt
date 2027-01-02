@@ -4,13 +4,17 @@ package org.openavm.userspace
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -277,5 +281,143 @@ class AppOsDisplayTest {
         val idle = launch(start = CoroutineStart.UNDISPATCHED) { reader.next() }
         idle.cancelAndJoin()
         assertTrue(idle.isCancelled)
+    }
+
+    @Test fun retryPolicyAllowsAfterCooldownAndResets() {
+        val retry = AppOsSurfaceRetry(1_000L)
+        assertTrue(retry.allow(0L))
+        retry.failed(100L)
+        assertFalse(retry.allow(100L))
+        assertFalse(retry.allow(1_099L))
+        assertTrue(retry.allow(1_100L))
+        retry.succeeded()
+        assertTrue(retry.allow(1_100L))
+        retry.failed(2_000L)
+        retry.reset()
+        assertTrue(retry.allow(2_000L))
+    }
+
+    @Test fun transientSurfaceFailureRetriesAfterCooldownAndNewAttachmentImmediately() {
+        var now = 0L
+        var opens = 0
+        val writer = AppOsSurfaceWriter<String>(
+            open = { opens++; if (opens == 1 || opens == 3) FailingQueue() else FastQueue() },
+            now = { now },
+            log = { _, _ -> },
+        )
+        assertNull(writer.acquire("A"))
+        assertEquals(1, opens)
+        assertNull(writer.acquire("A"))
+        assertEquals(1, opens)
+        now = 999L
+        assertNull(writer.acquire("A"))
+        assertEquals(1, opens)
+        now = 1_000L
+        assertEquals("image", writer.acquire("A"))
+        assertEquals(2, opens)
+        // A new Attachment resets the cooldown immediately.
+        writer.releaseUnless("B")
+        assertNull(writer.acquire("B"))
+        assertEquals(3, opens)
+        assertEquals("image", writer.acquire("C"))
+        assertEquals(4, opens)
+    }
+
+    @Test fun releaseUnlessKeepsTheWriterForTheSameAttachment() {
+        val queues = mutableListOf<FastQueue>()
+        val writer = AppOsSurfaceWriter<String>(
+            open = { FastQueue().also { queues += it } },
+            now = { 0L },
+            log = { _, _ -> },
+        )
+        assertEquals("image", writer.acquire("A"))
+        writer.releaseUnless("A")
+        assertFalse(queues.single().closed)
+        assertTrue(writer.acquired)
+        // A detach during an in-flight frame releases the writer after that frame.
+        writer.releaseUnless("B")
+        assertFalse(queues.single().closed)
+        assertTrue(writer.acquired)
+        assertTrue(writer.present())
+        assertFalse(writer.acquired)
+        writer.releaseUnless("B")
+        assertTrue(queues.single().closed)
+    }
+
+    @Test fun transientPresentationFailureRetriesTheSameAttachmentAfterCooldown() {
+        var now = 0L
+        var opens = 0
+        val writer = AppOsSurfaceWriter<String>(
+            open = { opens++; if (opens == 1) FailingPresentQueue() else FastQueue() },
+            now = { now },
+            log = { _, _ -> },
+        )
+        assertEquals("image", writer.acquire("A"))
+        assertFalse(writer.present())
+        assertNull(writer.acquire("A"))
+        assertEquals(1, opens)
+        now = 1_000L
+        assertEquals("image", writer.acquire("A"))
+        assertEquals(2, opens)
+        assertTrue(writer.present())
+    }
+
+    @Test(timeout = 3_000) fun detachReleasesWriterBlockedInDequeue() = runBlocking {
+        val blocked = BlockingQueue()
+        val writer = AppOsSurfaceWriter<String>(
+            open = { key -> if (key == "A") blocked else FastQueue() },
+            now = { 0L },
+            log = { _, _ -> },
+        )
+        val waiting = async(Dispatchers.IO) { writer.acquire("A") }
+        blocked.started.await()
+        assertFalse(waiting.isCompleted)
+        writer.releaseUnless(null)
+        assertTrue(blocked.closed)
+        assertNull(waiting.await())
+        // The watcher released the blocked writer; a fresh attachment can open again.
+        assertEquals("image", writer.acquire("B"))
+    }
+
+    private class FastQueue : AppOsImageQueue {
+        @Volatile var closed = false
+        override fun dequeue(): Any = "image"
+        override fun plane(image: Any): ByteBuffer? = ByteBuffer.allocateDirect(16)
+        override fun present(image: Any) = Unit
+        override fun close() { closed = true }
+    }
+
+    private class FailingQueue : AppOsImageQueue {
+        override fun dequeue(): Any = throw IllegalStateException("surface lost")
+        override fun plane(image: Any): ByteBuffer? = null
+        override fun present(image: Any) = Unit
+        override fun close() = Unit
+    }
+
+    private class FailingPresentQueue : AppOsImageQueue {
+        override fun dequeue(): Any = "image"
+        override fun plane(image: Any): ByteBuffer? = null
+        override fun present(image: Any) = throw IllegalStateException("surface lost")
+        override fun close() = Unit
+    }
+
+    private class BlockingQueue : AppOsImageQueue {
+        val started = CountDownLatch(1)
+        private val release = CountDownLatch(1)
+        @Volatile var closed = false
+
+        override fun dequeue(): Any {
+            started.countDown()
+            release.await()
+            throw IllegalStateException("closed")
+        }
+
+        override fun plane(image: Any): ByteBuffer? = null
+        override fun present(image: Any) = Unit
+
+        override fun close() {
+            closed = true
+            release.countDown()
+        }
     }
 }

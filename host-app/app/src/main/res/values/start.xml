@@ -65,7 +65,7 @@
     <string name="start_region">Mainland China connectivity check</string>
     <string name="start_trim">Clear cached processes</string>
     <string name="start_trim_help">This session only. Apps may reload.</string>
-    <string name="start_limits">Allow 5 GiB for first start. Backgrounding, overheating or disconnecting stops the system. Low frame rate fallback lasts up to 120 seconds.</string>
+    <string name="start_limits">Allow 5 GiB for first start. Background sessions stay alive while the system permits the foreground service; overheating or disconnecting stops the system. Low frame rate fallback lasts up to 120 seconds.</string>
 
     <string name="start_check">System boot check</string>
     <string name="start_check_gsi">Switch back to the GSI instance to check startup.</string>

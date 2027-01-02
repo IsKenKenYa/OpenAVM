@@ -19,10 +19,19 @@
     <string name="no_capabilities">No capabilities</string>
     <string name="network_result">Internet %1$b · Validated %2$b\nDNS servers %3$s</string>
     <string name="resolver_error">Resolver error %1$d · %2$s</string>
+    <string name="dns_answer">RCODE %1$d · IPv4 %2$d</string>
     <string name="unmatched">No matching DNS reply</string>
     <string name="dns_reply">DNS reply · RCODE %1$d</string>
     <string name="connected">Connected · %1$s</string>
     <string name="title_unchecked">HTTP %1$d · Title not checked</string>
     <string name="title_matched">HTTP 200 · Title matched</string>
     <string name="title_missing">HTTP 200 · Title missing</string>
+    <string name="title_error">HTTP 200 · %1$s</string>
+    <string name="loopback_label">Loopback stability · local only</string>
+    <string name="run_loopback">Run loopback checks</string>
+    <string name="loopback_result">Reconnect %1$s · TCP timeout %2$s · UDP timeout %3$s · Cancel %4$s · FD delta %5$s</string>
+    <string name="loopback_failed">Loopback check failed · %1$s</string>
+    <string name="pass">pass</string>
+    <string name="fail">fail</string>
+    <string name="unsupported">n/a</string>
 </resources>

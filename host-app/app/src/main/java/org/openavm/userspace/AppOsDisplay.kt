@@ -17,8 +17,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Duration
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.openavm.nativebridge.OpenAvmNativeBridge
 
@@ -160,78 +164,244 @@ internal fun appOsPackedPlane(
     return buffer.slice(buffer.position(), layout.bytes)
 }
 
-/** Android owns the graphics buffers, presentation queue and release fences.
- * Only this IO coroutine dequeues, writes and closes images. */
-private class AppOsSurfaceWriter(private val layout: AppOsPreviewFormat) : AutoCloseable {
-    private var attachment: AppOsInput.Attachment? = null
-    private var writer: ImageWriter? = null
-    private var pending: Image? = null
+/** Platform ImageWriter operations, kept behind a seam for JVM retry/release tests. */
+internal interface AppOsImageQueue : AutoCloseable {
+    fun dequeue(): Any
+    fun plane(image: Any): ByteBuffer?
+    fun present(image: Any)
+}
 
-    fun acquire(next: AppOsInput.Attachment?): Image? {
-        if (next !== attachment) {
-            close()
-            attachment = next
-            if (next == null) return null
-            try {
-                writer = ImageWriter.Builder(next.surface)
-                    .setWidthAndHeight(layout.width, layout.height)
-                    .setHardwareBufferFormat(HardwareBuffer.RGBA_8888)
-                    .setUsage(HardwareBuffer.USAGE_CPU_WRITE_OFTEN or HardwareBuffer.USAGE_CPU_READ_RARELY)
-                    .setMaxImages(1).build()
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "Guest Surface unavailable, using bitmap", e)
+private class AppOsImageWriterQueue(
+    private val writer: ImageWriter,
+    private val layout: AppOsPreviewFormat,
+) : AppOsImageQueue {
+    override fun dequeue(): Any = writer.dequeueInputImage()
+
+    override fun plane(image: Any): ByteBuffer? {
+        val plane = (image as Image).planes.single()
+        return checkNotNull(appOsPackedPlane(layout, plane.buffer, plane.rowStride, plane.pixelStride)) {
+            "Unsupported Guest plane row=${plane.rowStride} pixel=${plane.pixelStride}"
+        }
+    }
+
+    override fun present(image: Any) {
+        writer.queueInputImage(image as Image)
+    }
+
+    override fun close() = writer.close()
+}
+
+/** Retry a failed Surface writer after a short cooldown, or immediately for a new attachment. */
+internal class AppOsSurfaceRetry(private val delayMs: Long = 1_000L) {
+    private var failedAt: Long? = null
+
+    fun allow(nowMs: Long): Boolean {
+        val at = failedAt ?: return true
+        return nowMs - at >= delayMs
+    }
+
+    fun failed(nowMs: Long) { failedAt = nowMs }
+    fun succeeded() { failedAt = null }
+    fun reset() { failedAt = null }
+}
+
+/** Android owns the graphics buffers, presentation queue and release fences.
+ * The IO coroutine dequeues and presents; a lifecycle watcher may release the
+ * queue concurrently so a blocked dequeueInputImage unblocks on detach/stop. */
+internal class AppOsSurfaceWriter<A : Any>(
+    private val open: (A) -> AppOsImageQueue?,
+    private val now: () -> Long = { SystemClock.elapsedRealtime() },
+    private val retry: AppOsSurfaceRetry = AppOsSurfaceRetry(),
+    private val log: (String, Throwable) -> Unit = { message, error -> Log.w(TAG, message, error) },
+) : AutoCloseable {
+    private val lock = Any()
+    private var attachment: A? = null
+    private var queue: AppOsImageQueue? = null
+    private var pending: Any? = null
+    private var generation = 0L
+    private var releaseAfterFrame = false
+
+    fun acquire(next: A?): Any? {
+        var oldQueue: AppOsImageQueue? = null
+        var active: AppOsImageQueue? = null
+        var activeGeneration = 0L
+        var failure: RuntimeException? = null
+        synchronized(lock) {
+            if (releaseAfterFrame) {
+                oldQueue = queue
+                queue = null
+                pending = null
+                attachment = null
+                generation++
+                retry.reset()
+                releaseAfterFrame = false
+            }
+            if (next !== attachment) {
+                if (queue != null) oldQueue = queue
+                queue = null
+                pending = null
+                attachment = next
+                generation++
+                retry.reset()
+            }
+            if (next != null && retry.allow(now())) {
+                var current = queue
+                if (current == null) {
+                    try {
+                        current = open(next)
+                    } catch (e: RuntimeException) {
+                        failure = e
+                        current = null
+                    }
+                    if (current == null) {
+                        retry.failed(now())
+                    } else {
+                        queue = current
+                        generation++
+                    }
+                }
+                if (current != null) {
+                    active = current
+                    activeGeneration = generation
+                }
             }
         }
-        val queue = writer ?: return null
+        closeQuietly(oldQueue)
+        failure?.let { log("Guest Surface unavailable, using bitmap", it) }
+        val target = active ?: return null
         try {
-            return queue.dequeueInputImage().also { pending = it }
+            val image = target.dequeue()
+            var stale = false
+            synchronized(lock) {
+                if (queue !== target || generation != activeGeneration) {
+                    stale = true
+                } else {
+                    pending = image
+                    retry.succeeded()
+                }
+            }
+            if (stale) {
+                // The Surface was detached while dequeueInputImage was waiting.
+                try {
+                    (image as? AutoCloseable)?.close()
+                } catch (_: RuntimeException) {
+                    // The released queue may already own the abandoned image.
+                }
+                return null
+            }
+            return image
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Guest Surface dequeue failed, using bitmap", e)
-            close()
+            fail(target, activeGeneration)
+            log("Guest Surface dequeue failed, using bitmap", e)
             return null
         }
     }
 
     fun plane(): ByteBuffer? {
-        val image = pending ?: return null
+        val image: Any
+        val target: AppOsImageQueue
+        val activeGeneration: Long
+        synchronized(lock) {
+            image = pending ?: return null
+            target = queue ?: return null
+            activeGeneration = generation
+        }
         try {
-            val plane = image.planes.single()
-            return checkNotNull(appOsPackedPlane(layout, plane.buffer, plane.rowStride, plane.pixelStride)) {
-                "Unsupported Guest plane row=${plane.rowStride} pixel=${plane.pixelStride}"
-            }
+            return target.plane(image)
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Guest Surface mapping failed, using bitmap", e)
-            close()
+            fail(target, activeGeneration)
+            log("Guest Surface mapping failed, using bitmap", e)
             return null
         }
     }
 
     fun present(): Boolean {
-        val image = pending ?: return false
+        val image: Any
+        val target: AppOsImageQueue
+        val activeGeneration: Long
+        synchronized(lock) {
+            image = pending ?: return false
+            target = queue ?: return false
+            activeGeneration = generation
+        }
         try {
-            checkNotNull(writer).queueInputImage(image)
-            pending = null
+            target.present(image)
+            synchronized(lock) {
+                if (pending === image) pending = null
+                if (queue === target && generation == activeGeneration) retry.succeeded()
+            }
             return true
         } catch (e: RuntimeException) {
             // queueInputImage may already have invalidated the plane. Drop
-            // this frame and resume on the bitmap route at the next header.
-            Log.w(TAG, "Guest Surface lost during presentation", e)
-            close()
+            // this frame and retry the same Surface after the retry cooldown.
+            fail(target, activeGeneration)
+            log("Guest Surface lost during presentation", e)
             return false
         }
     }
 
-    val acquired get() = pending != null
+    val acquired: Boolean get() = synchronized(lock) { pending != null }
+
+    /** Called by the surface watcher when the host no longer owns [next]. */
+    fun releaseUnless(next: A?) {
+        var oldQueue: AppOsImageQueue? = null
+        synchronized(lock) {
+            if (attachment === next && !releaseAfterFrame) return
+            if (pending != null) {
+                // A frame is between dequeue and present/plane. Let it finish
+                // on the live writer; the next acquire or close releases it.
+                releaseAfterFrame = true
+                attachment = null
+                generation++
+                retry.reset()
+                return
+            }
+            releaseAfterFrame = false
+            oldQueue = queue
+            queue = null
+            pending = null
+            attachment = null
+            generation++
+            retry.reset()
+        }
+        closeQuietly(oldQueue)
+    }
+
+    private fun fail(target: AppOsImageQueue, activeGeneration: Long) {
+        var oldQueue: AppOsImageQueue? = null
+        synchronized(lock) {
+            if (queue === target && generation == activeGeneration) {
+                oldQueue = queue
+                queue = null
+                pending = null
+                generation++
+                retry.failed(now())
+            }
+        }
+        closeQuietly(oldQueue)
+    }
+
+    private fun closeQuietly(target: AppOsImageQueue?) {
+        if (target == null) return
+        try {
+            target.close()
+        } catch (e: RuntimeException) {
+            log("Guest Surface release failed", e)
+        }
+    }
 
     override fun close() {
-        // ImageWriter closes any unqueued image as well.
-        pending = null
-        try {
-            writer?.close()
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Guest Surface release failed", e)
+        var oldQueue: AppOsImageQueue? = null
+        synchronized(lock) {
+            oldQueue = queue
+            queue = null
+            pending = null
+            attachment = null
+            generation++
+            retry.reset()
+            releaseAfterFrame = false
         }
-        writer = null
+        closeQuietly(oldQueue)
     }
 }
 
@@ -267,15 +437,34 @@ internal suspend fun receiveAppOsDisplay(
     var last = 0L
     var longest = 0L
     val peak = AppOsDeliveryPeak()
-    val surface = AppOsSurfaceWriter(layout)
+    val surface = AppOsSurfaceWriter<AppOsInput.Attachment>(
+        open = { attachment ->
+            AppOsImageWriterQueue(
+                ImageWriter.Builder(attachment.surface)
+                    .setWidthAndHeight(layout.width, layout.height)
+                    .setHardwareBufferFormat(HardwareBuffer.RGBA_8888)
+                    .setUsage(HardwareBuffer.USAGE_CPU_WRITE_OFTEN or HardwareBuffer.USAGE_CPU_READ_RARELY)
+                    .setMaxImages(1).build(),
+                layout,
+            )
+        },
+    )
     val shared = buffers?.let(::AppOsDisplayBuffers)
+    val watcherJob = SupervisorJob()
+    val watcher = input?.let { source ->
+        CoroutineScope(watcherJob + Dispatchers.IO).launch {
+            source.displaySurfaces.collect { next -> surface.releaseUnless(next) }
+        }
+    }
     var queued = 0L
     var dropped = 0L
     try {
         while (true) {
             val deadline = reader.begin()
+            // A detached Surface falls back to packed bitmap frames; the
+            // writer closes on this next header before any BufferQueue wait.
             val attachment = if (bitmap == null) null else input?.displaySurface
-            val slot = surface.acquire(attachment)
+            val slot = surface.acquire(attachment) as Image?
             val sharedBlack = shared?.write(slot, deadline)
             val pixels = if (sharedBlack == null) reader.payload(deadline, surface.plane()) else null
             val black = sharedBlack ?: (input != null && isBlackAppOsFrame(checkNotNull(pixels)))
@@ -313,6 +502,8 @@ internal suspend fun receiveAppOsDisplay(
             frames++
         }
     } finally {
+        watcher?.cancel()
+        watcherJob.cancel()
         surface.close()
         // Includes idle intervals. These numbers measure delivery, not compositor FPS.
         val interval = if (frames > 1) (last - first) / (frames - 1) else 0L

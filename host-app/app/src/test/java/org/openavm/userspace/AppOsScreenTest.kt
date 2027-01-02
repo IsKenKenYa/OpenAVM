@@ -2,6 +2,7 @@
 package org.openavm.userspace
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppOsScreenTest {
@@ -99,6 +100,36 @@ class AppOsScreenTest {
         for (edge in listOf(0, -1, Int.MIN_VALUE)) {
             assertEquals(AppOsScreen.LEGACY, AppOsScreen.fit(edge, 1280))
             assertEquals(AppOsScreen.LEGACY, AppOsScreen.fit(720, edge))
+        }
+    }
+
+    @Test fun everyCornerAndEdgeStaysInsideTheSoftwarePanelProjection() {
+        for (screen in AppOsScreen.entries) {
+            for (x in listOf(0f, 0.5f, 1f)) for (y in listOf(0f, 0.5f, 1f)) {
+                val panelX = screen.panelX(x, screen.width, screen.height)
+                val panelY = screen.panelY(y, screen.width, screen.height)
+                assertTrue("${screen.name} x=$x", panelX in 0f..1f)
+                assertTrue("${screen.name} y=$y", panelY in 0f..1f)
+            }
+            // A frame with a different aspect ratio is already in panel coordinates.
+            for (x in listOf(0f, 0.25f, 1f)) {
+                assertEquals(x, screen.panelX(x, 1024, 768), 0f)
+                assertEquals(x, screen.panelY(x, 1024, 768), 0f)
+            }
+        }
+    }
+
+    @Test fun rotationSelectsTheMatchingGuestOrientationAndKeepsCornersMapped() {
+        val phone = AppOsGpuDisplay(1264, 2800, 560, 144)
+        for (rotation in 0..3) {
+            val mode = requireNotNull(AppOsGpuDisplay.physical(1264, 2800, 560, rotation, 144))
+            assertEquals(if (rotation % 2 == 0) phone else phone.copy(width = 2800, height = 1264), mode)
+            val screen = AppOsScreen.fit(mode.width, mode.height)
+            assertEquals(rotation % 2 == 1, screen.width > screen.height)
+            for (x in listOf(0f, 1f)) for (y in listOf(0f, 1f)) {
+                assertTrue(screen.panelX(x, screen.width, screen.height) in 0f..1f)
+                assertTrue(screen.panelY(y, screen.width, screen.height) in 0f..1f)
+            }
         }
     }
 }

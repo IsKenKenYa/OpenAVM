@@ -19,10 +19,19 @@
     <string name="no_capabilities">无法获取网络能力</string>
     <string name="network_result">互联网能力 %1$b · 系统验证 %2$b\nDNS 服务器数量 %3$s</string>
     <string name="resolver_error">解析错误 %1$d · %2$s</string>
+    <string name="dns_answer">RCODE %1$d · IPv4 %2$d</string>
     <string name="unmatched">未收到匹配的 DNS 回复</string>
     <string name="dns_reply">收到 DNS 回复 · RCODE %1$d</string>
     <string name="connected">已连接 · %1$s</string>
     <string name="title_unchecked">HTTP %1$d · 未检查标题</string>
     <string name="title_matched">HTTP 200 · 标题匹配</string>
     <string name="title_missing">HTTP 200 · 未找到预期标题</string>
+    <string name="title_error">HTTP 200 · %1$s</string>
+    <string name="loopback_label">回环稳定性 · 仅本机回环</string>
+    <string name="run_loopback">运行回环检查</string>
+    <string name="loopback_result">重连 %1$s · TCP 超时 %2$s · UDP 超时 %3$s · 取消 %4$s · FD 增量 %5$s</string>
+    <string name="loopback_failed">回环检查失败 · %1$s</string>
+    <string name="pass">通过</string>
+    <string name="fail">失败</string>
+    <string name="unsupported">不支持</string>
 </resources>

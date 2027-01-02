@@ -1,15 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2024 The Android Open Source Project
 # OpenAVM changes to device/generic/goldfish 296e55aa, applied under hals/gralloc.
+# Guest BufferUsage is forwarded before host color buffer creation.
 --- a/allocator.cpp
 +++ b/allocator.cpp
-@@ -475,3 +475,5 @@
+@@ -473,7 +473,9 @@ struct GoldfishAllocator : public BnAllocator {
+
+         if (needCpuBuffer(usage)) {
              req.needImageAllocation = true;
 -            req.stride0 = (req.planeSize == 1) ?
 +            // YV12 defines its public pixel stride as the aligned luma row.
 +            // ANativeWindow clients use it to locate the two chroma planes.
 +            req.stride0 = (req.planeSize == 1 || req.format == PixelFormat::YV12) ?
                                (req.plane[0].strideInBytes /
+                                req.plane[0].sampleIncrementInBytes) : 0;
+         } else {
+@@ -629,6 +631,21 @@ private:
+                 return FAILURE(nullptr);
+             }
+
++            // Reuse the existing render-control metadata channel to publish
++            // the allocation's BufferUsage before creating the host color
++            // buffer. The host only makes the shared AHB CPU-readable when
++            // the guest actually asked for CPU read access.
++            // Protocol: openavm.cb_usage carries a fixed-width uint64_t and is
++            // one-shot. Keep this immediately before rcCreateColorBufferDMA;
++            // the host consumes and clears its thread-local slot at DMA entry,
++            // including failure paths, so the next ColorBuffer starts clean.
++            const uint64_t cpuReadUsage = req.usage & toUsage64(BufferUsage::CPU_READ_MASK);
++            if (rcEnc.rcSetProcessMetadata && cpuReadUsage) {
++                uint64_t usage = req.usage;
++                rcEnc.rcSetProcessMetadata(
++                    &rcEnc, const_cast<char*>("openavm.cb_usage"),
++                    reinterpret_cast<RenderControlByte*>(&usage), sizeof(usage));
++            }
+             hostHandle = rcEnc.rcCreateColorBufferDMA(
+                 &rcEnc, req.width, req.height,
+                 req.glFormat, static_cast<int>(req.emuFwkFormat));
 --- a/mapper.cpp
 +++ b/mapper.cpp
 @@ -528,3 +528,15 @@

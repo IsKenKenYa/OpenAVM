@@ -86,6 +86,8 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 | `pipe_reads`、`bytes_in`、`bytes_out` | gfxstream 从图形管道成功读取的次数、收到的命令字节和返回的字节。用同一时段的 `Δbytes_in / Δpipe_reads` 观察分片，读次数为零时不计算。一次读取可含多条命令，也可能只含半条。 |
 | `reply_direct_bytes` | `bytes_out` 中直接写入 Guest 的字节。总量使用同一份直写采样值加上成功转交给服务的字节。无此计数的旧渲染器报告 `unknown`。 |
 | `ahb_import`、`ahb_fallback` | 首次导入并通过帧缓冲检查的目标数、尝试后回退的目标数。一份成功导入的目标可服务很多帧，持续绘制时导入计数可以不变。 |
+| `ahb_read_bytes`、`ahb_read_us`、`ahb_read_fails` | 共享 AHB `lockPlanes` 读回成功复制的字节、耗时和失败次数。失败包括映射失败、格式或布局不满足以及解锁失败；失败时仍走 gfxstream 读取。 |
+| `ahb_cpu_fallbacks`、`ahb_export_fallbacks` | CPU-readable AHB 失败后降级到 GPU-only AHB 的次数，以及 GPU-only AHB 也失败后走原非 AHB 导出路径的次数。两者为零不代表未发生 AHB 尝试。 |
 | `buffer_reads`、`display_reads`、`read_pixels` | gfxstream FrameBuffer 的 RGB/YUV 读取请求数、其中与虚拟屏幕同尺寸或宽高对调的请求数、所有请求的累计像素面积。面积不等于传输字节数。应用的其他 GL 读像素指令和驱动内部复制可能未统计。 |
 | `surface_fences`、`triggers`、`incs`、`unanswered` | 直连窗口路径处理的合成栅栏、触发等待、时间线推进和未响应请求。各计数涉及的操作范围不同。 |
 | `native_swaps`、`native_swap_fails` | 宿主 `libEGL` 实际执行 `eglSwapBuffers` 的成功和失败次数。进入驱动前拒绝的请求不计入。旧版 `egl_swaps` 在 [gfxstream 包装层](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_imp.cpp#1262)统计，可能漏掉[系统返回的失败](https://android.googlesource.com/platform/hardware/google/gfxstream/+/b09afb626f0c336eb2b239564e72ba659c57b794/host/gl/glestranslator/egl/egl_os_api_egl.cpp#848)，新版宿主要求使用新版渲染器。首次提交还要核对新会话和渲染器状态。 |
@@ -135,7 +137,13 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 同步文件按 [Mesa 的导出流程](https://android.googlesource.com/platform/external/mesa3d/+/875160ed32cc5bc32777fa04870a0a57ed38c987/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp#6474)区分处理。控制连接在显示参数之后协商 gfxstream 的信号量句柄类型。二值信号量等待 Guest 显式通知，VkFence 和队列提交释放图像各用独立时间线。超时、注册失败、控制连接断开时以错误状态唤醒相应的宿主等待。未验证真实 GPU 丢失后的整机恢复。
 
-对于系统选择的 RGB565 缓冲，Vulkan 完成后可用 `AHardwareBuffer_lockPlanes` 读取，按实际行跨度填充 Guest Mapper 提供的目标。后续纯读取可复用同一缓冲，重新获取写权限时失效。暴露给 GL、映射失败或不满足布局要求时继续使用 gfxstream 读取。分开统计 `ahb_read_bytes/us/fails`、`gl_read_bytes` 和 `display_reads`。共享映射仍会为 CPU 调用方复制所需字节。
+**CPU 可读共享 AHB（RGB565 / RGBA8888）**　格式本身不授予 CPU 读权限。Guest 分配器在 `rcCreateColorBufferDMA` 前通过既有 `rcSetProcessMetadata` 发送 `openavm.cb_usage`（固定 8 字节 `uint64_t`，一次性）。宿主在 `rcCreateColorBufferDMA` 入口先取走并清空 thread-local 槽；创建失败、payload 长度不对或值为空时同样清理，其他 metadata key 不受影响。宿主只把 `CPU_READ_MASK` 位传给 `ComputeAhbShapeKey`/`allocAhb`，GPU-only 资源保持 GPU-only；目前仅 `R5G6B5_UNORM` 与 `R8G8B8A8_UNORM` ColorBuffer 传递该 usage。Vulkan 完成后，CPU 可读共享 AHB 可用 `AHardwareBuffer_lockPlanes` 读取（使用分配的实际 CPU usage），按实际行跨度填充 Guest Mapper 提供的目标；后续纯读取复用同一缓冲，GL 访问或重新写入时失效。暴露给 GL、映射失败、局部读取、格式不匹配或不满足布局要求时继续走 gfxstream 读取。分开统计 `ahb_read_bytes/us/fails`、`gl_read_bytes` 和 `display_reads`。共享映射仍会为 CPU 调用方复制所需字节。
+
+**延迟布局池与回退**　`stashPendingDeferredLayoutAhb` 按 AHB 实际 usage（含 CPU 位）入池；CPU-readable ColorBuffer 跳过 GPU-only probe 池，按实际 CPU usage 重新分配并查询属性，GPU-only 重试仍可复用同形 probe，成功后清理同形 GPU-only probe，避免 key 不匹配与残留。AHB 导入按“请求的 CPU usage → GPU-only AHB → 原非 AHB 导出路径”顺序回退：`allocAhb` 失败、AHB 属性查询失败或无 `allocationSize`、无满足属性标志的 memoryType 都会进入下一级，Vulkan 缓冲仍通过 GPU-only AHB 或原导出路径分配。`ahb_cpu_fallbacks` 统计 CPU-readable AHB 降级为 GPU-only 的次数，`ahb_export_fallbacks` 统计最终走非 AHB 导出路径的次数。
+
+**宿主 gralloc 影响（待真机验证）**　普通 RGBA8888（以及 RGB565）CPU_READ 分配会在 AHB usage 中带上 `CPU_READ_*` 位，宿主 gralloc 可能因此选择不同的布局/压缩策略（例如关闭 UBWC/压缩，改变 stride、rowPitch、内存类型或分配大小），进而影响 Vulkan 导入、EGLImage 共享、GPU 采样与性能。当前未在真机验证，不宣称无回归；需在目标设备（iQOO V2417A / PD2417）核对普通 RGBA8888/RGB565 最近任务快照、锁屏与动态壁纸 YV12、GPU-only 资源布局与压缩、`ahb_cpu_fallbacks`/`ahb_export_fallbacks`、像素/透明度/色序/行距/旋转以及性能。GLES 回退与实例隔离保持原路径。
+
+宿主测试：`clang++ -std=c++17 -Wall -Wextra -Werror -I <patched-gfxstream>/host/common/include scripts/appos/ahb-read-test.cpp -o /tmp/ahb-read-test && /tmp/ahb-read-test`（可另加 `-fsanitize=address,undefined`）。覆盖 metadata 消费与清理、shape key 含 CPU usage、CPU-readable 跳过 probe 池、AHB 回退顺序与 memoryType 过滤，以及非紧密 stride、部分读取、GL 访问、重复读、重新写入等 helper 逻辑；不覆盖真实 gralloc 与 Vulkan 驱动。
 
 「手机屏幕」使用当前 Display.Mode 的物理宽高，按屏幕旋转调整轴向。「虚拟系统渲染」显示本次实际选择的 Guest 模式，适配窗口时会预留上下操作栏。启用「使用手机分辨率」后按启动时的宽高和系统配置密度建立图形会话，旋转不重建 Guest 显示模式。触控使用透明 Drawable 提供 FIT_CENTER 变换，GPU 路径无需全尺寸占位 Bitmap。窗口和 SurfaceView 均请求选定的刷新率，实际值由系统决定。参见[实测结果及复测范围](reuse-and-refresh.md#ppg-an00-gpu-桌面)。
 

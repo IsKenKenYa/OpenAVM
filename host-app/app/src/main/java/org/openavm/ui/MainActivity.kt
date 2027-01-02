@@ -1,8 +1,10 @@
 package org.openavm.ui
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.Intent
 import android.graphics.Bitmap
@@ -87,6 +89,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -221,6 +224,23 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
     var fileDestination by rememberSaveable { mutableStateOf<String?>(null) }
     val destination = ota?.id ?: "gsi"
     var userspace by remember(destination) { mutableStateOf(UserspaceState()) }
+    val sessionPrefs = remember(context) {
+        context.getSharedPreferences("openavm_native_session", Context.MODE_PRIVATE)
+    }
+    var reclaimed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val stale = withContext(Dispatchers.IO) {
+            sessionPrefs.getString("active_token", null)?.also {
+                sessionPrefs.edit().remove("active_token").apply()
+            }
+        }
+        if (stale != null) reclaimed = true
+    }
+    LaunchedEffect(destination, reclaimed) {
+        if (reclaimed && !userspace.running) {
+            userspace = userspace.copy(notice = resources.getString(R.string.start_session_reclaimed))
+        }
+    }
     var guestCheck by remember { mutableStateOf<Job?>(null) }
     var guestFrame by remember { mutableStateOf<GuestFrame?>(null) }
     var guestInput by remember { mutableStateOf<AppOsInput?>(null) }
@@ -368,11 +388,24 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         isBusy = true
         installStatus = apk?.let { GuestInstallStatus.PENDING }
         if (apk != null) pendingApk = null
+        var nativeSession: AppOsSession? = null
         guestCheck = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 if (native) {
                     val session = AppOsSession(screen, gpuMode)
                     activeSession = session
+                    nativeSession = session
+                    reclaimed = false
+                    withContext(Dispatchers.IO) {
+                        if (!sessionPrefs.edit().putString("active_token", session.token).commit()) {
+                            Log.w("OpenAVM", "无法保存原生会话回收标记")
+                        }
+                    }
+                    runCatching {
+                        context.startForegroundService(Intent(context, VmSupervisorService::class.java)
+                            .setAction(VmSupervisorService.ACTION_KEEP_NATIVE_ALIVE)
+                            .putExtra(VmSupervisorService.EXTRA_SESSION_TOKEN, session.token))
+                    }.onFailure { Log.e("OpenAVM", "无法启动原生会话前台通知", it) }
                     if (gpuMode != null) {
                         gpu = null
                         rememberGpu = false
@@ -434,6 +467,15 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 guestFrame = null
                 guestInput = null
                 activeSession = null
+                nativeSession?.let {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        sessionPrefs.edit().remove("active_token").commit()
+                    }
+                    runCatching {
+                        context.startForegroundService(Intent(context, VmSupervisorService::class.java)
+                            .setAction(VmSupervisorService.ACTION_STOP_NATIVE_ALIVE))
+                    }.onFailure { Log.e("OpenAVM", "无法停止原生会话前台通知", it) }
+                }
                 if (apk != null) {
                     val outcome = installStatus?.takeUnless { it == GuestInstallStatus.PENDING }
                         ?: GuestInstallStatus.UNCONFIRMED
@@ -450,8 +492,8 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         }
     }
 
-    val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null || isBusy || pendingApk != null) return@rememberLauncherForActivityResult
+    val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty() || isBusy || pendingApk != null) return@rememberLauncherForActivityResult
         if (apkDestination != destination) {
             userspace = UserspaceState(error = resources.getString(R.string.flow_apk_target))
             return@rememberLauncherForActivityResult
@@ -461,7 +503,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         apkProgress = 0
         apkRead = scope.launch {
             try {
-                pendingApk = prepareGuestApk(context.applicationContext, uri, source) { apkProgress = it }
+                pendingApk = prepareGuestApk(context.applicationContext, uris, source) { apkProgress = it }
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Exception) {
@@ -503,17 +545,36 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
         )
     }
 
-    // 轻量虚拟机只在本页前台运行，滚动导致卡片离开组合时不影响会话。
+    // 原生会话短暂后台时保持运行；检查任务仍在离开前台时取消。
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                stopMicrodroid?.complete(Unit)
-                activeSession?.leavingForeground()
-                guestCheck?.cancel()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    stopMicrodroid?.complete(Unit)
+                    if (activeSession != null) activeSession?.leavingForeground()
+                    else guestCheck?.cancel()
+                }
+                Lifecycle.Event.ON_START -> activeSession?.returningToForeground()
+                else -> Unit
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                val token = intent?.getStringExtra(VmSupervisorService.EXTRA_SESSION_TOKEN) ?: return
+                activeSession?.stopFrom(token)
+            }
+        }
+        context.registerReceiver(
+            receiver,
+            IntentFilter(VmSupervisorService.ACTION_STOP_NATIVE_SESSION),
+            Context.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { context.unregisterReceiver(receiver) }
     }
 
     fun startMicrodroid(quickCheck: Boolean) {
@@ -827,7 +888,7 @@ private fun OpenAvmHomeScreen(lifecycle: Lifecycle) {
                 item(key = "userspace") {
                     UserspaceCard(hasGsi, isBusy, userspace, fromOta = ota != null,
                         onStart = { policy, graphics -> startUserspace(policy, graphics) },
-                        onCancel = { guestCheck?.cancel() })
+                        onCancel = { activeSession?.requestStop() ?: guestCheck?.cancel() })
                 }
                 if (protectedVmSupported) {
                     item(key = "microdroid_check") {

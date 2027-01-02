@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2020 Google
+# OpenAVM change to AOSP external/mesa3d 3881e3b53fbc3c8ffe3cc2e595f89014a8dca17d
+# src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
+# Apply from the Mesa source root: patch --batch --forward --fuzz=0 -p1 < mesa-ranchu-wait.patch
+--- a/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
++++ b/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
+@@ -16,6 +16,9 @@
+ 
+ static const size_t kReadSize = 512 * 1024;
+ static const size_t kWriteOffset = kReadSize;
++// One bounded wait slice: ring_buffer_wait_read spins briefly, yields, then
++// sleeps in 2 ms steps; re-check host exit/error after each slice.
++static constexpr uint64_t kWaitTimeoutUs = 50000;
+ 
+ AddressSpaceStream::AddressSpaceStream(address_space_handle_t handle, uint32_t version,
+                                        struct asg_context context, uint64_t ringOffset,
+@@ -172,8 +175,12 @@
+             m_read = m_readLeft = actual;
+         }
+ 
+-        if (actual == 0) {
+-            mesa_logd("%s: end of pipe", __FUNCTION__);
++        if (actual <= 0) {
++            if (actual < 0) {
++                mesa_logd("%s: read error", __FUNCTION__);
++            } else {
++                mesa_logd("%s: end of pipe", __FUNCTION__);
++            }
+             return NULL;
+         }
+     }
+@@ -192,15 +199,11 @@
+ 
+         actual = speculativeRead(m_readBuf, kReadSize);
+ 
+-        if (actual == 0) {
++        if (actual <= 0) {
+             mesa_logd("%s: Failed reading from pipe: %d", __FUNCTION__, errno);
+             return NULL;
+         }
+-
+-        if (actual > 0) {
+-            m_read = m_readLeft = actual;
+-            continue;
+-        }
++        m_read = m_readLeft = actual;
+     }
+ 
+     resetBackoff();
+@@ -258,7 +261,8 @@
+ 
+         sent += sentChunks * sendThisTime;
+ 
+-        if (isInError()) {
++        uint32_t hostStateNow = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++        if (hostStateNow == ASG_HOST_STATE_EXIT || hostStateNow == ASG_HOST_STATE_ERROR || isInError()) {
+             return -1;
+         }
+     }
+@@ -326,7 +330,8 @@
+ 
+         sent += sentChunks * sendThisTime;
+ 
+-        if (isInError()) {
++        uint32_t hostStateNow = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++        if (hostStateNow == ASG_HOST_STATE_EXIT || hostStateNow == ASG_HOST_STATE_ERROR || isInError()) {
+             return -1;
+         }
+     }
+@@ -367,13 +372,17 @@
+ }
+ 
+ bool AddressSpaceStream::isInError() const {
+-    return 1 == m_context.ring_config->in_error;
++    return 1 == __atomic_load_n(&m_context.ring_config->in_error, __ATOMIC_ACQUIRE);
+ }
+ 
+ ssize_t AddressSpaceStream::speculativeRead(unsigned char* readBuffer, size_t trySize) {
+     ensureType3Finished();
+     ensureType1Finished();
+ 
++    if (!trySize) {
++        return 0;
++    }
++
+     size_t actuallyRead = 0;
+ 
+     while (!actuallyRead) {
+@@ -384,12 +393,27 @@
+                 &m_context.from_host_large_xfer.view);
+ 
+         if (!readAvail) {
+-            ring_buffer_yield();
+-            backoff();
++            // Observe disconnect/error while idle; do not spin forever on an
++            // empty ring.
++            if (isInError()) {
++                return -1;
++            }
++            uint32_t hostState = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++            if (hostState == ASG_HOST_STATE_EXIT) {
++                return 0;
++            }
++            if (hostState == ASG_HOST_STATE_ERROR) {
++                return -1;
++            }
++            // Reuse the upstream ring wait instead of the 50M-iteration
++            // yield/backoff loop; each bounded slice re-checks error/exit.
++            ring_buffer_wait_read(
++                m_context.from_host_large_xfer.ring,
++                &m_context.from_host_large_xfer.view, 1, kWaitTimeoutUs);
+             continue;
+         }
+ 
+-        uint32_t toRead = readAvail > trySize ?  trySize : readAvail;
++        uint32_t toRead = readAvail > trySize ? trySize : readAvail;
+ 
+         long stepsRead = ring_buffer_view_read(
+             m_context.from_host_large_xfer.ring,
+@@ -455,6 +479,10 @@
+         ring_buffer_available_read(m_context.to_host, 0);
+ 
+     while (currAvailRead) {
++        uint32_t hostStateNow = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++        if (hostStateNow == ASG_HOST_STATE_EXIT || hostStateNow == ASG_HOST_STATE_ERROR) {
++            return;
++        }
+         backoff();
+         ring_buffer_yield();
+         currAvailRead = ring_buffer_available_read(m_context.to_host, 0);
+@@ -471,6 +499,10 @@
+             m_context.to_host_large_xfer.ring,
+             &m_context.to_host_large_xfer.view);
+     while (availReadLarge) {
++        uint32_t hostStateNow = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++        if (hostStateNow == ASG_HOST_STATE_EXIT || hostStateNow == ASG_HOST_STATE_ERROR) {
++            return;
++        }
+         ring_buffer_yield();
+         backoff();
+         availReadLarge =
+@@ -511,6 +543,12 @@
+     uint32_t ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
+ 
+     while (ringAvailReadNow >= maxOutstanding * sizeForRing) {
++        uint32_t hostStateNow = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++        if (hostStateNow == ASG_HOST_STATE_EXIT || hostStateNow == ASG_HOST_STATE_ERROR || isInError()) {
++            return -1;
++        }
++        ring_buffer_yield();
++        backoff();
+         ringAvailReadNow = ring_buffer_available_read(m_context.to_host, 0);
+     }
+ 
+@@ -536,7 +574,8 @@
+ 
+         sent += sentChunks * (sizeForRing - sent);
+ 
+-        if (isInError()) {
++        uint32_t hostStateNow = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++        if (hostStateNow == ASG_HOST_STATE_EXIT || hostStateNow == ASG_HOST_STATE_ERROR || isInError()) {
+             return -1;
+         }
+     }

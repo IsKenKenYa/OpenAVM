@@ -69,7 +69,14 @@ pub(crate) fn external(gate: bool, peer: Option<SocketAddrV4>) -> bool {
 /// DnsResolver (including application-side DnsUtils) checks the source
 /// before resolving. Authorize as for DNS, without a relay or packet.
 pub(crate) fn source_lookup(dest: SocketAddrV4, euid: u32, groups: &[u32]) -> bool {
-    dest.port() == 0 && public(dest) && internet(euid, groups)
+    if dest.port() != 0 || !public(dest) {
+        return false;
+    }
+    if internet(euid, groups) {
+        return true;
+    }
+    Failure::Permission.report();
+    false
 }
 
 fn public(dest: SocketAddrV4) -> bool {

@@ -421,6 +421,11 @@ fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
         Some(files) => files,
         None => read_bundle("cache/openavm-goldfish-17096306", GOLDFISH_PINS)?.ok_or(libc::ENOENT)?,
     };
+    // A signed build can supply a Mesa encoder for ASG only. The entire
+    // original bundle, including the stock driver, must still authenticate.
+    crate::bootconfig::confirm_goldfish_driver(vulkan);
+    let asg = crate::bootconfig::goldfish_asg();
+    let mesa = ASG_VULKAN.filter(|_| asg && vulkan);
     stage_dir(dir, "lib64/egl", "vendor_hal_file")?;
     // Both HALs must agree on the native window stride. Select only after
     // validating the entire stock bundle, including its original HALs.
@@ -441,7 +446,7 @@ fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
                 let bytes = gralloc.map_or(data.as_slice(), |(_, mapper)| mapper);
                 put(dir, "lib64/hw/mapper.ranchu.so", bytes)?;
             }
-            "vulkan.ranchu.so" => put(dir, "lib64/hw/vulkan.ranchu.so", &data)?,
+            "vulkan.ranchu.so" => put(dir, "lib64/hw/vulkan.ranchu.so", mesa.unwrap_or(&data))?,
             "allocator.xml" | "mapper.ranchu.xml" | "hwc3.xml" => {
                 put(dir, &format!("etc/vintf/manifest/{name}"), &data)?;
             }
@@ -468,9 +473,7 @@ fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
     stage_dir(dir, "etc/displayconfig", "vendor_configs_file")?;
     put(dir, "etc/displayconfig/display_port_0.xml", config.as_bytes())?;
     put(dir, "etc/init/openavm-goldfish.rc", include_bytes!("goldfish.rc"))?;
-    crate::bootconfig::confirm_goldfish_driver(vulkan);
-    let asg = crate::bootconfig::goldfish_asg();
-    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan} asg={asg}");
+    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan} asg={asg} mesa={}", mesa.is_some());
     Ok(services)
 }
 
