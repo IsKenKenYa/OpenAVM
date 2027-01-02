@@ -46,6 +46,9 @@ if [[ -n ${OPENAVM_RANCHU_GRALLOC:-} ]]; then
     cat "$ROOT/scripts/appos/ranchu-gralloc.NOTICE" "$ROOT/LICENSES/Apache-2.0.txt" \
         > "$notices/ranchu-gralloc-Apache-2.0.txt"
 fi
+if [[ -n ${OPENAVM_RANCHU_VULKAN:-} ]]; then
+    cp "$OPENAVM_RANCHU_VULKAN/NOTICE.txt" "$notices/ranchu-vulkan-NOTICE.txt"
+fi
 "${OPENAVM_PYTHON:-python3}" "$ROOT/scripts/appos/drm-abi.py" "$APPOS_CLANG" "$src/ukernel/service/src/drm_abi.rs"
 # OpenAVM's existing Guest service entry point only. All platform libraries
 # including AOSP's SOFTWARE factory come from the approved GSI at runtime.
