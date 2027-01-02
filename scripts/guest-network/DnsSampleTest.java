@@ -23,6 +23,12 @@ public final class DnsSampleTest {
             wrong[index] ^= 1;
             expect(-1, question, wrong, wrong.length);
         }
+        byte[] opcode = reply.clone();
+        opcode[2] = (byte) 0x89;
+        expect(-1, question, opcode, opcode.length);
+        byte[] authoritative = reply.clone();
+        authoritative[2] = (byte) 0x85;
+        expect(3, question, authoritative, authoritative.length);
         reply[2] |= 2;
         expect(-1, question, reply, reply.length);
         System.out.println("DNS reply fixtures passed offline");
