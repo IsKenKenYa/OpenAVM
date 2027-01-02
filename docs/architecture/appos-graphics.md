@@ -123,7 +123,7 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 [Surface::lock](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/libs/gui/Surface.cpp#2700) 会同时申请读写。只在整帧 YV12 写锁且分配用途限于 CPU、纹理采样与合成读取时，保留共享平面，省掉旧纹理回读。仍等待 acquire fence，执行缓存同步和解锁上传。局部访问、只读锁、主动重读、其他格式及可能由设备写入的分配仍走上游路径。
 
-在已经选好 ARM64 Goldfish 产品的 Android 17 源码环境中，对上述固定提交的 `hals/gralloc` 目录应用[补丁](../../scripts/appos/ranchu-yv12.patch)（`patch --fuzz=0 -p1`），用其 [Android.bp](https://android.googlesource.com/device/generic/goldfish/+/296e55aa0244e8929e393e00e34471fef2a5d662/hals/gralloc/Android.bp) 增量构建 `m android.hardware.graphics.allocator-service.ranchu mapper.ranchu`。将 `OPENAVM_RANCHU_GRALLOC` 设为此构建的 `$ANDROID_PRODUCT_OUT/vendor` 后构建 AppOS 运行时。该输入须来自自己信任的构建，脚本会核对文件类型、16 KiB 对齐、入口和依赖，记录两份摘要。只对 CP2A 的 Ranchu 显示生效。省略此输入将沿用原缓存，可能出现绿色画面。
+在已经选好 ARM64 Goldfish 产品的 Android 17 源码环境中，对上述固定提交的 `hals/gralloc` 目录应用[补丁](../../scripts/appos/ranchu-yv12.patch)（`patch --fuzz=0 -p1`），用其 [Android.bp](https://android.googlesource.com/device/generic/goldfish/+/296e55aa0244e8929e393e00e34471fef2a5d662/hals/gralloc/Android.bp) 增量构建 `m android.hardware.graphics.allocator-service.ranchu mapper.ranchu`。将 `OPENAVM_RANCHU_GRALLOC` 设为此构建的 `$ANDROID_PRODUCT_OUT/vendor` 后构建 AppOS 运行时。该输入须来自自己信任的构建，脚本会核对文件类型、16 KiB 对齐、入口和依赖，记录两份摘要。CP2A 和启用 Vulkan 的 GSI 成对加载这两个 HAL。GSI 的 GLES 路径沿用原版分配器和 Mapper。省略此输入将沿用原缓存，可能出现绿色画面。
 
 回归需从冷启动录到动态锁屏，再解锁、展开两个面板、唤醒和重开应用。按每个阶段分别看 `read_pixels`、`display_reads`、`gl_read_bytes` 和跨 API 复制。640 × 1376 的桌面不等于 1200 × 2608 的视频，只统计桌面大小的回读会漏报视频传输。
 
@@ -137,13 +137,13 @@ GPU 会话结束后查看调试包的 `cache/appos.log`。计数按会话取差�
 
 同步文件按 [Mesa 的导出流程](https://android.googlesource.com/platform/external/mesa3d/+/875160ed32cc5bc32777fa04870a0a57ed38c987/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp#6474)区分处理。控制连接在显示参数之后协商 gfxstream 的信号量句柄类型。二值信号量等待 Guest 显式通知，VkFence 和队列提交释放图像各用独立时间线。超时、注册失败、控制连接断开时以错误状态唤醒相应的宿主等待。未验证真实 GPU 丢失后的整机恢复。
 
-**CPU 可读共享 AHB（RGB565 / RGBA8888）**　格式本身不授予 CPU 读权限。Guest 分配器在 `rcCreateColorBufferDMA` 前通过既有 `rcSetProcessMetadata` 发送 `openavm.cb_usage`（固定 8 字节 `uint64_t`，一次性）。宿主在 `rcCreateColorBufferDMA` 入口先取走并清空 thread-local 槽；创建失败、payload 长度不对或值为空时同样清理，其他 metadata key 不受影响。宿主只把 `CPU_READ_MASK` 位传给 `ComputeAhbShapeKey`/`allocAhb`，GPU-only 资源保持 GPU-only；目前仅 `R5G6B5_UNORM` 与 `R8G8B8A8_UNORM` ColorBuffer 传递该 usage。Vulkan 完成后，CPU 可读共享 AHB 可用 `AHardwareBuffer_lockPlanes` 读取（使用分配的实际 CPU usage），按实际行跨度填充 Guest Mapper 提供的目标；后续纯读取复用同一缓冲，GL 访问或重新写入时失效。暴露给 GL、映射失败、局部读取、格式不匹配或不满足布局要求时继续走 gfxstream 读取。分开统计 `ahb_read_bytes/us/fails`、`gl_read_bytes` 和 `display_reads`。共享映射仍会为 CPU 调用方复制所需字节。
+**共享 AHB 的 CPU 读取**　Guest 分配器仅为明确请求 CPU 读、没有保护标记的 RGBA8888 和 RGB565 分配传递使用标记。使用既有 `rcSetProcessMetadata` 的 `openavm.cb_usage` 携带 8 字节使用标记，在下一次 `rcCreateColorBufferDMA` 开始时消费。无有效标记的图像不增加 CPU 读权限。CPU 可读的分配跳过仅供 GPU 使用的探测缓存，按实际使用标记选择内存类型。
 
-**延迟布局池与回退**　`stashPendingDeferredLayoutAhb` 按 AHB 实际 usage（含 CPU 位）入池；CPU-readable ColorBuffer 跳过 GPU-only probe 池，按实际 CPU usage 重新分配并查询属性，GPU-only 重试仍可复用同形 probe，成功后清理同形 GPU-only probe，避免 key 不匹配与残留。AHB 导入按“请求的 CPU usage → GPU-only AHB → 原非 AHB 导出路径”顺序回退：`allocAhb` 失败、AHB 属性查询失败或无 `allocationSize`、无满足属性标志的 memoryType 都会进入下一级，Vulkan 缓冲仍通过 GPU-only AHB 或原导出路径分配。`ahb_cpu_fallbacks` 统计 CPU-readable AHB 降级为 GPU-only 的次数，`ahb_export_fallbacks` 统计最终走非 AHB 导出路径的次数。
+一次尝试包括创建图像、分配和导入内存、绑定及创建视图。任一步失败都先释放本次资源再尝试仅供 GPU 使用的 AHB。两种方式均失败时不发布无效的 Vulkan 缓冲；仍有 GL 路径时沿用 GL。`ahb_cpu_fallbacks` 表示尝试了仅供 GPU 使用的备选路径，`ahb_import_fails` 表示 AHB 模式下整个 Vulkan 颜色缓冲创建失败，无法单独定位到驱动的导入步骤。
 
-**宿主 gralloc 影响（待真机验证）**　普通 RGBA8888（以及 RGB565）CPU_READ 分配会在 AHB usage 中带上 `CPU_READ_*` 位，宿主 gralloc 可能因此选择不同的布局/压缩策略（例如关闭 UBWC/压缩，改变 stride、rowPitch、内存类型或分配大小），进而影响 Vulkan 导入、EGLImage 共享、GPU 采样与性能。当前未在真机验证，不宣称无回归；需在目标设备（iQOO V2417A / PD2417）核对普通 RGBA8888/RGB565 最近任务快照、锁屏与动态壁纸 YV12、GPU-only 资源布局与压缩、`ahb_cpu_fallbacks`/`ahb_export_fallbacks`、像素/透明度/色序/行距/旋转以及性能。GLES 回退与实例隔离保持原路径。
+`ahb_cpu_rgba` 和 `ahb_cpu_565` 记录具备相应用途的分配。`ahb_read_bytes` 和 `ahb_read_us` 统计实际 CPU 读取，需与 `gl_read_bytes`、`display_reads` 一起查看。任务快照的 AHB 锁定和行复制仍占用内存带宽。CPU 用途可能影响压缩和行距，需要分别检查对应设备上的图像、透明度、旋转及吞吐。
 
-宿主测试：`clang++ -std=c++17 -Wall -Wextra -Werror -I <patched-gfxstream>/host/common/include scripts/appos/ahb-read-test.cpp -o /tmp/ahb-read-test && /tmp/ahb-read-test`（可另加 `-fsanitize=address,undefined`）。覆盖 metadata 消费与清理、shape key 含 CPU usage、CPU-readable 跳过 probe 池、AHB 回退顺序与 memoryType 过滤，以及非紧密 stride、部分读取、GL 访问、重复读、重新写入等 helper 逻辑；不覆盖真实 gralloc 与 Vulkan 驱动。
+可用 `clang++ -std=c++17 -Wall -Wextra -Werror -I <patched-gfxstream>/host/common/include scripts/appos/ahb-read-test.cpp -o /tmp/ahb-read-test && /tmp/ahb-read-test` 验证元数据消费、内存类型、重试、行距和重复写入。实际驱动和 Android 分配器仍需真机验证。
 
 「手机屏幕」使用当前 Display.Mode 的物理宽高，按屏幕旋转调整轴向。「虚拟系统渲染」显示本次实际选择的 Guest 模式，适配窗口时会预留上下操作栏。启用「使用手机分辨率」后按启动时的宽高和系统配置密度建立图形会话，旋转不重建 Guest 显示模式。触控使用透明 Drawable 提供 FIT_CENTER 变换，GPU 路径无需全尺寸占位 Bitmap。窗口和 SurfaceView 均请求选定的刷新率，实际值由系统决定。参见[实测结果及复测范围](reuse-and-refresh.md#ppg-an00-gpu-桌面)。
 

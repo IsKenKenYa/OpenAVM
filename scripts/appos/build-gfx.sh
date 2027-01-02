@@ -91,6 +91,7 @@ bash gfx/openavm.sh
 grep -q 'entry/appos_gfx.cpp' gfx/bom.tsv
 grep -q 'host/frame_buffer.cpp' gfx/bom.tsv
 grep -q 'host/render_control.cpp' gfx/bom.tsv
+grep -Fq 'host/common/include/gfxstream/host/ahb_read.h' gfx/bom.tsv
 grep -Fq 'host/gl/glestranslator/egl/egl_imp.cpp' gfx/bom.tsv
 grep -Fq 'host/gl/glestranslator/egl/egl_os_api_egl.cpp' gfx/bom.tsv
 
@@ -183,6 +184,7 @@ with (assets / 'appos-graphics.txt').open('w', encoding='utf-8', newline='\n') a
     print('OpenAVM modified gfxstream host/frame_buffer.cpp, host/render_control.cpp, host/gl/glestranslator/egl/egl_imp.cpp, host/gl/glestranslator/egl/egl_os_api_egl.cpp and AppOS entry/appos_gfx.cpp.', file=out)
     print('Changes cover composition, frame timing, address-space DMA and display diagnostics.', file=out)
     print('OpenAVM added entry/appos_gfx_reply.h for optional direct graphics replies (Apache-2.0).', file=out)
+    print('OpenAVM added host/common/include/gfxstream/host/ahb_read.h and adapted host/{color_buffer,frame_buffer,render_control,vulkan/color_buffer_vk} for CPU-readable Android buffers (Apache-2.0).', file=out)
     print('OpenAVM adapted AppOS entry/appos_gfx.cpp and gfxstream host/ring_stream.cpp for Goldfish ASG.', file=out)
     print('Vulkan decoder pipeline ordering and ARM64 wait backport: https://github.com/google/gfxstream/commit/480420d4e57b0b59299ffdd922506e6f22a7cb0e (Apache-2.0).', file=out)
     print('ASG notification and bounded spin backport: https://github.com/google/gfxstream/commit/44d82925976e11fb21dd9402773836eafc05c47d (Apache-2.0).', file=out)

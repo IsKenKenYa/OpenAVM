@@ -429,7 +429,9 @@ fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
     stage_dir(dir, "lib64/egl", "vendor_hal_file")?;
     // Both HALs must agree on the native window stride. Select only after
     // validating the entire stock bundle, including its original HALs.
-    let gralloc = if framework_image { FRAMEWORK_GRALLOC } else { None };
+    // Vulkan needs the allocator's per-buffer CPU usage on GSI as well.
+    // Preserve the stock GLES path on GSI and never mix allocator/mapper builds.
+    let gralloc = if framework_image || vulkan { FRAMEWORK_GRALLOC } else { None };
     if framework_image && gralloc.is_none() {
         eprintln!("appos-kernel: using stock Ranchu gralloc without YV12 stride support");
     }
@@ -473,7 +475,11 @@ fn stage_goldfish(dir: &str, framework_image: bool) -> Result<Services, i32> {
     stage_dir(dir, "etc/displayconfig", "vendor_configs_file")?;
     put(dir, "etc/displayconfig/display_port_0.xml", config.as_bytes())?;
     put(dir, "etc/init/openavm-goldfish.rc", include_bytes!("goldfish.rc"))?;
-    eprintln!("appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan} asg={asg} mesa={}", mesa.is_some());
+    eprintln!(
+        "appos-kernel: Guest Goldfish 17096306 graphics verified vulkan={vulkan} asg={asg} mesa={} gralloc_pair={}",
+        mesa.is_some(),
+        gralloc.is_some()
+    );
     Ok(services)
 }
 

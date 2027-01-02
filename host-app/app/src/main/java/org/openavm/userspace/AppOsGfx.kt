@@ -114,6 +114,7 @@ private val counters = listOf("sessions", "pipes", "bytes_in", "bytes_out", "pip
     "buffer_reads", "display_reads", "read_pixels",
     "gl_read_bytes", "gl_read_565", "gl_read_repacks", "gl_read_us",
     "ahb_read_bytes", "ahb_read_us", "ahb_read_fails",
+    "ahb_cpu_rgba", "ahb_cpu_565", "ahb_cpu_fallbacks", "ahb_import_fails",
     "native_swaps", "native_swap_fails",
     "native_swap_us", "egl_lock_us", "ahb_import", "ahb_fallback",
     "vk_shared", "vk_unshared", "vk_to_gl_bytes", "gl_to_vk_bytes",

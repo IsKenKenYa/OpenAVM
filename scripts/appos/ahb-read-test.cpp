@@ -32,6 +32,8 @@ int main() {
     check(CpuReadUsage(0x100 | 0x2) == 2, "CPU_READ_RARELY maps to 2");
     check(CpuReadUsage(0x100 | 0x30) == 0, "CPU write-only stays GPU-only");
     check(CpuReadUsage(0) == 0, "GPU-only stays GPU-only");
+    check(CpuReadUsage(1) == 0 && CpuReadUsage(0xf) == 0, "reserved CPU usage stays GPU-only");
+    check(CpuReadUsage(0x4003) == 0, "protected buffers cannot use a CPU mapping");
     uint64_t parsed = 0;
     const uint64_t usage = 0x100 | 0x3 | 0x30;
     check(ParseColorBufferUsageMetadata(kColorBufferUsageKey, &usage, sizeof(usage), &parsed) &&
@@ -122,7 +124,7 @@ int main() {
     }
 
     // AHB import fallback order: requested CPU usage -> GPU-only AHB ->
-    // original non-AHB export path. This covers both RGBA8888 and RGB565
+    // reject Vulkan backing. This covers both RGBA8888 and RGB565
     // allocations because the policy depends only on the CPU read bits.
     {
         std::vector<uint64_t> calls;
@@ -130,8 +132,7 @@ int main() {
             calls.push_back(u);
             return true;
         });
-        check(outcome.imported && outcome.usage == 3 && !outcome.usedGpuOnlyFallback &&
-                  !outcome.usedNonAhbFallback,
+        check(outcome.imported && outcome.usage == 3 && !outcome.usedGpuOnlyFallback,
               "requested CPU-readable AHB succeeds on first attempt");
         check(calls.size() == 1 && calls[0] == 3, "first attempt uses requested CPU usage");
 
@@ -140,8 +141,7 @@ int main() {
             calls.push_back(u);
             return u == 0;
         });
-        check(outcome.imported && outcome.usage == 0 && outcome.usedGpuOnlyFallback &&
-                  !outcome.usedNonAhbFallback,
+        check(outcome.imported && outcome.usage == 0 && outcome.usedGpuOnlyFallback,
               "failed CPU-readable AHB falls back to GPU-only AHB");
         check(calls.size() == 2 && calls[0] == 3 && calls[1] == 0,
               "fallback retries with GPU-only usage");
@@ -151,20 +151,18 @@ int main() {
             calls.push_back(u);
             return false;
         });
-        check(!outcome.imported && outcome.usedGpuOnlyFallback && outcome.usedNonAhbFallback,
-              "failed CPU and GPU-only AHB attempts report non-AHB fallback");
+        check(!outcome.imported && outcome.usedGpuOnlyFallback,
+              "failed CPU and GPU-only AHB attempts report failure");
         check(calls.size() == 2 && calls[0] == 3 && calls[1] == 0,
-              "both AHB attempts happen before the non-AHB export path");
-        check(!outcome.imported && outcome.usedNonAhbFallback,
-              "failed AHB attempts leave the caller on the export path");
+              "CPU and GPU-only are the only valid attempts");
+        check(outcome.usage == 0, "failed imports expose no CPU usage");
 
         calls.clear();
         outcome = TryAhbWithFallback(0, [&](uint64_t u) {
             calls.push_back(u);
             return true;
         });
-        check(outcome.imported && outcome.usage == 0 && !outcome.usedGpuOnlyFallback &&
-                  !outcome.usedNonAhbFallback,
+        check(outcome.imported && outcome.usage == 0 && !outcome.usedGpuOnlyFallback,
               "GPU-only AHB succeeds without a CPU fallback");
         check(calls.size() == 1 && calls[0] == 0, "GPU-only uses a single AHB attempt");
 
@@ -173,8 +171,8 @@ int main() {
             calls.push_back(u);
             return false;
         });
-        check(!outcome.imported && !outcome.usedGpuOnlyFallback && outcome.usedNonAhbFallback,
-              "failed GPU-only AHB falls back to the non-AHB export path");
+        check(!outcome.imported && !outcome.usedGpuOnlyFallback,
+              "failed GPU-only AHB rejects the Vulkan backing");
         check(calls.size() == 1 && calls[0] == 0, "GPU-only failure does not retry itself");
 
         calls.clear();
@@ -192,16 +190,18 @@ int main() {
     // when no type satisfies the requested property flags; zero means fallback.
     {
         const uint32_t flags[3] = {0x1, 0x2, 0x3};
+        check(FilterMemoryTypeBits(0x80, 3, flags, 0) == 0,
+              "memory type bits outside the reported count are ignored");
         check(FilterMemoryTypeBits(0x7, 3, flags, 0x3) == 0x4,
               "only memory types with all requested flags survive");
         check(FilterMemoryTypeBits(0x7, 3, flags, 0x1) == 0x5,
               "device-local types survive device-local filtering");
         check(FilterMemoryTypeBits(0x2, 3, flags, 0x3) == 0,
               "no usable memory type returns zero for fallback");
-        check(FilterMemoryTypeBits(0x7, 0, flags, 0x3) == 0x7,
-              "zero memory type count leaves bits unchanged");
-        check(FilterMemoryTypeBits(0x7, 3, nullptr, 0x3) == 0x7,
-              "null property table leaves bits unchanged");
+        check(FilterMemoryTypeBits(0x7, 0, flags, 0x3) == 0,
+              "zero memory type count rejects import");
+        check(FilterMemoryTypeBits(0x7, 3, nullptr, 0x3) == 0,
+              "null property table rejects import");
     }
 
     check(TightBytesPerPixel(kRgba, kRgba, kRgb565) == 4, "RGBA8888 is 4 bytes");

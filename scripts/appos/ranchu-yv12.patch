@@ -4,8 +4,8 @@
 # Guest BufferUsage is forwarded before host color buffer creation.
 --- a/allocator.cpp
 +++ b/allocator.cpp
-@@ -473,7 +473,9 @@ struct GoldfishAllocator : public BnAllocator {
-
+@@ -473,7 +473,9 @@
+ 
          if (needCpuBuffer(usage)) {
              req.needImageAllocation = true;
 -            req.stride0 = (req.planeSize == 1) ?
@@ -15,10 +15,10 @@
                                (req.plane[0].strideInBytes /
                                 req.plane[0].sampleIncrementInBytes) : 0;
          } else {
-@@ -629,6 +631,21 @@ private:
+@@ -629,6 +631,26 @@
                  return FAILURE(nullptr);
              }
-
+ 
 +            // Reuse the existing render-control metadata channel to publish
 +            // the allocation's BufferUsage before creating the host color
 +            // buffer. The host only makes the shared AHB CPU-readable when
@@ -28,7 +28,12 @@
 +            // the host consumes and clears its thread-local slot at DMA entry,
 +            // including failure paths, so the next ColorBuffer starts clean.
 +            const uint64_t cpuReadUsage = req.usage & toUsage64(BufferUsage::CPU_READ_MASK);
-+            if (rcEnc.rcSetProcessMetadata && cpuReadUsage) {
++            const bool read = cpuReadUsage == toUsage64(BufferUsage::CPU_READ_RARELY) ||
++                              cpuReadUsage == toUsage64(BufferUsage::CPU_READ_OFTEN);
++            const bool supported = req.format == PixelFormat::RGBA_8888 ||
++                                   req.format == PixelFormat::RGB_565;
++            if (rcEnc.rcSetProcessMetadata && read && supported &&
++                !(req.usage & toUsage64(BufferUsage::PROTECTED))) {
 +                uint64_t usage = req.usage;
 +                rcEnc.rcSetProcessMetadata(
 +                    &rcEnc, const_cast<char*>("openavm.cb_usage"),
