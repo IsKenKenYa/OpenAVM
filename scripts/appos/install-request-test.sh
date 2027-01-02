@@ -51,7 +51,15 @@ fake_dumpsys() {
   case "$dump_mode" in
     foreground) printf '  topResumedActivity=ActivityRecord{123 u0 %s/.Home t1}\n  ResumedActivity: ActivityRecord{456 u0 com.other/.Home t1}\n' "$top_pkg" ;;
     other) printf '  topResumedActivity=ActivityRecord{123 u0 com.other/.Home t1}\n' ;;
+    other_user) printf '  topResumedActivity=ActivityRecord{123 u10 org.example/.Home t1}\n' ;;
     locked) printf '  topResumedActivity=ActivityRecord{123 u0 com.android.systemui/.Keyguard t1}\n' ;;
+    delayed_unlock)
+        printf '  topResumedActivity=ActivityRecord{123 u0 org.example/.Home t1}\n'
+        if [ "$(grep -c '^dumpsys ' "$trace")" -lt 6 ]; then
+            printf '   isKeyguardShowing=true\n'
+        else
+            printf '   isKeyguardShowing=false\n'
+        fi ;;
     multiline_background) printf '  topResumedActivity=ActivityRecord{123 u0 com.other/.Home t1}\n  * Task{abc A=org.example/.Home}\n  ResumedActivity: ActivityRecord{456 u0 org.example/.Home t1}\n' ;;
     *) return 1 ;;
   esac
@@ -111,12 +119,26 @@ check_contains 'activity start-activity -W --user 0'
 check_contains 'dumpsys activity activities'
 echo 'foreground ok'
 
+dump_mode=delayed_unlock
+got=$(run 277 org.example); expect 'receipt-foreground|0' "$got"
+check_count 11
+dump_mode=locked
+got=$(run 277 org.example); expect 'receipt-no-launch|22' "$got"
+check_count 17
+echo 'late unlock and persistent keyguard ok'
+
 # Start request succeeded, but another package is on top.
 mode=ok; dump_mode=other
 got=$(run 277 org.example); expect 'receipt-no-launch|22' "$got"
 check_contains 'activity start-activity -W --user 0'
 check_count 9
 echo 'foreground not confirmed ok'
+
+# The same package in a different Android profile cannot confirm a user 0 launch.
+dump_mode=other_user
+got=$(run 277 org.example); expect 'receipt-no-launch|22' "$got"
+check_count 9
+echo 'other profile not foreground ok'
 
 # Start refused.
 mode=refused; dump_mode=foreground
@@ -186,6 +208,14 @@ check_not_contains 'package install-write'
 check_contains 'package install-abandon 42'
 check_count 2
 echo 'unsafe name ok'
+
+# Reject another part's path even when the prefix and suffix look valid.
+printf 'base.apk %s 277\n' "$work/inst-1.apk" > "$list"
+got=$(run 277); expect 'receipt-error|21' "$got"
+check_not_contains 'package install-write'
+check_contains 'package install-abandon 42'
+check_count 2
+echo 'misordered path rejected'
 
 # A package mentioned only in a background task line is not foreground.
 printf 'base.apk %s 277\n' "$work/inst-0.apk" > "$list"

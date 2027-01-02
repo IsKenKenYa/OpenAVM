@@ -49,10 +49,8 @@ while read -r name path size; do
     case "$name" in
         ""|*[!A-Za-z0-9_.-]*) fail ;;
     esac
-    case "$path" in
-        /vendor/etc/openavm-install-*.apk) ;;
-        *) fail ;;
-    esac
+    # Only consume the exact numbered file emitted for this entry by stage_files.
+    [ "$path" = "/vendor/etc/openavm-install-$parts.apk" ] || fail
     case "$size" in
         ""|*[!0-9]*) fail ;;
     esac
@@ -78,23 +76,23 @@ if [ -n "$pkg" ]; then
         "$pkg/"?*)
             if "$cmd" activity start-activity -W --user 0 \
                 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$component"; then
-                resumed=0
-                for attempt in 1 2 3 4; do
-                    activities=$(/system/bin/dumpsys activity activities 2>/dev/null) || activities=
-                    while IFS= read -r line; do
-                        case "$line" in
-                            *topResumedActivity=*" $pkg/"*) resumed=1 ;;
-                        esac
-                    done <<EOF
-$activities
-EOF
-                    [ "$resumed" = 1 ] && break
-                    [ "$attempt" = 4 ] || sleep 0.5
+                # The Guest can still be locked when boot_completed fires.
+                # Keep only the foreground/keyguard records. Do not unlock the
+                # screen or accept a task-history entry as launch evidence.
+                for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                    activities=$(/system/bin/dumpsys activity activities 2>/dev/null |
+                        grep -E '^[[:space:]]*(topResumedActivity=ActivityRecord[{]|isKeyguardShowing=)') || activities=
+                    case "$activities" in
+                        *isKeyguardShowing=true*|*" u0 com.android.systemui/"*|"")
+                            [ "$attempt" = 12 ] || sleep 1.5 ;;
+                        *"topResumedActivity=ActivityRecord{"*" u0 $pkg/"*)
+                            : < /dev/openavm-install-foreground
+                            exit 0 ;;
+                        *)
+                            [ "$attempt" -lt 4 ] || break
+                            sleep 0.5 ;;
+                    esac
                 done
-                if [ "$resumed" = 1 ]; then
-                    : < /dev/openavm-install-foreground
-                    exit 0
-                fi
             fi
             ;;
     esac

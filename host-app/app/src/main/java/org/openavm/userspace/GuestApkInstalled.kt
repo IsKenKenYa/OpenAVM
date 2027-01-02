@@ -51,7 +51,9 @@ internal fun verifyGuestApkInstalled(
             for (entry in entries) {
                 if (--budget < 0) return@withRegisteredPackage false
                 val name = entry.fileName.toString()
-                if (name == "base.apk" || !name.startsWith("split_") || !name.endsWith(".apk")) continue
+                // Only the selected APKs may remain in the package directory.
+                // Android also writes non-APK artifacts such as .dm and .idsig.
+                if (name == "base.apk" || !name.endsWith(".apk")) continue
                 val part = expected[name] ?: return@withRegisteredPackage false
                 if (!seen.add(name)) return@withRegisteredPackage false
                 val matches = regularFileMatches(entry, part.size..part.size) { input, bytes ->

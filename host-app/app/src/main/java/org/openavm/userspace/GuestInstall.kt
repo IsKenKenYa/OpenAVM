@@ -10,6 +10,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -117,6 +118,7 @@ internal suspend fun <T> withGuestInstall(
     val flags = OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_WRONLY or
         OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
     val fd = Os.open(request.path, flags, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+    var provisional = false
     try {
         try {
             var offset = 0
@@ -142,7 +144,10 @@ internal suspend fun <T> withGuestInstall(
                         '0'.code -> GuestInstallStatus.REJECTED
                         else -> continue
                     }
-                    withContext(Dispatchers.Main.immediate) { onState(state) }
+                    withContext(Dispatchers.Main.immediate) {
+                        provisional = state != GuestInstallStatus.REJECTED
+                        onState(state)
+                    }
                     break
                 }
             }
@@ -155,14 +160,25 @@ internal suspend fun <T> withGuestInstall(
                 verifyGuestApkInstalled(dataRoot, apk.packageName, apk.baseSize, apk.sha256, apk.splits)
             }
             context.cacheDir.resolve("appos.log").appendText("run=$id install=${verdict.name}\n")
-            withContext(Dispatchers.Main.immediate) { onState(verdict) }
+            withContext(Dispatchers.Main.immediate) {
+                provisional = false
+                onState(verdict)
+            }
             output
         }
     } finally {
         try {
-            Files.deleteIfExists(request.toPath())
+            // A cancelled boot or failed verification must not leave the live
+            // command receipt on the home screen as the final install verdict.
+            if (provisional) withContext(NonCancellable + Dispatchers.Main.immediate) {
+                onState(GuestInstallStatus.UNCONFIRMED)
+            }
         } finally {
-            Files.deleteIfExists(result.toPath())
+            try {
+                Files.deleteIfExists(request.toPath())
+            } finally {
+                Files.deleteIfExists(result.toPath())
+            }
         }
     }
 }

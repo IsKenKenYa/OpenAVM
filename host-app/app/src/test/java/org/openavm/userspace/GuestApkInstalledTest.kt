@@ -147,6 +147,15 @@ class GuestApkInstalledTest {
     private fun sha256(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).toHexString()
 
     @Test
+    fun ignoresCompilerMetadataButRejectsUnselectedApksWithArbitraryNames() {
+        install.resolve("base.dm").writeBytes(bytes)
+        install.resolve("base.apk.idsig").writeBytes(bytes)
+        assertTrue(verify())
+        install.resolve("feature.apk").writeBytes(bytes)
+        assertFalse(verify())
+    }
+
+    @Test
     fun verifiesTheExactBaseAndSplitSet() {
         val splitBytes = ByteArray(4096) { (it * 7).toByte() }
         val splitFile = install.resolve("split_config.arm64_v8a.apk")

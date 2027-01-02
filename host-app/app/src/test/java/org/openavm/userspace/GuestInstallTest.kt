@@ -63,6 +63,8 @@ class GuestInstallTest {
         val density = GuestApkPart("config.xxhdpi", 60, "b".repeat(64), densityToken)
         val multi = GuestApk("org.example.test", 42, 200, "c".repeat(64), baseToken, AppOsSource.Gsi,
             splits = listOf(density, abi))
+        // The Rust ticket reader independently verifies this canonical set.
+        assertEquals("94cd2dd0c5d1ad48ab58825c86f919c804da0dbc917c35bd09749c094dce1a3f", multi.setDigest)
         val header = "set $baseToken 100 ${multi.sha256} ${guestApkSetDigest(multi.parts)} 2"
         val expected = listOf(
             header,
@@ -87,6 +89,8 @@ class GuestInstallTest {
             multi.copy(splits = listOf(abi.copy(splitName = "base"))),
             multi.copy(splits = listOf(abi.copy(splitName = "bad/name"))),
             multi.copy(splits = listOf(abi.copy(token = "../x"))),
+            multi.copy(splits = listOf(abi.copy(token = multi.token))),
+            multi.copy(splits = listOf(abi, abi.copy(splitName = "config.xxhdpi"))),
             multi.copy(splits = listOf(abi.copy(sha256 = "g".repeat(64)))),
             multi.copy(size = 40),
             multi.copy(size = APK_LIMIT + 1),

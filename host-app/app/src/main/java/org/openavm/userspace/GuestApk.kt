@@ -2,6 +2,7 @@
 package org.openavm.userspace
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.res.AssetManager
@@ -13,6 +14,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
 import android.util.Log
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -133,6 +135,7 @@ internal fun validateGuestApkSet(parts: List<GuestApkPart>, requireTokens: Boole
     require(apkDigest.matches(base.sha256)) { "无效的 APK 摘要" }
     if (requireTokens) require(apkToken.matches(base.token)) { "无效的 APK 导入标识" }
     val names = mutableSetOf<String>()
+    val tokens = mutableSetOf(base.token)
     var total = base.size
     for ((index, part) in parts.withIndex()) {
         if (index == baseIndex) continue
@@ -141,7 +144,9 @@ internal fun validateGuestApkSet(parts: List<GuestApkPart>, requireTokens: Boole
         require(names.add(name)) { "分包名称重复：$name" }
         require(part.size in 1..APK_LIMIT) { "APK 大小不符合要求" }
         require(apkDigest.matches(part.sha256)) { "无效的 APK 摘要" }
-        if (requireTokens) require(apkToken.matches(part.token)) { "无效的 APK 导入标识" }
+        if (requireTokens) require(apkToken.matches(part.token) && tokens.add(part.token)) {
+            "无效或重复的 APK 导入标识"
+        }
         require(total <= APK_LIMIT - part.size) { "APK 总大小超过上限" }
         total += part.size
     }
@@ -249,11 +254,45 @@ internal fun stageInspectionFile(
 
 internal fun restoreInspectionFile(original: File, staged: File, mode: InspectionFileMove) {
     if (mode == InspectionFileMove.MOVED) {
-        if (Files.exists(staged.toPath(), NOFOLLOW_LINKS)) {
-            Files.move(staged.toPath(), original.toPath())
-        }
+        Files.move(staged.toPath(), original.toPath())
     } else {
         Files.deleteIfExists(staged.toPath())
+    }
+}
+
+// Keep the regular single-APK path on all host versions. Only a cluster needs
+// a private directory so PackageManager can verify the complete selection.
+internal fun <T> withInspectionArchive(files: List<File>, inspect: (File, List<File>) -> T): T {
+    files.singleOrNull()?.let { return inspect(it, files) }
+    val dir = Files.createTempDirectory(files.first().toPath().parent, "openavm-inspect-")
+    val staged = mutableListOf<Triple<File, File, InspectionFileMove>>()
+    val cleanup = Closeable {
+        var error: Exception? = null
+        fun attempt(block: () -> Unit) {
+            try {
+                block()
+            } catch (failure: Exception) {
+                val first = error
+                if (first == null) error = failure else first.addSuppressed(failure)
+            }
+        }
+        for ((original, entry, mode) in staged) {
+            attempt { restoreInspectionFile(original, entry, mode) }
+        }
+        // A failed copy or restore can leave a private cache entry behind.
+        if (error != null || staged.size != files.size) {
+            for (index in files.indices) attempt { Files.deleteIfExists(dir.resolve("$index.apk")) }
+        }
+        attempt { Files.deleteIfExists(dir) }
+        error?.let { throw it }
+    }
+    return cleanup.use {
+        val paths = files.mapIndexed { index, file ->
+            val entry = dir.resolve("$index.apk").toFile()
+            staged += Triple(file, entry, stageInspectionFile(file, entry))
+            entry
+        }
+        inspect(dir.toFile(), paths)
     }
 }
 
@@ -414,26 +453,25 @@ private data class InspectedSet(
     val launcherCount: Int,
 )
 
+// Hosts may report the archive directory or omit sourceDir. Match the base
+// by exclusion, then require its own manifest to identify it as the base.
+internal fun selectedBasePath(selected: Set<String>, splits: List<String>): String {
+    val paths = splits.toSet()
+    require(paths.size == splits.size && selected.size == paths.size + 1 && selected.containsAll(paths)) {
+        "APK 清单与所选文件不符"
+    }
+    return selected.single { it !in paths }
+}
+
 private fun Context.inspectGuestApks(copied: List<CopiedApk>): InspectedSet {
     val cache = cacheDir
     check(cache.canonicalFile == dataDir.canonicalFile.resolve("cache") &&
         Os.lstat(cache.path).let { OsConstants.S_ISDIR(it.st_mode) && it.st_uid == Process.myUid() })
-    val dir = cache.resolve("openavm-inspect-" + UUID.randomUUID().toString().replace("-", ""))
-    val staged = mutableListOf<Triple<File, File, InspectionFileMove>>()
-    try {
-        Os.mkdir(dir.path, OsConstants.S_IRWXU)
-        val linkByPath = mutableMapOf<String, CopiedApk>()
-        copied.forEachIndexed { index, part ->
-            val link = dir.resolve("$index-${part.token}.apk")
-            val mode = stageInspectionFile(part.file, link)
-            staged += Triple(part.file, link, mode)
-            linkByPath[link.canonicalPath] = part
-        }
+    return withInspectionArchive(copied.map { it.file }) { archive, paths ->
+        val linkByPath = paths.indices.associate { paths[it].canonicalPath to copied[it] }
         val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-        val info = packageManager.getPackageArchiveInfo(dir.path, flags)
-            ?: throw IllegalArgumentException(
-                packageManager.archiveSetError(staged.map { it.second.path }, flags),
-            )
+        val info = packageManager.getPackageArchiveInfo(archive.path, flags)
+            ?: throw IllegalArgumentException(packageManager.archiveSetError(paths.map { it.path }, flags))
         val app = requireNotNull(info.applicationInfo) { "APK 缺少应用信息" }
         val signers = info.signingInfo?.apkContentsSigners
         require(!signers.isNullOrEmpty() && signers.all { it.toByteArray().isNotEmpty() }) {
@@ -442,17 +480,25 @@ private fun Context.inspectGuestApks(copied: List<CopiedApk>): InspectedSet {
         val fingerprints = signers.map { signature ->
             MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).toHexString()
         }.sorted()
-        val basePath = File(app.sourceDir).canonicalPath
-        val splitPaths = app.splitSourceDirs?.map { File(it).canonicalPath }.orEmpty()
-        val splitNames = info.splitNames?.toList().orEmpty()
+        val splitPaths = (app.splitSourceDirs ?: app.splitPublicSourceDirs)?.map { File(it).canonicalPath }.orEmpty()
+        val splitNames = info.splitNames.orEmpty().ifEmpty { app.splitNames.orEmpty() }.toList()
         require(splitNames.size == splitPaths.size) { "APK 分包清单不一致" }
-        val baseCopied = linkByPath[basePath] ?: throw IllegalArgumentException("APK 清单与所选文件不符")
+        val basePath = selectedBasePath(linkByPath.keys, splitPaths)
+        val baseCopied = linkByPath.getValue(basePath)
         app.sourceDir = basePath
         app.publicSourceDir = basePath
         app.splitSourceDirs = splitPaths.toTypedArray()
         app.splitPublicSourceDirs = splitPaths.toTypedArray()
+        // An unqualified AndroidManifest.xml lookup on merged assets returns
+        // the last split's manifest first. Open every part in isolation.
+        fun resourcesForPart(path: String) = packageManager.getResourcesForApplication(ApplicationInfo().apply {
+            packageName = info.packageName
+            sourceDir = path
+            publicSourceDir = path
+            uid = -1
+        })
         val baseResources = try {
-            packageManager.getResourcesForApplication(app)
+            if (splitPaths.isEmpty()) packageManager.getResourcesForApplication(app) else resourcesForPart(basePath)
         } catch (problem: Exception) {
             throw IllegalArgumentException("无法读取 APK 清单", problem)
         }
@@ -461,15 +507,9 @@ private fun Context.inspectGuestApks(copied: List<CopiedApk>): InspectedSet {
         val base = InspectedPart(baseCopied, InspectedApk(info, baseManifest, fingerprints))
         val splits = splitNames.indices.map { index ->
             val path = splitPaths[index]
-            val part = linkByPath[path] ?: throw IllegalArgumentException("APK 清单与所选文件不符")
-            val splitApp = android.content.pm.ApplicationInfo().apply {
-                packageName = info.packageName
-                sourceDir = path
-                publicSourceDir = path
-                uid = -1
-            }
+            val part = linkByPath.getValue(path)
             val manifest = try {
-                val resources = packageManager.getResourcesForApplication(splitApp)
+                val resources = resourcesForPart(path)
                 val parsed = resources.assets.inspectManifest(info.packageName)
                 require(parsed.splitName == splitNames[index]) { "分包清单名称不一致" }
                 parsed
@@ -485,33 +525,27 @@ private fun Context.inspectGuestApks(copied: List<CopiedApk>): InspectedSet {
         require(splits.size + 1 == copied.size) { "APK 清单与所选文件不符" }
         val label = app.nonLocalizedLabel?.toString() ?: app.labelRes.takeIf { it != 0 }?.let {
             try {
-                baseResources.getString(it)
+                // Only display labels may need a locale split.
+                val resources = if (splits.isEmpty()) baseResources else packageManager.getResourcesForApplication(app)
+                resources.getString(it)
+            } catch (_: PackageManager.NameNotFoundException) {
+                null
             } catch (_: Resources.NotFoundException) {
                 null
             }
         }
         val launcherCount = (listOf(base) + splits).sumOf { it.apk.manifest.launcherEntries }
-        return InspectedSet(
+        InspectedSet(
             base = base,
             splits = splits,
             label = apkDisplayText(label)?.takeUnless { it == info.packageName },
             launcherCount = launcherCount,
         )
-    } finally {
-        staged.forEach { (original, link, mode) ->
-            try {
-                restoreInspectionFile(original, link, mode)
-            } catch (_: Exception) {
-            }
-        }
-        try {
-            Files.deleteIfExists(dir.toPath())
-        } catch (_: Exception) {
-        }
     }
 }
 
 private fun PackageManager.archiveSetError(paths: List<String>, flags: PackageManager.PackageInfoFlags): String {
+    if (paths.size == 1) return "APK 无效、缺少配套分包或当前设备无法验证签名"
     val bases = paths.count { getPackageArchiveInfo(it, flags) != null }
     return when {
         bases == 0 -> "缺少基础 APK，请同时选择基础 APK 与全部分包"

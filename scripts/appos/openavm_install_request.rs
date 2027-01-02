@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! No file names or shell fragments in the host request.
+use sha2::{Digest, Sha256};
+
 pub const LIMIT: u64 = 512 * 1024 * 1024;
 const OPEN: &str = " open=";
 const MAX_PACKAGE: usize = 223;
@@ -21,11 +23,17 @@ pub struct Package<'a> {
 }
 
 fn hex_token(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn hex_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn valid_package(name: &str) -> bool {
@@ -124,7 +132,6 @@ fn parse_set(s: &str) -> Option<Package<'_>> {
         digest,
     });
     let mut total = base_size;
-    let mut names: Vec<&str> = Vec::with_capacity(count);
     for _ in 0..count {
         let line = lines.next()?;
         let mut fields = line.split(' ');
@@ -135,7 +142,11 @@ fn parse_set(s: &str) -> Option<Package<'_>> {
         if fields.next().is_some() {
             return None;
         }
-        if !valid_split_name(name) || names.contains(&name) {
+        if !valid_split_name(name)
+            || parts
+                .iter()
+                .any(|p| p.name == Some(name) || p.token == token)
+        {
             return None;
         }
         if !hex_token(token) || !hex_digest(digest) {
@@ -146,7 +157,6 @@ fn parse_set(s: &str) -> Option<Package<'_>> {
         if total > LIMIT {
             return None;
         }
-        names.push(name);
         parts.push(Part {
             name: Some(name),
             token,
@@ -155,6 +165,17 @@ fn parse_set(s: &str) -> Option<Package<'_>> {
         });
     }
     if lines.next().is_some() {
+        return None;
+    }
+    // Match guestApkSetDigest: the base, then splits in ASCII name order.
+    // stage_file checks the actual bytes of every part against these digests.
+    parts.sort_unstable_by_key(|p| p.name);
+    let mut hash = Sha256::new();
+    for part in &parts {
+        let name = part.name.unwrap_or("base");
+        hash.update(format!("{name} {} {}\n", part.size, part.digest));
+    }
+    if format!("{:x}", hash.finalize()) != set_digest {
         return None;
     }
     Some(Package { parts, open })
@@ -205,7 +226,12 @@ mod tests {
             let p = parse(&s).unwrap();
             assert_eq!(p.parts.len(), 1);
             assert_eq!(
-                (p.parts[0].token, p.parts[0].size, p.parts[0].digest, p.parts[0].name),
+                (
+                    p.parts[0].token,
+                    p.parts[0].size,
+                    p.parts[0].digest,
+                    p.parts[0].name
+                ),
                 (token.as_str(), length, digest.as_str(), None)
             );
         }
@@ -280,12 +306,13 @@ mod tests {
 
     #[test]
     fn split_set_is_bounded_and_validated() {
-        let token = "a".repeat(32);
-        let digest = "b".repeat(64);
-        let set_digest = "c".repeat(64);
+        // Same two-split vector as GuestInstallTest on the Android host.
+        let token = "0".repeat(32);
+        let digest = "c".repeat(64);
+        let set_digest = "94cd2dd0c5d1ad48ab58825c86f919c804da0dbc917c35bd09749c094dce1a3f";
         let header = format!("set {token} 100 {digest} {set_digest} 2 open=org.example.app");
-        let line1 = format!("config.arm64_v8a {} 40 {}", "1".repeat(32), "d".repeat(64));
-        let line2 = format!("config.xxhdpi {} 60 {}", "2".repeat(32), "e".repeat(64));
+        let line1 = format!("config.arm64_v8a {} 40 {}", "1".repeat(32), "a".repeat(64));
+        let line2 = format!("config.xxhdpi {} 60 {}", "2".repeat(32), "b".repeat(64));
         let ticket = format!("{header}\n{line1}\n{line2}");
         let p = parse(&ticket).unwrap();
         assert_eq!(p.parts.len(), 3);
@@ -296,9 +323,24 @@ mod tests {
         assert!(cmd.ends_with(" 200 org.example.app"));
         assert!(cmdline(&cmd).len() < CMDLINE_MAX);
 
+        let reversed = format!("{header}\n{line2}\n{line1}");
+        assert_eq!(
+            parse(&reversed).unwrap().parts[1].name,
+            Some("config.arm64_v8a")
+        );
+        assert!(parse(&ticket.replace(set_digest, &"a".repeat(64))).is_none());
+        assert!(parse(&ticket.replace("config.xxhdpi", "config.xhdpi")).is_none());
+        assert!(parse(&ticket.replace(" 40 ", " 41 ")).is_none());
+        assert!(parse(&ticket.replace(&"2".repeat(32), &token)).is_none());
+        assert!(parse(&ticket.replace(&"2".repeat(32), &"1".repeat(32))).is_none());
         let duplicate = format!("{header}\n{line1}\n{line1}");
         assert!(parse(&duplicate).is_none());
-        let bad_name = format!("{header}\n{} {} 40 {}", "bad/name", "1".repeat(32), "d".repeat(64));
+        let bad_name = format!(
+            "{header}\n{} {} 40 {}",
+            "bad/name",
+            "1".repeat(32),
+            "d".repeat(64)
+        );
         assert!(parse(&format!("{header}\n{bad_name}")).is_none());
         let base_name = format!("{header}\nbase {} 40 {}", "1".repeat(32), "d".repeat(64));
         assert!(parse(&format!("{base_name}\n{line2}")).is_none());
@@ -306,7 +348,12 @@ mod tests {
         assert!(parse(&extra).is_none());
         let short = format!("{header}\n{line1}");
         assert!(parse(&short).is_none());
-        let too_big = format!("set {token} {LIMIT} {digest} {set_digest} 1\n{} {} 1 {}", "config.x", "1".repeat(32), "d".repeat(64));
+        let too_big = format!(
+            "set {token} {LIMIT} {digest} {set_digest} 1\n{} {} 1 {}",
+            "config.x",
+            "1".repeat(32),
+            "d".repeat(64)
+        );
         assert!(parse(&too_big).is_none());
         let bad_open = format!("{header}\n{line1}\n{line2}");
         assert!(parse(&bad_open.replace("open=org.example.app", "open=org.a;id")).is_none());

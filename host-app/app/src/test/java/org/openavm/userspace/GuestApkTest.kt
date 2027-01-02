@@ -282,6 +282,52 @@ class GuestApkTest {
         assertArrayEquals(byteArrayOf(7), source3.readBytes())
     }
 
+    @Test fun singleArchiveUsesTheFileAndSplitLookupKeepsBothSelectionOrders() {
+        val base = folder.newFile("main.apk").apply { writeText("base") }
+        val part = folder.newFile("feature.apk").apply { writeText("split") }
+        withInspectionArchive(listOf(base)) { archive, paths ->
+            assertEquals(base, archive)
+            assertEquals(listOf(base), paths)
+        }
+        for (files in listOf(listOf(base, part), listOf(part, base))) {
+            val expected = files.map { it.readText() }
+            val staged = withInspectionArchive(files) { archive, paths ->
+                assertTrue(archive.isDirectory)
+                assertEquals(paths.toSet(), archive.listFiles()!!.toSet())
+                assertEquals(expected, paths.map { it.readText() })
+                archive
+            }
+            assertFalse(staged.exists())
+            assertEquals(expected, files.map { it.readText() })
+        }
+    }
+
+    @Test fun interruptedInspectionRestoresFilesAndDoesNotLeaveACacheDirectory() {
+        val base = folder.newFile("base.apk").apply { writeText("original") }
+        val part = folder.newFile("feature.apk").apply { writeText("feature") }
+        assertThrows(CancellationException::class.java) {
+            withInspectionArchive(listOf(base, part)) { _, _ -> throw CancellationException() }
+        }
+        assertThrows(IOException::class.java) {
+            withInspectionArchive(listOf(base, folder.root.resolve("missing.apk"))) { _, _ ->
+                error("unexpected inspection")
+            }
+        }
+        assertEquals("original", base.readText())
+        assertEquals("feature", part.readText())
+        assertEquals(setOf(base, part), folder.root.listFiles()!!.toSet())
+    }
+
+    @Test fun mapsOnlyTheUnclaimedArchiveToTheBaseAcrossHostPathLayouts() {
+        val selected = linkedSetOf("feature.apk", "base.apk", "config.apk")
+        assertEquals("base.apk", selectedBasePath(selected, listOf("config.apk", "feature.apk")))
+        assertEquals("single.apk", selectedBasePath(setOf("single.apk"), emptyList()))
+        for (bad in listOf(listOf("config.apk"), listOf("feature.apk", "feature.apk"),
+            listOf("config.apk", "other.apk"), selected.toList())) {
+            assertThrows(IllegalArgumentException::class.java) { selectedBasePath(selected, bad) }
+        }
+    }
+
     @Test fun splitSpaceBudgetUsesInitialAvailableSpaceForTheWholeSet() {
         assertTrue(guestApkTotalFits(0, 100, 300))
         assertFalse(guestApkTotalFits(0, 100, 299))
