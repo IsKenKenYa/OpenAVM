@@ -100,6 +100,8 @@ class StageTests(unittest.TestCase):
         self.assertFalse(any(b"pastel" in p or b"angle" in p for p in props))
         pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
         self.assertIn("FRAMEWORK_GRALLOC: Option<(&[u8], &[u8])> = None;", pins)
+        self.assertIn("ASG_VULKAN: Option<&[u8]> = None;", pins)
+        self.assertFalse((self.root / "mesa.ranchu").exists())
         self.assertFalse((self.root / "allocator.ranchu").exists())
         self.assertFalse((self.root / "mapper.ranchu.so").exists())
         base, candidate = pins.split("const GOLDFISH_VULKAN_PINS: Pins = &[\n")
@@ -168,6 +170,33 @@ class StageTests(unittest.TestCase):
             self.assertIn(f'include_bytes!("{staged}")', pins)
             self.assertEqual((self.root / staged).read_bytes(), source.read_bytes())
         self.assertNotIn(str(root), pins)
+
+    def test_asg_driver_requires_its_own_notice_abi_and_vendor_dependencies(self):
+        mesa = self.root / "local-mesa"
+        mesa.mkdir()
+        (mesa / "vulkan.ranchu.so").write_bytes(b"test HAL")
+        notice = mesa / "NOTICE.txt"
+        with self.assertRaises(FileNotFoundError):
+            egl.stage_goldfish(self.root, self.original, mesa=mesa)
+        notice.write_text("  \n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            egl.stage_goldfish(self.root, self.original, mesa=mesa)
+        notice.write_text("test license", encoding="utf-8")
+        elf = ("Machine: AArch64\n  LOAD 0 0x4000\n(SONAME) [vulkan.ranchu.so]\n"
+               "(NEEDED) [libOpenglCodecCommon.so]\n248 OBJECT GLOBAL DEFAULT 24 HMI\n")
+        for invalid in (elf.replace("24 HMI", "UND HMI"), elf.replace("vulkan.", "vulkan.bad."),
+                        elf.replace("0x4000", "0x1000"), elf.replace("libOpenglCodecCommon", "other"),
+                        elf + "(NEEDED) [unexpected.so]\n"):
+            with patch("subprocess.check_output", return_value=invalid), self.assertRaises(ValueError):
+                egl.stage_goldfish(self.root, self.original, mesa=mesa)
+            self.assertFalse((self.root / "mesa.ranchu").exists())
+        with patch("subprocess.check_output", return_value=elf):
+            egl.stage(self.root, mesa=mesa)
+        pins = (self.root / "goldfish_pins.rs").read_text(encoding="ascii")
+        self.assertIn('Some(include_bytes!("mesa.ranchu"))', pins)
+        self.assertIn('"vulkan.ranchu.so"', pins)
+        self.assertNotIn(str(mesa), pins)
+        self.assertEqual((self.root / "mesa.ranchu").read_bytes(), b"test HAL")
 
     def test_radio_hal_bundle_is_separate_from_graphics(self):
         goldfish = runpy.run_path(str(HERE / "goldfish-stage.py"))

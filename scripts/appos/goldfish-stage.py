@@ -66,6 +66,11 @@ def elf_dependencies(path: Path, readelf: str, symbol: str = "") -> set[str]:
         raise ValueError(f"unexpected ARM64 ELF or LOAD alignment: {path.name}")
     if symbol and not re.search(rf"\b{re.escape(symbol)}\b", elf):
         raise ValueError(f"missing {symbol}: {path.name}")
+    if symbol == "HMI" and (
+        re.findall(r"\(SONAME\).*?\[([^\]]+)\]", elf) != [VK_DRIVER]
+        or not re.search(r"\bOBJECT\s+GLOBAL\s+DEFAULT\s+\d+\s+HMI\s*$", elf, re.MULTILINE)
+    ):
+        raise ValueError("expected a Ranchu Vulkan HAL with a defined module")
     return set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", elf))
 
 
@@ -87,6 +92,25 @@ def gralloc_pair(root: Path, readelf: str) -> tuple[bytes, bytes]:
             raise ValueError(f"unmodified Goldfish binary: {name}")
         pair.append(data)
     return pair[0], pair[1]
+
+
+def mesa_vulkan(root: Path, readelf: str) -> bytes:
+    """Optional trusted build inputs. Never accept replacement HALs from the device."""
+    driver = root / VK_DRIVER
+    for path in (driver, root / "NOTICE.txt"):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 16 * 1024 * 1024:
+            raise ValueError(f"expected bounded regular file: {path.name}")
+    if not (root / "NOTICE.txt").read_text(encoding="utf-8").strip():
+        raise ValueError("missing Mesa notices")
+    pins = pinned_files(vulkan=True)
+    deps = elf_dependencies(driver, readelf, "HMI")
+    if deps - SYSTEM - pins.keys() or "libOpenglCodecCommon.so" not in deps:
+        raise ValueError("unexpected Mesa Vulkan dependencies")
+    data = driver.read_bytes()
+    if hashlib.sha256(data).hexdigest() == pins[VK_DRIVER][1]:
+        raise ValueError("unmodified Goldfish Vulkan driver")
+    return data
 
 
 def closure(root: Path, readelf: str, *, vulkan: bool = False, radios: bool = False) -> set[str]:

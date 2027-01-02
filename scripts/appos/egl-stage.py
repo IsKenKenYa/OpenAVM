@@ -104,9 +104,17 @@ def gralloc(vendor: Path, assets: Path) -> None:
         output.write(companion_pins((src / "audio-17174557.txt").read_bytes(), audio=True))
 
 
-def stage_goldfish(vendor: Path, original: bytes, ranchu: Path | None = None) -> None:
+def stage_goldfish(vendor: Path, original: bytes, ranchu: Path | None = None,
+                   mesa: Path | None = None) -> None:
     src = Path(__file__).resolve().parent
     goldfish = runpy.run_path(str(src / "goldfish-stage.py"))
+    asg_driver = "None"
+    if mesa is not None:
+        data = goldfish["mesa_vulkan"](mesa, os.environ.get("APPOS_READELF", "llvm-readelf"))
+        with (vendor / "mesa.ranchu").open("xb") as out:
+            out.write(data)
+        print(f"Mesa Vulkan (ASG) sha256={hashlib.sha256(data).hexdigest()}")
+        asg_driver = 'Some(include_bytes!("mesa.ranchu"))'
     pair = "None"
     if ranchu is not None:
         allocator, mapper = goldfish["gralloc_pair"](ranchu, os.environ.get("APPOS_READELF", "llvm-readelf"))
@@ -117,6 +125,7 @@ def stage_goldfish(vendor: Path, original: bytes, ranchu: Path | None = None) ->
         pair = 'Some((include_bytes!("allocator.ranchu"), include_bytes!("mapper.ranchu.so")))'
     with (vendor / "goldfish_pins.rs").open("x", encoding="ascii", newline="\n") as output:
         output.write(f"const FRAMEWORK_GRALLOC: Option<(&[u8], &[u8])> = {pair};\n")
+        output.write(f"const ASG_VULKAN: Option<&[u8]> = {asg_driver};\n")
         for profile, flags in (("GOLDFISH", {}), ("GOLDFISH_VULKAN", {"vulkan": True}),
                                ("GOLDFISH_RADIO", {"radios": True})):
             output.write(f"const {profile}_PINS: Pins = &[\n")
@@ -132,7 +141,8 @@ def stage_goldfish(vendor: Path, original: bytes, ranchu: Path | None = None) ->
         output.write(b"ro.hardware.gralloc=ranchu\n")
 
 
-def stage(vendor: Path, assets: Path = ASSETS, *, ranchu: Path | None = None) -> None:
+def stage(vendor: Path, assets: Path = ASSETS, *, ranchu: Path | None = None,
+          mesa: Path | None = None) -> None:
     prop = vendor / "build.prop"
     if not stat.S_ISDIR(vendor.lstat().st_mode) or not stat.S_ISREG(prop.lstat().st_mode):
         raise ValueError("expected a fresh AppOS Vendor build directory")
@@ -162,7 +172,7 @@ def stage(vendor: Path, assets: Path = ASSETS, *, ranchu: Path | None = None) ->
         with (destination / name).open("xb") as output:
             output.write(data)
     gralloc(vendor, assets)
-    stage_goldfish(vendor, original, ranchu)
+    stage_goldfish(vendor, original, ranchu, mesa)
     # Publish the property only after every dependency has been checked.
     updated = vendor / "egl.prop"
     with updated.open("xb") as output:
@@ -176,6 +186,7 @@ if __name__ == "__main__":
         sys.exit("usage: egl-stage.py APPOS_VENDOR_BUILD_DIR")
     try:
         root = os.environ.get("OPENAVM_RANCHU_GRALLOC")
-        stage(Path(sys.argv[1]), ranchu=Path(root) if root else None)
+        mesa = os.environ.get("OPENAVM_RANCHU_VULKAN")
+        stage(Path(sys.argv[1]), ranchu=Path(root) if root else None, mesa=Path(mesa) if mesa else None)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"egl-stage: {error}")
